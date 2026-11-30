@@ -262,6 +262,19 @@ export function CharacterModal({
     }
   }
 
+  function exportBible() {
+    if (!bible.trim()) return;
+    const safeName = name.trim().replace(/[^\p{L}\p{N} _-]/gu, "").trim().replace(/\s+/g, "-").slice(0, 80) || "karakter";
+    const url = URL.createObjectURL(new Blob([bible], { type: "text/plain;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `bible-${safeName}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   async function handleBibleFile(file: File) {
     setError(null);
     setImported(null);
@@ -968,17 +981,27 @@ export function CharacterModal({
           </div>
 
           <div className="rounded-2xl border border-accent/30 dark:border-accent/35 bg-accent/10 p-3.5">
-            <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent-text">
                 <BibleOutlineIcon className="h-4 w-4 text-ink" /> Bible peran (acuan utama)
               </label>
-              <button
-                type="button"
-                onClick={() => bibleFileRef.current?.click()}
-                className="rounded-full border border-accent/30 dark:border-accent/35 bg-surface px-3 py-1 text-[11px] font-semibold text-ink transition hover:bg-accent/10"
-              >
-                Impor berkas
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => bibleFileRef.current?.click()}
+                  className="rounded-full border border-accent/30 dark:border-accent/35 bg-surface px-3 py-1 text-[11px] font-semibold text-ink transition hover:bg-accent/10"
+                >
+                  Impor berkas
+                </button>
+                <button
+                  type="button"
+                  onClick={exportBible}
+                  disabled={!bible.trim()}
+                  className="rounded-full border border-accent/30 dark:border-accent/35 bg-surface px-3 py-1 text-[11px] font-semibold text-ink transition hover:bg-accent/10 disabled:opacity-50"
+                >
+                  Ekspor Bible
+                </button>
+              </div>
               <input
                 ref={bibleFileRef}
                 type="file"
@@ -1000,7 +1023,7 @@ export function CharacterModal({
             />
             <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
               <span className="text-muted">
-                .txt / .md / .json — kalau kosong, cukup pakai kepribadian di atas.
+                Impor .txt / .md / .json. Ekspor mengunduh isi Bible saat ini sebagai .txt, termasuk perubahan yang belum disimpan.
               </span>
               {charCount(bible, MAX_BIBLE_CHARS)}
             </div>
