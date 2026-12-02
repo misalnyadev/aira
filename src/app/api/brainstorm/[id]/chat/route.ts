@@ -1,3 +1,4 @@
+import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
 import { NextResponse } from "next/server";
 import { asc, eq } from "drizzle-orm";
 import { db } from "@/db";
@@ -80,14 +81,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
   const roomMode: "brainstorm" | "scene" = room.mode;
   const minMembers = roomMode === "scene" ? 1 : 2;
-  const maxMembers = 3;
+  const maxMembers = MAX_COLLABORATION_MEMBERS;
   if (members.length < minMembers || members.length > maxMembers) {
     return NextResponse.json(
       {
         error:
           roomMode === "scene"
-            ? "Adegan perlu 1–3 karakter."
-            : "Brainstorm perlu 2–3 karakter.",
+            ? "Adegan perlu 1–5 karakter."
+            : "Brainstorm perlu 2–5 karakter.",
       },
       { status: 400 }
     );

@@ -22,11 +22,11 @@ test('synthetic five-member anchors keep separate speaker and scene boundaries',
   }
 });
 
-test('brainstorm anchor retains moderator and proposals but exposes hard-coded three-person text', () => {
+test('brainstorm anchor retains moderator and accommodates five participants', () => {
   const anchor = buildBrainstormAnchor(members, 'Sherly', 'brainstorm');
   assert.match(anchor, /pengguna sebagai moderator/);
   assert.match(anchor, /Bedakan usulan dari keputusan/);
-  assert.match(anchor, /diskusi 2–3 karakter/);
+  assert.match(anchor, /diskusi bersama karakter yang hadir/);
 });
 
 test('system prompt includes only the synthetic current character Bible as primary identity', () => {
@@ -38,4 +38,13 @@ test('system prompt includes only the synthetic current character Bible as prima
     assert.ok(prompt.includes('IKUTI BIBLE'));
     for (const other of members.filter((m) => m !== member)) assert.ok(!prompt.includes(`BIBLE-UNIK-${other.name}`));
   }
+});
+
+test('room replies preserve long output and combine excess segments into at most two bubbles', async () => {
+  const { splitCollaborationReply, MAX_COLLABORATION_MEMBERS } = await import('../src/lib/collaborationRoom.ts');
+  assert.equal(MAX_COLLABORATION_MEMBERS, 5);
+  const long = 'Kalimat lengkap. '.repeat(200).trim();
+  assert.deepEqual(splitCollaborationReply(long), [long]);
+  assert.deepEqual(splitCollaborationReply('Satu [[NEXT]] Dua [[NEXT]] Tiga [[NEXT]] Empat'), ['Satu', 'Dua\n\nTiga\n\nEmpat']);
+  assert.deepEqual(splitCollaborationReply(''), []);
 });

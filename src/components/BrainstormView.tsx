@@ -1,5 +1,7 @@
 "use client";
 
+import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
+
 import { useMemo, useState } from "react";
 import type { BrainstormRoomSummary, CharacterSummary } from "@/types/chat";
 import { Avatar } from "./Avatar";
@@ -156,7 +158,7 @@ export function BrainstormView({
           <div className="mb-3">
             <h2 className="text-sm font-bold text-accent-text">Brainstorm</h2>
             <p className="mt-0.5 text-xs text-copy-soft">
-              Diskusi ide 2–3 karakter. Usulan dan rencana bisa diingat sebagai rencana, bukan kejadian cerita.
+              Diskusi ide 2–5 karakter. Usulan dan rencana bisa diingat sebagai rencana, bukan kejadian cerita.
             </p>
           </div>
 
@@ -200,7 +202,7 @@ export function BrainstormView({
           <div className="mb-3">
             <h2 className="text-sm font-bold text-accent-text">Adegan</h2>
             <p className="mt-0.5 text-xs text-copy-soft">
-              Adegan bersama 1–3 karakter. Default-nya latihan; tandai canon bila masuk cerita utama.
+              Adegan bersama 1–5 karakter. Default-nya latihan; tandai canon bila masuk cerita utama.
             </p>
           </div>
 
@@ -274,7 +276,7 @@ function RoomCards({
             className="flex min-w-0 flex-1 items-center gap-3 text-left"
           >
             <div className="flex -space-x-2">
-              {room.members.slice(0, 3).map((member) => (
+              {room.members.map((member) => (
                 <div key={member.characterId} className="rounded-full ring-2 ring-surface">
                   <Avatar name={member.name} src={member.avatarUrl} size={36} />
                 </div>
@@ -337,19 +339,19 @@ function CreateSharedRoomModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const minMembers = mode === "scene" ? 1 : 2;
-  const canCreate = picked.length >= minMembers && picked.length <= 3;
+  const canCreate = picked.length >= minMembers && picked.length <= MAX_COLLABORATION_MEMBERS;
 
   function toggle(id: string) {
     setPicked((prev) => {
       if (prev.includes(id)) return prev.filter((value) => value !== id);
-      if (prev.length >= 3) return prev;
+      if (prev.length >= MAX_COLLABORATION_MEMBERS) return prev;
       return [...prev, id];
     });
   }
 
   async function handleCreate() {
     if (!canCreate) {
-      setError(mode === "scene" ? "Pilih 1–3 karakter untuk Adegan." : "Pilih 2–3 karakter untuk Brainstorm.");
+      setError(mode === "scene" ? "Pilih 1–5 karakter untuk Adegan." : "Pilih 2–5 karakter untuk Brainstorm.");
       return;
     }
     setBusy(true);
@@ -378,7 +380,7 @@ function CreateSharedRoomModal({
               {mode === "scene" ? "Buat Adegan" : "Buat Meja Brainstorm"}
             </h2>
             <p className="mt-0.5 text-xs text-copy-soft">
-              {mode === "scene" ? "Pilih 1–3 karakter untuk bermain adegan." : "Pilih 2–3 karakter untuk berdiskusi."}
+              {mode === "scene" ? "Pilih 1–5 karakter untuk bermain adegan." : "Pilih 2–5 karakter untuk berdiskusi."}
             </p>
           </div>
           <button
@@ -437,9 +439,9 @@ function CreateSharedRoomModal({
           )}
 
           <p className="mt-4 text-xs font-semibold text-muted">
-            Pilih {mode === "scene" ? "1–3" : "2–3"} karakter
+            Pilih {mode === "scene" ? "1–5" : "2–5"} karakter
           </p>
-          <p className="text-[11px] text-muted">Terpilih {picked.length}/{Math.min(characters.length, 3)}</p>
+          <p className="text-[11px] text-muted">Terpilih {picked.length}/{Math.min(characters.length, MAX_COLLABORATION_MEMBERS)}</p>
           <div className="mt-2 space-y-2">
             {characters.map((character) => {
               const active = picked.includes(character.id);
