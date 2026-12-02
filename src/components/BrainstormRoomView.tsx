@@ -199,7 +199,7 @@ export function BrainstormRoomView({
           </p>
         </div>
         <div className="flex -space-x-2">
-          {members.slice(0, 3).map((m) => (
+          {members.map((m) => (
             <div key={m.characterId} className="rounded-full ring-2 ring-header">
               <Avatar name={m.name} src={m.avatarUrl} size={32} />
             </div>

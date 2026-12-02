@@ -1,3 +1,4 @@
+import { splitCollaborationReply } from "@/lib/collaborationRoom";
 import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { apiProviders, characters, contactMessages, messages, users, type ProviderType } from "@/db/schema";
@@ -260,6 +261,7 @@ async function askWithImmersionGuard({
   userText,
   image,
   enableWebSearch,
+  collaborationRoom,
 }: {
   providerType: ProviderType;
   apiKey: string;
@@ -270,6 +272,7 @@ async function askWithImmersionGuard({
   userText: string;
   image: { base64: string; mimeType: string } | null;
   enableWebSearch?: boolean;
+  collaborationRoom?: boolean;
 }): Promise<string[]> {
   const ask = (extraPrompt = "") =>
     generateCharacterReply(providerType, {
@@ -292,7 +295,7 @@ async function askWithImmersionGuard({
     }
   }
 
-  const bubbles = splitIntoBubbles(rawReply);
+  const bubbles = collaborationRoom ? splitCollaborationReply(rawReply) : splitIntoBubbles(rawReply);
   return bubbles.length ? bubbles : [rawReply.trim() || "..."];
 }
 
@@ -458,6 +461,7 @@ export async function generateBubbles({
           userText,
           image,
           enableWebSearch: Boolean(memoryExtras?.webSearchActive),
+          collaborationRoom: interactionMode === "brainstorm" || interactionMode === "scene",
         });
 
         const promoted = promoteKeyAtIndex(candidate.apiKey, backups, kIdx);

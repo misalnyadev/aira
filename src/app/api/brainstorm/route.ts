@@ -1,3 +1,4 @@
+import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
 import { NextResponse } from "next/server";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "@/db";
@@ -113,11 +114,11 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Mode ruangan tidak valid." }, { status: 400 });
   }
   const minMembers = roomMode === "scene" ? 1 : 2;
-  const maxMembers = 3;
+  const maxMembers = MAX_COLLABORATION_MEMBERS;
   const selectionHint =
     roomMode === "scene"
-      ? "Pilih 1–3 karakter untuk Adegan."
-      : "Pilih 2–3 karakter untuk Brainstorm.";
+      ? "Pilih 1–5 karakter untuk Adegan."
+      : "Pilih 2–5 karakter untuk Brainstorm.";
   const defaultTitle = roomMode === "scene" ? "Adegan Baru" : "Meja Diskusi Baru";
   const cleanTitle = title?.trim() || defaultTitle;
 
