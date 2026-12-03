@@ -27,9 +27,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   await ensureDb();
   const user = await requireUser();
   if (!user) return NextResponse.json({ error: "Kamu belum masuk." }, { status: 401 });
+  const userId = user.id;
   const { id: roomId } = await ctx.params;
   const [room] = await db.select().from(brainstormRooms).where(eq(brainstormRooms.id, roomId)).limit(1);
-  if (!room || room.userId !== user.id) return NextResponse.json({ error: "Meja tidak ditemukan." }, { status: 404 });
+  if (!room || room.userId !== userId) return NextResponse.json({ error: "Meja tidak ditemukan." }, { status: 404 });
   if (room.mode === "meetup") {
     return NextResponse.json(
       { error: "Tatap Muka memakai riwayat chat karakter; data meja MeetUp lama tetap tersimpan." },
@@ -98,7 +99,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
   const charRows = members.map((m) => m.characters);
   const selected = selectMentionedTalents(cleanText, charRows);
-  const image = await readImageAsBase64(imageUrl, user.id);
+  const image = await readImageAsBase64(imageUrl, userId);
   if (imageUrl && !image) {
     return NextResponse.json({ error: "Gambar tidak dapat dibaca atau tidak diizinkan." }, { status: 400 });
   }
@@ -146,9 +147,33 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     });
 
   const { profile, autoFallback } = selected.length
-    ? await loadUserChatSettings(user.id)
+    ? await loadUserChatSettings(userId)
     : { profile: null, autoFallback: false };
 
+  const userOut = {
+    id: userMsg.id, roomId: userMsg.roomId, role: userMsg.role, characterId: null,
+    content: userMsg.content, imageUrl: userMsg.imageUrl, attachmentName: userMsg.attachmentName,
+    attachmentText: userMsg.attachmentText, isVoiceNote: userMsg.isVoiceNote,
+    createdAt: userMsg.createdAt.toISOString(),
+  };
+  const enrich = (m: typeof brainstormMessages.$inferSelect) => {
+    const ch = charRows.find((c) => c.id === m.characterId);
+    return {
+      id: m.id, roomId: m.roomId, role: m.role, characterId: m.characterId,
+      characterName: ch?.name ?? null, characterAvatarUrl: ch?.avatarUrl ?? null,
+      content: m.content, imageUrl: m.imageUrl, isVoiceNote: m.isVoiceNote,
+      emotion: m.emotion, createdAt: m.createdAt.toISOString(),
+    };
+  };
+  type Progress = { type: "user"; userMessage: typeof userOut }
+    | { type: "turn"; characterId: string }
+    | { type: "turn_end" }
+    | { type: "message"; message: ReturnType<typeof enrich> }
+    | { type: "done"; failedTalents: { characterId: string; name: string; reason?: "identity_mismatch" }[] }
+    | { type: "error" };
+
+  async function run(emit: (event: Progress) => void) {
+  emit({ type: "user", userMessage: userOut });
   // Untuk setiap karakter, generate balasan berurutan
   const assistantReplies: (typeof brainstormMessages.$inferSelect)[] = [];
   const memberInfos = charRows.map((c) => ({
@@ -165,11 +190,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
   for (let idx = 0; idx < selected.length; idx++) {
     const character = selected[idx];
+    emit({ type: "turn", characterId: character.id });
     const turnStarted = Date.now();
     let stage = "provider-selection";
     console.info(`[collab-turn] ${idx + 1}/${selected.length} started`);
     try {
-      const candidates = await pickProviderCandidates(user.id, character.providerId, autoFallback);
+      const candidates = await pickProviderCandidates(userId, character.providerId, autoFallback);
       if (!candidates.length) {
         failedTalents.push({ characterId: character.id, name: character.name });
         console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=provider-selection category=no_provider duration_ms=${Date.now() - turnStarted}`);
@@ -186,7 +212,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         try {
           memoryExtras = await buildMemoryExtrasForTurn({
             character,
-            userId: user.id,
+            userId: userId,
             chronologicalHistory: [],
             continuityRoomId: roomId,
             userText: promptText,
@@ -195,7 +221,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         } catch {}
       }
       const teamContext = await buildTeamMemoryContext({
-        ownerUserId: user.id,
+        ownerUserId: userId,
         currentCharacterId: character.id,
       }).catch(() => "");
       const brainstormExtras = {
@@ -214,7 +240,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       const checked = await retryMismatchedReply(() => {
         identityAttempts++;
         return generateBubbles({
-        userId: user.id,
+        userId: userId,
         character: character as any,
         candidates,
         userText: promptText,
@@ -260,6 +286,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           })
           .returning();
         assistantReplies.push(saved);
+        emit({ type: "message", message: enrich(saved) });
       }
 
       // Simpan giliran user sekali di history, lalu tambahkan jawaban untuk karakter berikutnya.
@@ -276,11 +303,13 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       // Preserve earlier replies and report failure without provider secrets.
       failedTalents.push({ characterId: character.id, name: character.name });
       continue;
+    } finally {
+      emit({ type: "turn_end" });
     }
   }
 
   await recordRoomTurnContinuityMemories({
-    userId: user.id,
+    userId: userId,
     roomId,
     sourceMessageId: userMsg.id,
     sourceMode: roomMode,
@@ -305,36 +334,30 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
   await db.update(brainstormRooms).set({ updatedAt: new Date() }).where(eq(brainstormRooms.id, roomId));
 
-  // Enrich untuk response
-  const enriched = assistantReplies.map((m) => {
-    const ch = charRows.find((c) => c.id === m.characterId);
-    return {
-      id: m.id,
-      roomId: m.roomId,
-      role: m.role,
-      characterId: m.characterId,
-      characterName: ch?.name ?? null,
-      characterAvatarUrl: ch?.avatarUrl ?? null,
-      content: m.content,
-      imageUrl: m.imageUrl,
-      isVoiceNote: m.isVoiceNote,
-      emotion: m.emotion,
-      createdAt: m.createdAt.toISOString(),
-    };
+  emit({ type: "done", failedTalents });
+  return { userMessage: userOut, assistantMessages: assistantReplies.map(enrich), failedTalents };
+  }
+
+  // Preserve the existing JSON contract for clients that do not opt in.
+  if (!req.headers.get("accept")?.includes("application/x-ndjson")) {
+    return NextResponse.json(await run(() => {}));
+  }
+  const encoder = new TextEncoder();
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const emit = (event: Progress) => {
+        if (cancelled) return;
+        try { controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`)); }
+        catch { cancelled = true; }
+      };
+      void run(emit).catch(() => emit({ type: "error" })).finally(() => {
+        if (!cancelled) { try { controller.close(); } catch { /* disconnected */ } }
+      });
+    },
+    cancel() { cancelled = true; },
   });
-
-  const userOut = {
-    id: userMsg.id,
-    roomId: userMsg.roomId,
-    role: userMsg.role,
-    characterId: null,
-    content: userMsg.content,
-    imageUrl: userMsg.imageUrl,
-    attachmentName: userMsg.attachmentName,
-    attachmentText: userMsg.attachmentText,
-    isVoiceNote: userMsg.isVoiceNote,
-    createdAt: userMsg.createdAt.toISOString(),
-  };
-
-  return NextResponse.json({ userMessage: userOut, assistantMessages: enriched, failedTalents });
+  return new Response(stream, {
+    headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no" },
+  });
 }

@@ -21,6 +21,7 @@ import {
 } from "@/lib/chatBackground";
 import { compressImageFile } from "@/lib/compressImage";
 import { isDictating } from "@/lib/dictation";
+import { readProgressStream } from "@/lib/readProgressStream";
 import type { CharacterStoryFrequency } from "@/lib/characterStoryAuto";
 import {
   DEFAULT_TTS_ACCOUNT_SUMMARY,
@@ -646,9 +647,65 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
     try {
       const res = await api(`/api/brainstorm/${encodeURIComponent(roomId)}/chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Accept": "application/x-ndjson" },
         body: JSON.stringify({ content: cleanText, imageUrl, attachmentName, attachmentText }),
       });
+      if (res.ok && res.body && res.headers.get("content-type")?.includes("application/x-ndjson")) {
+        let finished = false;
+        let acknowledged = false;
+        let voiceQueue = Promise.resolve();
+        try {
+          await readProgressStream(res.body, (raw) => {
+            if (!raw || typeof raw !== "object" || !("type" in raw)) throw new Error("Invalid progress event");
+            const event = raw as { type: string; userMessage?: BrainstormMessage; characterId?: string; message?: BrainstormMessage; failedTalents?: { name?: string; reason?: string }[] };
+            if (event.type === "user" && event.userMessage) {
+              acknowledged = true;
+              const userMessage = event.userMessage;
+              setBrainstormMessages((prev) => ({ ...prev, [roomId]: (prev[roomId] ?? []).map((m) => m.id === tempId ? userMessage : m) }));
+            } else if (event.type === "turn" && event.characterId) {
+              const member = brainstormRooms.find((room) => room.id === roomId)?.members.find((m) => m.characterId === event.characterId);
+              setBrainstormTypingLabel(member ? `${member.name} sedang mengetik...` : "Talent sedang mengetik...");
+            } else if (event.type === "turn_end") {
+              setBrainstormTypingLabel("Memproses pesan...");
+            } else if (event.type === "message" && event.message) {
+              const msg = event.message;
+              setBrainstormMessages((prev) => {
+                const current = prev[roomId] ?? [];
+                return current.some((item) => item.id === msg.id) ? prev : { ...prev, [roomId]: [...current, msg] };
+              });
+              const character = characters.find((c) => c.id === msg.characterId);
+              if (voice.enabled && character) {
+                const currVoice = loadVoiceSettings(user.id);
+                const target = resolveVoiceTarget(character.voiceConfig, currVoice.engine, ttsSummaryRef.current.hasActiveKey);
+                prefetchSpeech(msg.content, target);
+                voiceQueue = voiceQueue.then(async () => {
+                  speak(msg.content, currVoice, { messageId: msg.id, target });
+                  await sleep(typingDelayFor(msg.content) + 600);
+                });
+              }
+            } else if (event.type === "done") {
+              finished = true;
+              const failed = Array.isArray(event.failedTalents) ? event.failedTalents : [];
+              if (failed.length) {
+                const names = failed.map((item) => `${item.name || "Talent"}${item.reason === "identity_mismatch" ? " (label talent lain masih muncul setelah dicoba ulang)" : ""}`).join(", ");
+                setBrainstormNotice((prev) => ({ ...prev, [roomId]: `${names} belum berhasil menjawab. Respons lain tetap tersimpan; mention ulang hanya talent yang gagal bila diperlukan.` }));
+              }
+            } else if (event.type === "error") {
+              throw new Error("Progress failed");
+            }
+          });
+          if (!finished || !acknowledged) throw new Error("Incomplete progress stream");
+        } catch {
+          // A disconnected stream may still have saved messages; don't automatically resend.
+          setBrainstormNotice((prev) => ({ ...prev, [roomId]: "Koneksi progres terputus. Pesan mungkin sudah tersimpan; buka ulang ruangan untuk memeriksa sebelum mengirim ulang." }));
+          void fetchBrainstormMessages(roomId);
+        } finally {
+          setBrainstormTyping(null);
+          setBrainstormTypingLabel(null);
+        }
+        void fetchBrainstormRooms();
+        return null;
+      }
       const data = await res.json().catch(() => null);
       setBrainstormTyping(null);
       setBrainstormTypingLabel(null);
