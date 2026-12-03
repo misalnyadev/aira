@@ -1,5 +1,6 @@
 "use client";
 
+import { providerRequestError } from "@/lib/providerDiagnostics";
 import { useMemo, useRef, useState } from "react";
 import type { ProviderSummary, ProviderType } from "@/types/chat";
 import {
@@ -278,7 +279,7 @@ export function SettingsView({
       if (!res.ok || !data.ok) {
         setModels(null);
         setLiveRecommended([]);
-        setModelsError(data.error || "Gagal mendeteksi model.");
+        setModelsError(providerRequestError(res.status, data.error, "Gagal mendeteksi model"));
         if (opts.openDropdown) setShowModels(true);
         return;
       }
@@ -565,7 +566,7 @@ export function SettingsView({
         ...prev,
         [p.id]: data.ok
           ? { status: "ok", message: `Terhubung${usedKeyNote}${healedNote}` }
-          : { status: "fail", message: data.error || "Gagal terhubung." },
+          : { status: "fail", message: providerRequestError(res.status, data.error, "Gagal menguji koneksi") },
       }));
       if (data.ok && (data.promoted || data.healedFrom)) {
         await onChanged();

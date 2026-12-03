@@ -1,5 +1,6 @@
 "use client";
 
+import { providerRequestError } from "@/lib/providerDiagnostics";
 import { useEffect, useRef, useState } from "react";
 import type { CharacterDetail, ProviderSummary } from "@/types/chat";
 import { compressImageFile } from "@/lib/compressImage";
@@ -149,7 +150,7 @@ export function CharacterModal({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
-        setDetectError(data.error || "Gagal mendeteksi model.");
+        setDetectError(providerRequestError(res.status, data.error, "Gagal mendeteksi model"));
         return;
       }
       const recs = Array.isArray(data.recommended) ? (data.recommended as string[]) : [];
