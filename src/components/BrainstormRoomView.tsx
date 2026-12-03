@@ -40,6 +40,9 @@ export function BrainstormRoomView({
   sceneCanonical,
   members,
   messages,
+  notice,
+  hasOlder,
+  onLoadOlder,
   isTyping,
   typingLabel,
   bubble,
@@ -59,6 +62,9 @@ export function BrainstormRoomView({
   sceneCanonical: boolean;
   members: { characterId: string; name: string; avatarUrl: string | null; shortBio: string }[];
   messages: BrainstormMessage[];
+  notice?: string;
+  hasOlder: boolean;
+  onLoadOlder: () => void;
   isTyping: boolean;
   typingLabel?: string | null;
   bubble?: BubbleStyle | null;
@@ -240,6 +246,9 @@ export function BrainstormRoomView({
           }}
         >
           <div className="mx-auto w-full max-w-3xl space-y-3">
+            {hasOlder && (
+              <button type="button" onClick={onLoadOlder} className="block mx-auto rounded-full px-4 py-2 text-sm text-accent-text ring-1 ring-accent/40">Muat pesan sebelumnya</button>
+            )}
             {messages.length === 0 && !isTyping && (
               <div className="py-10 text-center">
                 <p className="text-sm font-semibold text-copy">
@@ -256,7 +265,7 @@ export function BrainstormRoomView({
                       : `Kamu dan ${members.map((m) => m.name).join(", ")} berada di ruangan yang sama. Mereka akan menanggapi bergiliran.`
                     : mode === "scene"
                       ? `${sceneCanonical ? "Adegan ini bagian cerita utama." : "Ini latihan; peristiwa fiksinya bukan canon."} Mulai dengan arahan atau dialog untuk melanjutkan adegan.`
-                      : "Tulis topik atau pertanyaan untuk memulai diskusi. Karakter di meja ini akan menanggapi satu per satu dengan gaya masing-masing."}
+                      : "Tulis pesan dengan @nama untuk meminta tanggapan, atau @all untuk semua talent."}
                 </p>
               </div>
             )}
@@ -440,6 +449,8 @@ export function BrainstormRoomView({
               </span>
             </div>
           )}
+          {notice && <p role="status" className="mb-2 px-1 text-xs text-rose-600 dark:text-rose-400">{notice}</p>}
+          <p className="mb-2 px-1 text-xs text-copy-soft">Mention @nama untuk memilih talent, @all untuk semua; tanpa mention tidak ada jawaban otomatis.</p>
           {sendError && (
             <p role="alert" className="mb-2 px-1 text-xs text-rose-600 dark:text-rose-400">
               {sendError}

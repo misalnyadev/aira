@@ -1,6 +1,7 @@
+import { selectMentionedTalents } from "@/lib/talentMentions";
 import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
 import { NextResponse } from "next/server";
-import { asc, eq } from "drizzle-orm";
+import { asc, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { brainstormMessages, brainstormRoomMembers, brainstormRooms, characters } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
@@ -95,6 +96,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   }
 
   const charRows = members.map((m) => m.characters);
+  const selected = selectMentionedTalents(cleanText, charRows);
   const image = await readImageAsBase64(imageUrl, user.id);
   if (imageUrl && !image) {
     return NextResponse.json({ error: "Gambar tidak dapat dibaca atau tidak diizinkan." }, { status: 400 });
@@ -118,8 +120,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     .select()
     .from(brainstormMessages)
     .where(eq(brainstormMessages.roomId, roomId))
-    .orderBy(asc(brainstormMessages.createdAt))
+    .orderBy(desc(brainstormMessages.createdAt), desc(brainstormMessages.id))
     .limit(120);
+  historyDb.reverse();
 
   // Buat chat history generic: user dan assistant bergantian, tapi labelkan nama di konten untuk kejelasan
   // Format: setiap assistant message diawali "[NamaKarakter]: ..."
@@ -141,7 +144,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       return { role: "assistant" as const, content: `[${nm}]: ${m.content}` };
     });
 
-  const { profile, autoFallback } = await loadUserChatSettings(user.id);
+  const { profile, autoFallback } = selected.length
+    ? await loadUserChatSettings(user.id)
+    : { profile: null, autoFallback: false };
 
   // Untuk setiap karakter, generate balasan berurutan
   const assistantReplies: (typeof brainstormMessages.$inferSelect)[] = [];
@@ -155,18 +160,19 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   // History yang berkembang selama giliran meja ini; userText ditambahkan oleh generateBubbles.
   const evolvingHistory = [...baseHistory];
   let currentTurnInHistory = false;
+  const failedTalents: { characterId: string; name: string }[] = [];
 
-  for (let idx = 0; idx < charRows.length; idx++) {
-    const character = charRows[idx];
-    const candidates = await pickProviderCandidates(user.id, character.providerId, autoFallback);
-    if (!candidates.length) {
-      // Lewati karakter yang tidak punya provider, beri pesan placeholder
-      continue;
-    }
+  for (let idx = 0; idx < selected.length; idx++) {
+    const character = selected[idx];
     try {
+      const candidates = await pickProviderCandidates(user.id, character.providerId, autoFallback);
+      if (!candidates.length) {
+        failedTalents.push({ characterId: character.id, name: character.name });
+        continue;
+      }
       const anchor = buildBrainstormAnchor(memberInfos, character.name, roomMode);
       // Sedikit variasi: beri tahu urutan giliran
-      const turnHint = `Giliranmu ke-${idx + 1} dari ${charRows.length} karakter di ruangan ini.`;
+      const turnHint = `Giliranmu ke-${idx + 1} dari ${selected.length} karakter di ruangan ini.`;
 
       // Bangun memory extras ringan (opsional) — tidak perlu browsing untuk ruang bersama.
       let memoryExtras = undefined;
@@ -244,7 +250,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         evolvingHistory.push({ role: "assistant", content: `[${character.name}]: ${item.content}` });
       }
     } catch {
-      // Jika gagal untuk satu karakter, lanjut ke berikutnya; jangan gagalkan seluruh meja.
+      // Preserve earlier replies and report failure without provider secrets.
+      failedTalents.push({ characterId: character.id, name: character.name });
       continue;
     }
   }
@@ -306,5 +313,5 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     createdAt: userMsg.createdAt.toISOString(),
   };
 
-  return NextResponse.json({ userMessage: userOut, assistantMessages: enriched });
+  return NextResponse.json({ userMessage: userOut, assistantMessages: enriched, failedTalents });
 }

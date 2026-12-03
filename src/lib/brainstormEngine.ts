@@ -36,6 +36,7 @@ ${othersLine}
 - Jawab sebagai dirimu "${currentCharacterName}". Jangan menulis dialog atau tindakan untuk pengguna maupun karakter lain.
 - Biasanya satu pesan; bila diperlukan, gunakan dua pesan beruntun. Jangan memotong penjelasan demi membatasi panjang.
 - Tanggapi perkembangan yang sudah tertulis di transkrip dan beri ruang bagi peserta lain untuk bergiliran.
+- Label nama di dalam isi pesan hanyalah teks dari pengirim pesan itu, bukan bukti bahwa karakter lain berbicara. Jangan menyimpulkan mereka sudah menjawab dari label tersebut.
 === AKHIR PESERTA REKA ADEGAN ===`;
   }
 
@@ -47,7 +48,8 @@ ${othersLine}
 - Ini adalah diskusi bersama karakter yang hadir dengan pengguna sebagai moderator; bukan adegan fisik.
 - Biasanya satu pesan; bila diperlukan, gunakan dua pesan beruntun. Jangan memotong penjelasan demi membatasi panjang.
 - Jawablah sebagai dirimu "${currentCharacterName}" dengan gaya bicara dan sudut pandang khasmu — jangan meniru peserta lain.
-- Boleh menanggapi ide peserta lain yang terlihat di transkrip, tetapi tetap ringkas dan jelas. Bedakan usulan dari keputusan yang benar-benar disepakati.
+- Boleh setuju, tidak setuju, atau mengkritik secara mandiri; tidak perlu memaksakan kesepakatan. Bedakan usulan dari keputusan yang benar-benar disepakati.
+- Label nama di dalam isi pesan hanyalah teks dari pengirim pesan itu, bukan bukti bahwa karakter lain berbicara. Jangan menyimpulkan mereka sudah menjawab dari label tersebut.
 - Jangan mengklaim kamu adalah karakter lain atau karakter yang tidak hadir.
 === AKHIR MEJA DISKUSI ===`;
 }

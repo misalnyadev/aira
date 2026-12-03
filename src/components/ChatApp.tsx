@@ -183,6 +183,8 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
     Record<string, BubbleStyle>
   >({});
   const [brainstormMessages, setBrainstormMessages] = useState<Record<string, BrainstormMessage[]>>({});
+  const [brainstormBefore, setBrainstormBefore] = useState<Record<string, string | null>>({});
+  const [brainstormNotice, setBrainstormNotice] = useState<Record<string, string>>({});
   const [brainstormTyping, setBrainstormTyping] = useState<string | null>(null);
   const [brainstormTypingLabel, setBrainstormTypingLabel] = useState<string | null>(null);
 
@@ -376,11 +378,20 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
   }, [api]);
 
   const fetchBrainstormMessages = useCallback(
-    async (roomId: string) => {
-      const res = await api(`/api/brainstorm/${encodeURIComponent(roomId)}/messages`);
-      if (!res.ok) return;
+    async (roomId: string, before?: string) => {
+      const query = before ? `?before=${encodeURIComponent(before)}` : "";
+      const res = await api(`/api/brainstorm/${encodeURIComponent(roomId)}/messages${query}`);
+      if (!res.ok) { setBrainstormNotice((prev) => ({ ...prev, [roomId]: "Gagal memuat riwayat." })); return; }
       const data = await res.json().catch(() => null);
-      if (Array.isArray(data?.messages)) setBrainstormMessages((prev) => ({ ...prev, [roomId]: data.messages }));
+      if (Array.isArray(data?.messages)) {
+        setBrainstormMessages((prev) => {
+          const current = prev[roomId] ?? [];
+          const existing = new Set(current.map((message) => message.id));
+          const older = data.messages.filter((message: BrainstormMessage) => !existing.has(message.id));
+          return { ...prev, [roomId]: before ? [...older, ...current] : data.messages };
+        });
+        setBrainstormBefore((prev) => ({ ...prev, [roomId]: data.nextBefore ?? null }));
+      }
     },
     [api]
   );
@@ -615,7 +626,6 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
 
     if (!cleanText && !imageUrl && !attachmentText) return "Pesan tidak boleh kosong.";
 
-    const activeRoom = brainstormRooms.find((r) => r.id === roomId);
     const tempId = `temp-${Date.now()}`;
     const optimistic: BrainstormMessage = {
       id: tempId,
@@ -630,14 +640,8 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
     };
     setBrainstormMessages((prev) => ({ ...prev, [roomId]: [...(prev[roomId] ?? []), optimistic] }));
     setBrainstormTyping(roomId);
-    const memberNames = activeRoom?.members.map((m) => m.name) ?? [];
-    let labelIdx = 0;
-    setBrainstormTypingLabel(memberNames[0] ? `${memberNames[0]} mengetik...` : "Mengetik...");
-
-    const labelInterval = memberNames.length > 1 ? window.setInterval(() => {
-      labelIdx = (labelIdx + 1) % memberNames.length;
-      setBrainstormTypingLabel(`${memberNames[labelIdx]} mengetik...`);
-    }, 2200) : null;
+    setBrainstormNotice((prev) => ({ ...prev, [roomId]: "" }));
+    setBrainstormTypingLabel("Memproses pesan...");
 
     try {
       const res = await api(`/api/brainstorm/${encodeURIComponent(roomId)}/chat`, {
@@ -646,7 +650,6 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
         body: JSON.stringify({ content: cleanText, imageUrl, attachmentName, attachmentText }),
       });
       const data = await res.json().catch(() => null);
-      if (labelInterval) window.clearInterval(labelInterval);
       setBrainstormTyping(null);
       setBrainstormTypingLabel(null);
 
@@ -684,10 +687,14 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
           await new Promise((r) => setTimeout(r, 300));
         }
       }
+      const failed = Array.isArray(data.failedTalents) ? data.failedTalents : [];
+      if (failed.length) {
+        const names = failed.map((item: { name?: unknown }) => typeof item.name === "string" ? item.name : "Talent").join(", ");
+        setBrainstormNotice((prev) => ({ ...prev, [roomId]: `${names} belum berhasil menjawab. Respons lain tetap tersimpan; mention ulang hanya talent yang gagal bila diperlukan.` }));
+      }
       fetchBrainstormRooms();
       return null;
     } catch {
-      if (labelInterval) window.clearInterval(labelInterval);
       setBrainstormTyping(null);
       setBrainstormTypingLabel(null);
       setBrainstormMessages((prev) => ({
@@ -1841,6 +1848,12 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
                   sceneCanonical={room.sceneCanonical}
                   members={room.members}
                   messages={brainstormMessages[activeBrainstormId] ?? []}
+                  notice={brainstormNotice[activeBrainstormId]}
+                  hasOlder={Boolean(brainstormBefore[activeBrainstormId])}
+                  onLoadOlder={() => {
+                    const before = brainstormBefore[activeBrainstormId];
+                    if (before) void fetchBrainstormMessages(activeBrainstormId, before);
+                  }}
                   isTyping={brainstormTyping === activeBrainstormId}
                   typingLabel={brainstormTypingLabel}
                   characters={characters}

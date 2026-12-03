@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { asc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { brainstormMessages, brainstormRoomMembers, brainstormRooms, characters } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
@@ -7,7 +7,7 @@ import { ensureDb } from "@/lib/dbReady";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> }) {
+export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   await ensureDb();
   const user = await requireUser();
   if (!user) return NextResponse.json({ error: "Kamu belum masuk." }, { status: 401 });
@@ -15,12 +15,30 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
   const [room] = await db.select().from(brainstormRooms).where(eq(brainstormRooms.id, id)).limit(1);
   if (!room || room.userId !== user.id) return NextResponse.json({ error: "Meja tidak ditemukan." }, { status: 404 });
 
+  const before = new URL(req.url).searchParams.get("before");
+  let cursorFound = false;
+  if (before) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(before)) {
+      return NextResponse.json({ error: "Penanda riwayat tidak valid." }, { status: 400 });
+    }
+    const [cursor] = await db.select({ id: brainstormMessages.id })
+      .from(brainstormMessages)
+      .where(and(eq(brainstormMessages.roomId, id), eq(brainstormMessages.id, before)))
+      .limit(1);
+    if (!cursor) return NextResponse.json({ error: "Penanda riwayat tidak ditemukan." }, { status: 400 });
+    cursorFound = true;
+  }
   const msgs = await db
     .select()
     .from(brainstormMessages)
-    .where(eq(brainstormMessages.roomId, id))
-    .orderBy(asc(brainstormMessages.createdAt))
-    .limit(200);
+    .where(and(eq(brainstormMessages.roomId, id), cursorFound
+      ? sql`(${brainstormMessages.createdAt}, ${brainstormMessages.id}) < (SELECT "created_at", "id" FROM "brainstorm_messages" WHERE "room_id" = ${id} AND "id" = ${before})`
+      : undefined))
+    .orderBy(desc(brainstormMessages.createdAt), desc(brainstormMessages.id))
+    .limit(201);
+  const hasMore = msgs.length > 200;
+  if (hasMore) msgs.pop();
+  msgs.reverse();
 
   // Enrich assistant messages with character name/avatar
   const charMap = new Map<string, { name: string; avatarUrl: string | null }>();
@@ -50,7 +68,7 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
     };
   });
 
-  return NextResponse.json({ messages: out });
+  return NextResponse.json({ messages: out, hasMore, nextBefore: hasMore ? msgs[0]?.id : null });
 }
 
 export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
