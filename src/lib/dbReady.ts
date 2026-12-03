@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { characters } from "@/db/schema";
 import { generateCharacterPin } from "@/lib/contactPin";
 import { traceDbInitStep } from "@/lib/dbInitTrace";
+import { buildDbInitBatches, runDbInitBatches } from "@/lib/dbInitBatch";
 
 /**
  * DDL idempoten — dijalankan otomatis sekali per instance server.
@@ -517,13 +518,11 @@ export function ensureDb(): Promise<void> {
   if (!readyPromise) {
     readyPromise = (async () => {
       const started = Date.now();
-      console.info(`[db-init] schema started (${DDL.length} statements)`);
-      for (let index = 0; index < DDL.length; index++) {
-        await traceDbInitStep(`schema statement ${index + 1}/${DDL.length}`, () => db.execute(DDL[index]));
-        if ((index + 1) % 25 === 0) {
-          console.info(`[db-init] schema progress ${index + 1}/${DDL.length} after ${Date.now() - started}ms`);
-        }
-      }
+      const batches = buildDbInitBatches(DDL);
+      console.info(`[db-init] schema started (${DDL.length} statements, ${batches.length} batches)`);
+      await runDbInitBatches(batches, (batch, index) =>
+        traceDbInitStep(`schema batch ${index + 1}/${batches.length}`, () => db.execute(batch)),
+      );
       console.info(`[db-init] schema complete after ${Date.now() - started}ms`);
       const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
       if (adminEmail) {
