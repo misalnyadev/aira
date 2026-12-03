@@ -7,7 +7,10 @@ test('remove only repeated exact own labels without removing content', () => {
   assert.equal(stripOwnSpeakerPrefixes('[Kirana]: [Kirana]: Halo [Arissa]: teks', 'Kirana'), 'Halo [Arissa]: teks');
   assert.equal(stripOwnSpeakerPrefixes('[Arissa]: Halo', 'Kirana'), '[Arissa]: Halo');
   assert.equal(stripOwnSpeakerPrefixes('[A. (Zen)]: Halo', 'A. (Zen)'), 'Halo');
-  assert.equal(stripOwnSpeakerPrefixes('[Kirana]: ', 'Kirana'), '[Kirana]: ');
+  assert.equal(stripOwnSpeakerPrefixes('[Kirana]: ', 'Kirana'), '');
+  assert.equal(stripOwnSpeakerPrefixes('[Kirana]: [Kirana]:', 'Kirana'), '');
+  const bubbles = ['[Kirana]:', 'Jawaban lengkap.', '[Kirana]: Tambahan'];
+  assert.deepEqual(bubbles.map(text => stripOwnSpeakerPrefixes(text, 'Kirana').trim()).filter(Boolean), ['Jawaban lengkap.', 'Tambahan']);
 });
 test('detect explicit other labels and do not flag ordinary names', () => {
   assert.equal(hasOtherSpeakerLabel('[Arissa]: Halo', '1', members), true);

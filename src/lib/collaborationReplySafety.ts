@@ -9,8 +9,7 @@ export function stripOwnSpeakerPrefixes(text: string, name: string): string {
   const clean = name.trim();
   if (!clean) return text;
   const prefix = new RegExp(`^(?:\\s*\\[${escapeRegExp(clean)}\\]\\s*:\\s*)+`, "iu");
-  const stripped = text.replace(prefix, "");
-  return stripped.trim() ? stripped : text;
+  return text.replace(prefix, "");
 }
 
 /** Detect explicit bracketed labels for another room member, not ordinary mentions. */
