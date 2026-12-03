@@ -1,3 +1,4 @@
+import { hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripOwnSpeakerPrefixes } from "@/lib/collaborationReplySafety";
 import { selectMentionedTalents } from "@/lib/talentMentions";
 import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
 import { NextResponse } from "next/server";
@@ -160,16 +161,21 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   // History yang berkembang selama giliran meja ini; userText ditambahkan oleh generateBubbles.
   const evolvingHistory = [...baseHistory];
   let currentTurnInHistory = false;
-  const failedTalents: { characterId: string; name: string }[] = [];
+  const failedTalents: { characterId: string; name: string; reason?: "identity_mismatch" }[] = [];
 
   for (let idx = 0; idx < selected.length; idx++) {
     const character = selected[idx];
+    const turnStarted = Date.now();
+    let stage = "provider-selection";
+    console.info(`[collab-turn] ${idx + 1}/${selected.length} started`);
     try {
       const candidates = await pickProviderCandidates(user.id, character.providerId, autoFallback);
       if (!candidates.length) {
         failedTalents.push({ characterId: character.id, name: character.name });
+        console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=provider-selection category=no_provider duration_ms=${Date.now() - turnStarted}`);
         continue;
       }
+      stage = "context";
       const anchor = buildBrainstormAnchor(memberInfos, character.name, roomMode);
       // Sedikit variasi: beri tahu urutan giliran
       const turnHint = `Giliranmu ke-${idx + 1} dari ${selected.length} karakter di ruangan ini.`;
@@ -203,7 +209,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       // Jika ada pesan assistant sebelumnya di giliran ini, masukkan ke history untuk koherensi
       // (sudah ada di evolvingHistory)
 
-      const result = await generateBubbles({
+      stage = "generation";
+      let identityAttempts = 0;
+      const checked = await retryMismatchedReply(() => {
+        identityAttempts++;
+        return generateBubbles({
         userId: user.id,
         character: character as any,
         candidates,
@@ -211,14 +221,25 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         image,
         history: evolvingHistory,
         userProfile: profile,
-        memoryExtras: brainstormExtras,
+        memoryExtras: identityAttempts === 1 ? brainstormExtras : {
+          ...brainstormExtras,
+          sceneAnchor: `${brainstormExtras.sceneAnchor}\nJawaban sebelumnya mengandung label dialog peserta lain. Jawab ulang hanya sebagai dirimu, tanpa label atau dialog peserta lain.`,
+        },
       });
+      }, (reply) => reply.bubbles.some((bubble) => hasOtherSpeakerLabel(bubble, character.id, charRows)));
+      if (!checked.ok) {
+        failedTalents.push({ characterId: character.id, name: character.name, reason: "identity_mismatch" });
+        console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=generation category=identity_mismatch retried=true duration_ms=${Date.now() - turnStarted}`);
+        continue;
+      }
+      const result = checked.value;
+      stage = "save";
 
       // Pecah per bubble jadi baris terpisah (biar tampil sebagai gelembung terpisah, bukan [[NEXT]] mentah)
       const prepared = result.bubbles
         .map((raw) => {
           const parsed = extractCallReplyEmotion(raw);
-          const text = (parsed.cleanText || raw).trim();
+          const text = stripOwnSpeakerPrefixes((parsed.cleanText || raw).trim(), character.name);
           return text ? { content: text, emotion: (parsed.emotion as string) || null } : null;
         })
         .filter(Boolean) as { content: string; emotion: string | null }[];
@@ -249,7 +270,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       for (const item of toSave) {
         evolvingHistory.push({ role: "assistant", content: `[${character.name}]: ${item.content}` });
       }
-    } catch {
+      console.info(`[collab-turn] ${idx + 1}/${selected.length} completed duration_ms=${Date.now() - turnStarted} fallback=${result.fallbackUsed} key_rotated=${result.keyRotated} identity_retry=${checked.retried}`);
+    } catch (error) {
+      console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=${stage} category=${stage === "generation" ? safeFailureCategory(error) : "unknown"} duration_ms=${Date.now() - turnStarted}`);
       // Preserve earlier replies and report failure without provider secrets.
       failedTalents.push({ characterId: character.id, name: character.name });
       continue;
