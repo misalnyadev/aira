@@ -689,8 +689,11 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
       }
       const failed = Array.isArray(data.failedTalents) ? data.failedTalents : [];
       if (failed.length) {
-        const names = failed.map((item: { name?: unknown }) => typeof item.name === "string" ? item.name : "Talent").join(", ");
-        setBrainstormNotice((prev) => ({ ...prev, [roomId]: `${names} belum berhasil menjawab. Respons lain tetap tersimpan; mention ulang hanya talent yang gagal bila diperlukan.` }));
+        const names = failed.map((item: { name?: unknown; reason?: unknown }) => {
+          const name = typeof item.name === "string" ? item.name : "Talent";
+          return item.reason === "identity_mismatch" ? `${name} (label talent lain masih muncul setelah dicoba ulang)` : name;
+        }).join(", ");
+        setBrainstormNotice((prev) => ({ ...prev, [roomId]: `${names} belum berhasil menjawab. Respons dengan label keliru yang masih terdeteksi tidak ditampilkan. Respons lain tetap tersimpan; mention ulang hanya talent yang gagal bila diperlukan.` }));
       }
       fetchBrainstormRooms();
       return null;
