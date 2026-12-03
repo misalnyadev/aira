@@ -2,6 +2,7 @@ import { isNull, or, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { characters } from "@/db/schema";
 import { generateCharacterPin } from "@/lib/contactPin";
+import { traceDbInitStep } from "@/lib/dbInitTrace";
 
 /**
  * DDL idempoten — dijalankan otomatis sekali per instance server.
@@ -515,19 +516,25 @@ let readyPromise: Promise<void> | null = null;
 export function ensureDb(): Promise<void> {
   if (!readyPromise) {
     readyPromise = (async () => {
-      for (const statement of DDL) {
-        await db.execute(statement);
+      const started = Date.now();
+      console.info(`[db-init] schema started (${DDL.length} statements)`);
+      for (let index = 0; index < DDL.length; index++) {
+        await traceDbInitStep(`schema statement ${index + 1}/${DDL.length}`, () => db.execute(DDL[index]));
+        if ((index + 1) % 25 === 0) {
+          console.info(`[db-init] schema progress ${index + 1}/${DDL.length} after ${Date.now() - started}ms`);
+        }
       }
+      console.info(`[db-init] schema complete after ${Date.now() - started}ms`);
       const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
       if (adminEmail) {
-        await db.execute(
+        await traceDbInitStep("admin update", () => db.execute(
           sql`UPDATE "users"
               SET "is_admin" = true,
                   "character_quota" = GREATEST("character_quota", 50)
               WHERE lower("email") = ${adminEmail}`
-        );
+        ));
       }
-      await backfillMissingCharacterPins();
+      await traceDbInitStep("pin backfill", () => backfillMissingCharacterPins());
     })().catch((err) => {
       // Reset supaya percobaan berikutnya bisa mencoba lagi.
       readyPromise = null;
