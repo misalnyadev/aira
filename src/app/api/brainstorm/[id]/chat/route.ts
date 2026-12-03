@@ -270,7 +270,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         })
         .filter(Boolean) as { content: string; emotion: string | null }[];
 
-      const toSave = prepared.length ? prepared : [{ content: result.bubbles.join(" ").trim(), emotion: null }];
+      if (!prepared.length) {
+        failedTalents.push({ characterId: character.id, name: character.name });
+        console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=save category=empty_reply duration_ms=${Date.now() - turnStarted}`);
+        continue;
+      }
+      const toSave = prepared;
 
       for (let bIdx = 0; bIdx < toSave.length; bIdx++) {
         const item = toSave[bIdx];
