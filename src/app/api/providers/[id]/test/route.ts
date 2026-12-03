@@ -1,3 +1,4 @@
+import { traceProviderStage } from "@/lib/providerTrace";
 import { NextResponse } from "next/server";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
@@ -30,19 +31,19 @@ export const maxDuration = 30;
  * sehat langsung dinaikkan menjadi key utama.
  */
 export async function POST(_req: Request, context: { params: Promise<{ id: string }> }) {
-  await ensureDb();
+  await traceProviderStage("test db-init", () => ensureDb());
 
-  const user = await requireUser();
+  const user = await traceProviderStage("test auth", () => requireUser());
   if (!user) {
     return NextResponse.json({ ok: false, error: "Kamu belum masuk." }, { status: 401 });
   }
 
   const { id } = await context.params;
-  const [provider] = await db
+  const [provider] = await traceProviderStage("test provider-lookup", () => db
     .select()
     .from(apiProviders)
     .where(and(eq(apiProviders.id, id), eq(apiProviders.userId, user.id)))
-    .limit(1);
+    .limit(1));
 
   if (!provider) {
     return NextResponse.json({ ok: false, error: "Provider tidak ditemukan." }, { status: 404 });
@@ -64,7 +65,7 @@ export async function POST(_req: Request, context: { params: Promise<{ id: strin
   const failures: string[] = [];
   for (let i = 0; i < attempts.length; i++) {
     try {
-      await generateCharacterReply(provider.type as ProviderType, {
+      await traceProviderStage("test upstream", () => generateCharacterReply(provider.type as ProviderType, {
         apiKey: attempts[i],
         model: activeModel,
         baseUrl: provider.baseUrl,
@@ -72,7 +73,7 @@ export async function POST(_req: Request, context: { params: Promise<{ id: strin
         history: [],
         userText: 'Tes koneksi. Balas hanya dengan satu kata: "siap".',
         image: null,
-      });
+      }));
 
       let currentRow = provider;
       const promoted = promoteKeyAtIndex(provider.apiKey, backups, i);
@@ -106,12 +107,12 @@ export async function POST(_req: Request, context: { params: Promise<{ id: strin
       if (!triedHeal && err instanceof AiProviderError && err.status === 404) {
         triedHeal = true;
         try {
-          const { models } = await listProviderModels(
+          const { models } = await traceProviderStage("test model-discovery", () => listProviderModels(
             provider.type as ProviderType,
             attempts.slice(i),
             provider.baseUrl,
             4_500
-          );
+          ));
           const nextModel = pickBestAvailableModel(models, provider.type as ProviderType, null);
           if (nextModel && nextModel !== activeModel) {
             healedFrom = activeModel;

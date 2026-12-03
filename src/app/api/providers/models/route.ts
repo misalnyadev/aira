@@ -1,3 +1,4 @@
+import { traceProviderStage } from "@/lib/providerTrace";
 import { NextResponse } from "next/server";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
@@ -24,9 +25,9 @@ export const maxDuration = 30;
  *   mengetik ulang API key.
  */
 export async function POST(req: Request) {
-  await ensureDb();
+  await traceProviderStage("models db-init", () => ensureDb());
 
-  const user = await requireUser();
+  const user = await traceProviderStage("models auth", () => requireUser());
   if (!user) {
     return NextResponse.json({ ok: false, error: "Kamu belum masuk." }, { status: 401 });
   }
@@ -59,11 +60,11 @@ export async function POST(req: Request) {
   let storedBaseUrl: string | null = null;
 
   if (typeof providerId === "string" && providerId.trim()) {
-    const [existing] = await db
+    const [existing] = await traceProviderStage("models provider-lookup", () => db
       .select()
       .from(apiProviders)
       .where(and(eq(apiProviders.id, providerId.trim()), eq(apiProviders.userId, user.id)))
-      .limit(1);
+      .limit(1));
 
     if (existing && existing.type === providerType) {
       const backups = parseBackupKeys(existing.backupKeys, existing.apiKey);
@@ -94,11 +95,11 @@ export async function POST(req: Request) {
   }
 
   try {
-    const { models, usedKeyIndex } = await listProviderModels(
+    const { models, usedKeyIndex } = await traceProviderStage("models upstream", () => listProviderModels(
       providerType,
       keys,
       resolvedBaseUrl
-    );
+    ));
     const recommended = pickDynamicRecommendedModels(models, providerType);
     const cleanCurrent = typeof currentModel === "string" ? currentModel.trim() : "";
     const bestModel = pickBestAvailableModel(models, providerType, cleanCurrent || null);
