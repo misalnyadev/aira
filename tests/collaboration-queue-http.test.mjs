@@ -477,7 +477,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds]]);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
-      await db.query('DROP TABLE collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
+      await db.query('DROP TABLE collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_bubbles, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
     }
     await db.end();
   }
