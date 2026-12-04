@@ -49,6 +49,9 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   let schemaCreated = false;
   try {
     await db.connect();
+    const testPage = await fetch(`${origin}/dev/collaboration-queue`, { signal: AbortSignal.timeout(30000) });
+    assert.equal(testPage.status, 200);
+    assert.match(await testPage.text(), /Uji lokal antrean kolaborasi/);
     // Trigger regular test DB initialization with an invalid test-only cookie.
     await http('GET', null, 'aisherly_session=invalid');
     const count = await db.query("SELECT (SELECT count(*) FROM users)::int AS users, to_regclass('public.collaboration_jobs') AS jobs");

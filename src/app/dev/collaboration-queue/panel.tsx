@@ -1,0 +1,149 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { localQueueClient, type LocalQueueStatus } from "@/lib/collaborationQueue/localClient";
+
+type Room = { id: string; title: string; members: { characterId: string; name: string }[] };
+type Message = { id: string; role: string; characterName?: string | null; content: string };
+const client = localQueueClient((url, options) => fetch(url, options));
+const labels: Record<LocalQueueStatus["turns"][number]["status"], string> = {
+  waiting: "Menunggu", running: "Sedang diproses", succeeded: "Berhasil", failed: "Gagal", uncertain: "Hasil belum pasti", skipped: "Dilewati",
+};
+
+/** Text-only test harness; no production UI or automatic provider retries. */
+export function LocalQueuePanel() {
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [roomId, setRoomId] = useState("");
+  const [message, setMessage] = useState("");
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [queue, setQueue] = useState<LocalQueueStatus | null>(null);
+  const [lastJobId, setLastJobId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [notice, setNotice] = useState("Masuk ke akun uji, lalu muat daftar ruangan. Jangan gunakan data asli.");
+  const [needsCheck, setNeedsCheck] = useState(false);
+  const room = rooms.find((item) => item.id === roomId);
+  const next = queue?.turns.find((turn) => !["succeeded", "failed", "skipped"].includes(turn.status));
+  const name = (id: string) => room?.members.find((member) => member.characterId === id)?.name ?? "Talent";
+
+  async function loadMessages(id: string) {
+    const response = await fetch(`/api/brainstorm/${encodeURIComponent(id)}/messages`, { cache: "no-store" });
+    if (!response.ok) throw new Error("messages unavailable");
+    const data = await response.json();
+    setMessages(Array.isArray(data.messages) ? data.messages : []);
+  }
+  async function perform(fn: () => Promise<void>) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try { await fn(); }
+    catch { setNotice("Koneksi atau permintaan gagal. Periksa antrean dan riwayat sebelum mengulang; jangan kirim ulang otomatis."); setNeedsCheck(true); }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+  function loadRooms() {
+    void perform(async () => {
+      const response = await fetch("/api/brainstorm", { cache: "no-store" });
+      if (!response.ok) throw new Error("rooms unavailable");
+      const data = await response.json();
+      setRooms(Array.isArray(data.rooms) ? data.rooms : []);
+      setNotice("Pilih ruangan uji, lalu periksa status.");
+    });
+  }
+  function inspect(id: string, jobId?: string) {
+    void perform(async () => {
+      const status = await client.status(id, jobId);
+      await loadMessages(id);
+      setQueue(status);
+      if (status && (!lastJobId || status.jobId === lastJobId)) setLastJobId(status.jobId);
+      const unresolvedId = Boolean(lastJobId && (!status || status.jobId !== lastJobId));
+      setNeedsCheck(unresolvedId);
+      setNotice(unresolvedId
+        ? "ID terakhir belum terkonfirmasi. Jangan kirim ulang; periksa ID terakhir dan riwayat."
+        : status ? "Status dimuat; tidak ada giliran yang dijalankan otomatis." : "Tidak ada antrean aktif. Periksa riwayat sebelum mengirim pesan baru.");
+    });
+  }
+  function create() {
+    const text = message.trim();
+    if (!roomId || !text || queue?.status === "active" || needsCheck) return;
+    void perform(async () => {
+      const jobId = crypto.randomUUID();
+      setLastJobId(jobId);
+      try { window.sessionStorage.setItem(`local-queue-job:${roomId}`, jobId); } catch { /* ID remains in memory for this tab. */ }
+      await client.create(roomId, jobId, text);
+      setMessage("");
+      const status = await client.status(roomId, jobId);
+      await loadMessages(roomId);
+      setQueue(status);
+      setNeedsCheck(false);
+      setNotice("Pesan tersimpan. Jalankan giliran secara manual untuk tes.");
+    });
+  }
+  function step() {
+    if (!roomId || !queue || next?.status !== "waiting") return;
+    void perform(async () => {
+      await client.step(roomId, queue.jobId);
+      const status = await client.status(roomId, queue.jobId);
+      await loadMessages(roomId);
+      setQueue(status);
+      setNotice("Giliran diproses. Periksa hasil sebelum melanjutkan.");
+    });
+  }
+  function resolve(choice: "retry" | "skip") {
+    if (!roomId || !queue || next?.status !== "uncertain") return;
+    void perform(async () => {
+      const result = await client.resolve(roomId, queue.jobId, next.ordinal, choice, next.uncertaintyVersion);
+      const status = await client.status(roomId, queue.jobId);
+      await loadMessages(roomId);
+      setQueue(status);
+      setNotice(result.changed ? "Pilihan dicatat. Giliran berikutnya tidak dimulai otomatis." : "Status sudah berubah. Periksa kembali.");
+    });
+  }
+
+  return (
+    <main className="mx-auto max-w-3xl space-y-4 p-4 text-sm">
+      <h1 className="text-xl font-semibold">Uji lokal antrean kolaborasi</h1>
+      <p>Halaman ini hanya untuk database uji lokal. Belum terhubung ke tampilan chat production; hanya mendukung pesan teks.</p>
+      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={loadRooms} disabled={busy}>Muat ruangan uji</button>
+      <label className="block">Ruangan
+        <select className="ml-2 max-w-full rounded border p-2" value={roomId} disabled={busy} onChange={(event) => {
+          const selected = event.target.value;
+          let remembered = "";
+          try { remembered = window.sessionStorage.getItem(`local-queue-job:${selected}`) ?? ""; } catch { /* No persistent browser state. */ }
+          setRoomId(selected); setQueue(null); setLastJobId(remembered); setMessages([]); setNeedsCheck(true);
+          setNotice(remembered ? "Periksa ID terakhir dan riwayat sebelum mengirim." : "Periksa antrean aktif dan riwayat sebelum mengirim.");
+        }}>
+          <option value="">Pilih ruangan</option>
+          {rooms.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
+        </select>
+      </label>
+      <div className="flex flex-wrap gap-2">
+        <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" disabled={!roomId || busy} onClick={() => inspect(roomId)}>Periksa antrean aktif</button>
+        {lastJobId && <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" disabled={busy} onClick={() => inspect(roomId, lastJobId)}>Periksa ID terakhir</button>}
+      </div>
+      <p role="status">{notice}</p>
+      {queue && <section className="space-y-2 rounded border p-3" aria-label="Status antrean">
+        <p>Antrean: {queue.status === "active" ? "aktif" : "selesai"}</p>
+        <ol className="list-inside list-decimal">
+          {queue.turns.map((turn) => <li key={turn.ordinal}>{name(turn.characterId)}: {labels[turn.status]}{turn.failureReason ? ` (${turn.failureReason})` : ""}</li>)}
+        </ol>
+        {next?.status === "waiting" && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={step}>Jalankan satu giliran</button>}
+        {next?.status === "running" && <p>Giliran masih berjalan. Periksa status lagi tanpa mengirim ulang.</p>}
+        {next?.status === "uncertain" && <div className="space-y-2">
+          <p>Hasil belum pasti. Mencoba ulang dapat memanggil provider dan memakai kuota lagi.</p>
+          <div className="flex gap-2">
+            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={() => resolve("retry")}>Izinkan coba lagi</button>
+            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={() => resolve("skip")}>Lewati giliran</button>
+          </div>
+        </div>}
+      </section>}
+      <section className="space-y-2 rounded border p-3" aria-label="Riwayat ruang uji">
+        <h2 className="font-semibold">Riwayat terbaru</h2>
+        {messages.map((item) => <p key={item.id}><strong>{item.role === "user" ? "Pengguna" : item.characterName || "Talent"}:</strong> {item.content}</p>)}
+      </section>
+      <label className="block">Pesan uji (teks saja)
+        <textarea className="mt-1 block w-full rounded border p-2" value={message} onChange={(event) => setMessage(event.target.value)} disabled={!roomId || busy || needsCheck || queue?.status === "active"} />
+      </label>
+      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={create} disabled={!roomId || !message.trim() || busy || needsCheck || queue?.status === "active"}>Simpan pesan uji</button>
+    </main>
+  );
+}

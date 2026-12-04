@@ -1,0 +1,34 @@
+/** Explicit, one-request operations for the local-only queue test panel. */
+export type LocalQueueStatus = {
+  jobId: string;
+  roomId: string;
+  userMessageId: string;
+  status: "active" | "completed";
+  turns: { ordinal: number; characterId: string; status: "waiting" | "running" | "succeeded" | "failed" | "uncertain" | "skipped"; failureReason: string | null; uncertaintyVersion: number }[];
+};
+type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
+export class LocalQueueClientError extends Error {
+  constructor(public readonly status: number) { super("Permintaan antrean belum berhasil. Periksa status dan riwayat sebelum mengulang."); }
+}
+export function localQueueClient(fetcher: Fetcher) {
+  const url = (roomId: string) => `/api/brainstorm/${encodeURIComponent(roomId)}/queue`;
+  async function request(path: string, init?: RequestInit) {
+    const response = await fetcher(path, init);
+    if (!response.ok) throw new LocalQueueClientError(response.status);
+    return response.json();
+  }
+  const post = (roomId: string, data: object) => request(url(roomId), {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  });
+  return {
+    async status(roomId: string, jobId?: string): Promise<LocalQueueStatus | null> {
+      const suffix = jobId ? `?jobId=${encodeURIComponent(jobId)}` : "";
+      return (await request(`${url(roomId)}${suffix}`, { cache: "no-store" })).queue ?? null;
+    },
+    create(roomId: string, jobId: string, content: string) { return post(roomId, { action: "create", jobId, content }); },
+    step(roomId: string, jobId: string) { return post(roomId, { action: "step", jobId }); },
+    resolve(roomId: string, jobId: string, ordinal: number, choice: "retry" | "skip", uncertaintyVersion: number) {
+      return post(roomId, { action: "resolve", jobId, ordinal, choice, uncertaintyVersion });
+    },
+  };
+}

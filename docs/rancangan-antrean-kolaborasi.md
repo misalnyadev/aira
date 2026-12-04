@@ -53,3 +53,9 @@ Saat Next mendengarkan pada `0.0.0.0`, URL request internal dapat memakai alamat
 
 
 Tes HTTP lokal memeriksa bahwa route chat lama, hapus riwayat dan hapus ruang menolak aksi dalam mode uji. Perilaku tersebut tidak berlaku pada production atau development biasa. Pengujian belum mencakup perubahan karakter melalui endpoint lain, server lain yang berbagi database, migrasi production, atau pemulihan UI.
+
+### Panel uji lokal
+
+`/dev/collaboration-queue` hanya tersedia saat gerbang API uji lokal aktif dan tidak tersedia pada build production. Panel terpisah ini hanya untuk pesan teks di database uji: pilih ruang, periksa status/riwayat, buat antrean, jalankan satu giliran tiap klik, dan pilih ulang/lewati bila hasil tidak pasti. Ia tidak otomatis melanjutkan atau mengulang panggilan, dan menyimpan hanya ID antrean terakhir di sessionStorage tab agar dapat diperiksa kembali. Jika koneksi putus dan ID belum terkonfirmasi, panel tetap memblokir pengiriman baru; keberadaan pesan/antrean harus diperiksa. SessionStorage bisa tidak tersedia atau hilang saat tab ditutup, sehingga ini bukan jaminan pemulihan production.
+
+Tes HTTP lokal memeriksa halaman dirender dan API, sementara tes transport memeriksa tidak ada retry otomatis. Tombol, interaksi browser, tata letak ponsel, TTS, lampiran, integrasi tampilan chat, continuity memory dan pemulihan lintas perangkat belum diuji atau diimplementasikan.
