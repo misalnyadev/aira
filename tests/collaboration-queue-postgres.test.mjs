@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
-import { createQueue, claimNextTurn, finishTurn, readQueueStatus, resolveUncertainTurn } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, finishTurn, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity } from '../src/lib/collaborationQueue/store.ts';
 
 // Explicit opt-in: only an isolated local PostgreSQL server, never DATABASE_URL.
 const url = process.env.COLLABORATION_QUEUE_LOCAL_PG;
@@ -20,7 +20,9 @@ test('PostgreSQL: concurrent submissions, claims and stale completions', { skip:
   try {
     await admin.query(`CREATE SCHEMA "${schema}"`);
     await admin.query(`SET search_path TO "${schema}"`);
-    await admin.query(`CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL);
+    await admin.query(`CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL, scene_canonical boolean NOT NULL DEFAULT false, title text NOT NULL DEFAULT '', updated_at timestamptz NOT NULL DEFAULT now());
+      CREATE TABLE characters(id uuid PRIMARY KEY, user_id uuid NOT NULL, name text NOT NULL, memory_enabled boolean NOT NULL);
+      CREATE TABLE character_continuity_memories(id uuid PRIMARY KEY, user_id uuid NOT NULL, character_id uuid NOT NULL, source_room_id uuid NOT NULL, source_message_id uuid NOT NULL, source_mode text NOT NULL, continuity_status text NOT NULL, title text NOT NULL, summary text NOT NULL, occurred_at timestamptz NOT NULL, UNIQUE(character_id,source_message_id));
       CREATE TABLE brainstorm_room_members(room_id uuid NOT NULL REFERENCES brainstorm_rooms(id), character_id uuid NOT NULL);
       CREATE TABLE brainstorm_messages(id uuid PRIMARY KEY, room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
         role text NOT NULL, character_id uuid, content text, image_url text, attachment_name text, attachment_text text,
@@ -33,8 +35,11 @@ test('PostgreSQL: concurrent submissions, claims and stale completions', { skip:
     }
     const [a, b, lock] = clients;
     const userId = randomUUID(), roomId = randomUUID(), characterIds = [randomUUID(), randomUUID()];
-    await admin.query("INSERT INTO brainstorm_rooms VALUES($1,$2,'scene')", [roomId, userId]);
-    for (const id of characterIds) await admin.query('INSERT INTO brainstorm_room_members VALUES($1,$2)', [roomId, id]);
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [roomId, userId]);
+    for (const id of characterIds) {
+      await admin.query('INSERT INTO characters VALUES($1,$2,$3,true)', [id, userId, 'Test talent']);
+      await admin.query('INSERT INTO brainstorm_room_members VALUES($1,$2)', [roomId, id]);
+    }
     const input = { id: randomUUID(), roomId, userId, characterIds, content: '@all hi', imageUrl: null, attachmentName: null, attachmentText: null };
     const created = await Promise.all([createQueue(a, input), createQueue(b, input)]);
     assert.equal(created[0].userMessageId, created[1].userMessageId);
@@ -77,6 +82,26 @@ test('PostgreSQL: concurrent submissions, claims and stale completions', { skip:
       resolveUncertainTurn(b, input.id, userId, 1, 'skip', 1),
     ]);
     assert.deepEqual(decisions.sort(), [false, true]);
+    const next = await claimNextTurn(a, input.id, userId);
+    if (next.kind === 'claimed') {
+      assert.equal(await finishTurn(a, { jobId: input.id, userId, ordinal: 1, claimId: next.claimId, outcome: { kind: 'failed' } }), true);
+    } else assert.equal(next.kind, 'done');
+
+    // A toggle update in progress wins before finalization reads the toggle.
+    await lock.query('BEGIN');
+    await lock.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [characterIds[0]]);
+    const finalizerPid = (await a.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    const finalizePending = finalizeQueueContinuity(a, input.id, userId);
+    let toggleBlocked = false;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await admin.query('SELECT cardinality(pg_blocking_pids($1)) AS n', [finalizerPid])).rows[0].n > 0) { toggleBlocked = true; break; }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(toggleBlocked, true, 'finalization must wait for the toggle update');
+    await lock.query('COMMIT');
+    assert.equal((await finalizePending).kind, 'finalized');
+    assert.equal((await finalizeQueueContinuity(b, input.id, userId)).kind, 'already_finalized');
+    assert.deepEqual((await admin.query('SELECT character_id FROM character_continuity_memories')).rows.map((r) => r.character_id), [characterIds[1]]);
   } finally {
     if (clients[2]) await clients[2].query('ROLLBACK').catch(() => {});
     for (const client of clients) client.release();

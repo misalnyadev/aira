@@ -148,7 +148,7 @@ test('status recovery is owner-scoped and never claims or exposes secrets', asyn
     const done = await readQueueStatus(db, input.id, input.userId);
     assert.equal(done.status, 'completed');
     assert.equal(done.turns[1].failureReason, 'rate_limit');
-    assert.equal(await findActiveQueue(db, input.roomId, input.userId), null);
+    assert.equal(await findActiveQueue(db, input.roomId, input.userId), input.id); // completed but finalization pending
   } finally { await db.close(); }
 });
 

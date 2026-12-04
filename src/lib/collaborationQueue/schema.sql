@@ -5,9 +5,16 @@ CREATE TABLE collaboration_jobs (
   user_message_id uuid NOT NULL REFERENCES brainstorm_messages(id) ON DELETE CASCADE,
   payload_hash text NOT NULL,
   status text NOT NULL CHECK (status IN ('active', 'completed')),
+  continuity_finalized_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX collaboration_jobs_one_active_room ON collaboration_jobs(room_id) WHERE status = 'active';
+CREATE UNIQUE INDEX collaboration_jobs_one_active_room ON collaboration_jobs(room_id) WHERE status = 'active' OR continuity_finalized_at IS NULL;
+-- Snapshot the room participants, not private memory contents.
+CREATE TABLE collaboration_job_participants (
+  job_id uuid NOT NULL REFERENCES collaboration_jobs(id) ON DELETE CASCADE,
+  character_id uuid NOT NULL,
+  PRIMARY KEY (job_id, character_id)
+);
 CREATE TABLE collaboration_turns (
   job_id uuid NOT NULL REFERENCES collaboration_jobs(id) ON DELETE CASCADE,
   ordinal integer NOT NULL CHECK (ordinal >= 0),

@@ -68,6 +68,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     for (const [index, id] of ids.entries()) {
       await db.query('INSERT INTO characters(id,user_id,name,provider_id) VALUES($1,$2,$3,$4)', [id, userId, ['Sherly', 'Arka'][index], providerId]);
     }
+    await db.query('UPDATE characters SET memory_enabled=true WHERE id=$1', [ids[0]]);
     for (const room of [roomId, otherRoomId]) await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [room, userId]);
     for (const id of ids) await db.query('INSERT INTO brainstorm_room_members(id,room_id,character_id,created_at) VALUES($1,$2,$3,clock_timestamp())', [randomUUID(), roomId, id]);
     assert.equal((await http('GET', null, null)).status, 404);
@@ -110,6 +111,11 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(done.json.queue.status, 'completed');
     assert.deepEqual(done.json.queue.turns.map((t) => t.status), ['succeeded', 'succeeded']);
     assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [roomId])).rows[0].n, 2);
+    assert.equal((await http('GET')).json.queue.continuityFinalized, false);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);
+    assert.equal((await http('POST', { action: 'finalize', jobId })).json.result.kind, 'finalized');
+    assert.deepEqual((await db.query('SELECT character_id FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows.map((r) => r.character_id), [ids[0]]);
+    assert.equal((await http('POST', { action: 'finalize', jobId })).json.result.kind, 'already_finalized');
     assert.equal((await http('GET')).json.queue, null);
 
     // A lease expiration detected on status refresh must not call provider again.
@@ -131,7 +137,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query('DELETE FROM characters WHERE id=$1 OR id=$2', ids);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
-      await db.query('DROP TABLE collaboration_turn_messages, collaboration_turns, collaboration_jobs');
+      await db.query('DROP TABLE collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_jobs');
     }
     await db.end();
   }
