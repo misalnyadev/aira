@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import { createQueue, finalizeQueueContinuity } from '../src/lib/collaborationQueue/store.ts';
 import { acquireLegacyWriter, withLegacyWriter, releaseLegacyWriter, readLegacyWriter, revokeLegacyWriter } from '../src/lib/collaborationQueue/legacyWriterGate.ts';
 import { runLegacyWriterPrototype } from '../src/lib/collaborationQueue/legacyWriterPrototype.ts';
@@ -24,7 +25,7 @@ test('prototype gate serializes legacy writers with queued creation across conne
     await admin.query(`CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL, scene_canonical boolean NOT NULL DEFAULT false, title text NOT NULL DEFAULT '', updated_at timestamptz NOT NULL DEFAULT now());
       CREATE TABLE brainstorm_room_members(room_id uuid NOT NULL, character_id uuid NOT NULL);
       CREATE TABLE characters(id uuid PRIMARY KEY, user_id uuid NOT NULL, name text NOT NULL, memory_enabled boolean NOT NULL);
-      CREATE TABLE character_continuity_memories(id uuid PRIMARY KEY, user_id uuid NOT NULL, character_id uuid NOT NULL, source_room_id uuid NOT NULL, source_message_id uuid NOT NULL, source_mode text NOT NULL, continuity_status text NOT NULL, title text NOT NULL, summary text NOT NULL, occurred_at timestamptz NOT NULL, UNIQUE(character_id,source_message_id));
+      CREATE TABLE character_continuity_memories(id uuid PRIMARY KEY, user_id uuid NOT NULL, character_id uuid NOT NULL, source_room_id uuid NOT NULL, source_message_id uuid NOT NULL, source_mode text NOT NULL, continuity_status text NOT NULL, title text NOT NULL, summary text NOT NULL, occurred_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(character_id,source_message_id));
       CREATE TABLE brainstorm_messages(id uuid PRIMARY KEY, room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
         role text NOT NULL, character_id uuid, content text, image_url text, attachment_name text, attachment_text text, emotion text, created_at timestamptz NOT NULL DEFAULT now())`);
     await admin.query(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
@@ -144,6 +145,33 @@ test('prototype gate serializes legacy writers with queued creation across conne
     }), /finalize failed/);
     assert.deepEqual((await admin.query('SELECT content FROM brainstorm_messages WHERE room_id=$1', [rollbackRoom])).rows.map(row => row.content), ['rollback user']);
     assert.ok(await readLegacyWriter(queued, rollbackRoom, userId));
+
+    // Real legacy continuity writer participates in the same fenced connection.
+    // The global db module is initialized with the disposable local URL; this
+    // test supplies a drizzle wrapper on `legacy`, not its default pool.
+    process.env.DATABASE_URL = url;
+    const { recordRoomTurnContinuityMemories } = await import('../src/lib/continuityMemory.ts');
+    const memoryWriter = drizzle(legacy);
+    const continuityRoom = randomUUID(), sourceId = randomUUID(), enabledChar = randomUUID(), disabledChar = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [continuityRoom, userId]);
+    await admin.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','hello')", [sourceId, continuityRoom]);
+    const memoryInput = { userId, roomId: continuityRoom, sourceMessageId: sourceId, sourceMode: 'scene', sceneCanonical: false, roomTitle: ' Demo ', userText: 'hello', hasImage: false, occurredAt: new Date('2025-01-01T00:00:00Z'), participants: [{ characterId: enabledChar, memoryEnabled: true }, { characterId: disabledChar, memoryEnabled: false }], replies: [{ characterId: enabledChar, characterName: 'Talent', content: 'reply' }] };
+    const memoryGate = await acquireLegacyWriter(legacy, continuityRoom, userId);
+    assert.equal(memoryGate.kind, 'acquired');
+    await assert.rejects(withLegacyWriter(legacy, continuityRoom, userId, memoryGate.token, async () => {
+      await recordRoomTurnContinuityMemories(memoryInput, memoryWriter);
+      throw new Error('memory transaction rollback');
+    }), /memory transaction rollback/);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [continuityRoom])).rows[0].n, 0);
+    assert.equal((await withLegacyWriter(legacy, continuityRoom, userId, memoryGate.token, () => recordRoomTurnContinuityMemories(memoryInput, memoryWriter))).value, 1);
+    assert.equal((await withLegacyWriter(legacy, continuityRoom, userId, memoryGate.token, () => recordRoomTurnContinuityMemories(memoryInput, memoryWriter))).value, 1);
+    const storedMemory = (await admin.query('SELECT character_id,continuity_status,title,summary FROM character_continuity_memories WHERE source_room_id=$1', [continuityRoom])).rows;
+    assert.deepEqual(storedMemory, [{ character_id: enabledChar, continuity_status: 'practice', title: 'Demo', summary: 'Pengguna: hello\nTalent: reply' }]);
+    assert.equal(await revokeLegacyWriter(queued, continuityRoom, userId, memoryGate.gateId, true), true);
+    let called = false;
+    assert.equal((await withLegacyWriter(legacy, continuityRoom, userId, memoryGate.token, async () => { called = true; return recordRoomTurnContinuityMemories(memoryInput, memoryWriter); })).kind, 'stale');
+    assert.equal(called, false);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [continuityRoom])).rows[0].n, 1);
 
     const input = { id: jobId, roomId, userId, content: 'queue dummy', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] };
     await assert.rejects(acquireLegacyWriter(legacy, roomId, randomUUID()), /Room not found/);
