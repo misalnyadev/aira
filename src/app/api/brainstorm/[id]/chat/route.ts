@@ -1,3 +1,4 @@
+import { saveCollaborationBubbles } from "@/lib/collaborationBubbleSave";
 import { hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripModeratorNotes, stripOwnSpeakerPrefixes } from "@/lib/collaborationReplySafety";
 import { selectMentionedTalents } from "@/lib/talentMentions";
 import { collaborationTranscript } from "@/lib/collaborationTranscript";
@@ -278,22 +279,22 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       }
       const toSave = prepared;
 
-      for (let bIdx = 0; bIdx < toSave.length; bIdx++) {
-        const item = toSave[bIdx];
-        const [saved] = await db
-          .insert(brainstormMessages)
-          .values({
-            roomId,
-            role: "assistant",
-            characterId: character.id,
-            content: item.content,
-            emotion: item.emotion,
-            createdAt: new Date(Date.now() + idx * 100 + bIdx + 1),
-          })
-          .returning();
-        assistantReplies.push(saved);
-        emit({ type: "message", message: enrich(saved) });
-      }
+      // One SQL INSERT commits the whole turn or none of it. Publish only
+      // after it succeeds, so a failed insert never exposes partial bubbles.
+      const rows = toSave.map((item, bIdx) => ({
+        roomId,
+        role: "assistant",
+        characterId: character.id,
+        content: item.content,
+        emotion: item.emotion,
+        createdAt: new Date(Date.now() + idx * 100 + bIdx + 1),
+      }));
+      const savedRows = await saveCollaborationBubbles(
+        rows,
+        (values) => db.insert(brainstormMessages).values([...values]).returning(),
+        (saved) => emit({ type: "message", message: enrich(saved) }),
+      );
+      assistantReplies.push(...savedRows);
 
       // Simpan giliran user sekali di history, lalu tambahkan jawaban untuk karakter berikutnya.
       if (!currentTurnInHistory) {
