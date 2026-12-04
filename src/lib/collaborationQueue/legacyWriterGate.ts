@@ -20,9 +20,9 @@ export async function acquireLegacyWriter(client: QueueClient, roomId: string, u
     if (job.rows.length) return { kind: "queue_active" as const };
     const existing = await client.query("SELECT 1 FROM collaboration_legacy_writers WHERE room_id=$1", [roomId]);
     if (existing.rows.length) return { kind: "writer_active" as const };
-    const token = randomUUID();
-    await client.query("INSERT INTO collaboration_legacy_writers(room_id,token) VALUES($1,$2)", [roomId, token]);
-    return { kind: "acquired" as const, token };
+    const token = randomUUID(), gateId = randomUUID();
+    await client.query("INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)", [roomId, gateId, token]);
+    return { kind: "acquired" as const, token, gateId };
   });
 }
 
@@ -39,11 +39,34 @@ export async function withLegacyWriter<T>(client: QueueClient, roomId: string, u
   });
 }
 
-/** Caller must ensure its provider work has stopped. Losing the token requires a future explicit recovery design. */
+/** Normal release: caller must ensure its provider work has stopped. */
 export async function releaseLegacyWriter(client: QueueClient, roomId: string, userId: string, token: string) {
   return transaction(client, async () => {
     await lockRoom(client, roomId, userId);
     const result = await client.query("DELETE FROM collaboration_legacy_writers WHERE room_id=$1 AND token=$2 RETURNING room_id", [roomId, token]);
+    return result.rows.length === 1;
+  });
+}
+
+/** Owner-only metadata; the secret writer token is never returned. No provider calls. */
+export async function readLegacyWriter(client: QueueClient, roomId: string, userId: string) {
+  return transaction(client, async () => {
+    await lockRoom(client, roomId, userId);
+    const result = await client.query("SELECT gate_id,created_at FROM collaboration_legacy_writers WHERE room_id=$1", [roomId]);
+    return result.rows.length ? { gateId: result.rows[0].gate_id as string, createdAt: result.rows[0].created_at as Date } : null;
+  });
+}
+
+/**
+ * Explicit owner recovery of the exact inspected gate, not an automatic timeout.
+ * Revocation fences future writes, but does not cancel or prove the outcome of
+ * an in-flight provider call. The caller must warn and obtain confirmation.
+ */
+export async function revokeLegacyWriter(client: QueueClient, roomId: string, userId: string, gateId: string, confirmProviderMayStillRun: boolean) {
+  if (confirmProviderMayStillRun !== true) throw new Error("Explicit confirmation required");
+  return transaction(client, async () => {
+    await lockRoom(client, roomId, userId);
+    const result = await client.query("DELETE FROM collaboration_legacy_writers WHERE room_id=$1 AND gate_id=$2 RETURNING room_id", [roomId, gateId]);
     return result.rows.length === 1;
   });
 }

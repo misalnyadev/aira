@@ -12,6 +12,7 @@ CREATE UNIQUE INDEX collaboration_jobs_one_active_room ON collaboration_jobs(roo
 -- Experimental bridge: legacy writes require a token; never auto-expire it.
 CREATE TABLE collaboration_legacy_writers (
   room_id uuid PRIMARY KEY REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
+  gate_id uuid NOT NULL UNIQUE,
   token uuid NOT NULL UNIQUE,
   created_at timestamptz NOT NULL DEFAULT now()
 );
