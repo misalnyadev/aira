@@ -82,6 +82,12 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { ...create, content: '@all berubah' })).status, 409);
     assert.equal((await http('GET', null, auth, `${origin}/api/brainstorm/${otherRoomId}/queue?jobId=${jobId}`)).status, 404);
     assert.deepEqual((await http('GET')).json.queue.turns.map((t) => t.status), ['waiting', 'waiting']);
+    // Local opt-in disables the old writer and destructive history actions,
+    // so they cannot overlap a queued job while integration is unfinished.
+    assert.equal((await http('POST', { content: '@all duplicate' }, auth, `${origin}/api/brainstorm/${roomId}/chat`)).status, 409);
+    assert.equal((await http('DELETE', null, auth, `${origin}/api/brainstorm/${roomId}/messages`)).status, 409);
+    assert.equal((await http('DELETE', null, auth, `${origin}/api/brainstorm/${roomId}`)).status, 409);
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1", [roomId])).rows[0].n, 1);
     const started = new Promise((resolve) => { markCalled = resolve; });
     holdNext = true;
     const first = http('POST', { action: 'step', jobId });

@@ -1,3 +1,4 @@
+import { localQueueApiEnabled } from "@/lib/collaborationQueue/localGate";
 import { saveCollaborationBubbles } from "@/lib/collaborationBubbleSave";
 import { safeFailureCategory } from "@/lib/collaborationReplySafety";
 import { generateCollaborationTurn } from "@/lib/collaborationTurn";
@@ -24,6 +25,9 @@ export const runtime = "nodejs";
 export const maxDuration = 90;
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  // Only the disposable local queue test mode blocks the legacy writer.
+  // Production and ordinary development never enter this branch.
+  if (localQueueApiEnabled(process.env)) return NextResponse.json({ error: "Aksi lama dinonaktifkan selama uji antrean lokal." }, { status: 409 });
   await ensureDb();
   const user = await requireUser();
   if (!user) return NextResponse.json({ error: "Kamu belum masuk." }, { status: 401 });
