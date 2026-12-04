@@ -4,6 +4,8 @@ import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import pg from 'pg';
+import { localQueueClient } from '../src/lib/collaborationQueue/localClient.ts';
+import { runLocalQueue } from '../src/lib/collaborationQueue/localRunner.ts';
 
 // This destructive fixture is ONLY for a freshly created, isolated local DB.
 const enabled = process.env.COLLABORATION_QUEUE_HTTP_TEST === '1';
@@ -168,6 +170,58 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(missingImage.json.result.reason, 'image_unavailable');
     assert.equal(providerCalls, 4);
     assert.equal((await http('POST', { action: 'finalize', jobId: imageJob })).json.result.kind, 'finalized');
+
+    // Drive the real local HTTP API through the same client/runner as the panel.
+    // Discard one successful response after the server committed it, simulating
+    // a disconnected browser without issuing a duplicate request.
+    const runnerJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: runnerJob, content: '@all runner' })).status, 200);
+    let dropStepResponse = true, stepRequests = 0;
+    const client = localQueueClient(async (path, init = {}) => {
+      const action = init.body ? JSON.parse(init.body).action : null;
+      if (action === 'step') stepRequests++;
+      const response = await fetch(`${origin}${path}`, { ...init, headers: { ...init.headers, cookie: auth, origin }, signal: AbortSignal.timeout(30000) });
+      if (action === 'step' && dropStepResponse) {
+        dropStepResponse = false;
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).result.kind, 'succeeded');
+        throw new Error('simulated lost response after commit');
+      }
+      return response;
+    });
+    const options = { shouldContinue: () => true, onStatus: () => {} };
+    await assert.rejects(runLocalQueue(client, roomId, runnerJob, options), /simulated lost response/);
+    assert.equal(providerCalls, 5);
+    assert.equal(stepRequests, 1);
+    const recovered = await client.status(roomId, runnerJob);
+    assert.deepEqual(recovered.turns.map((turn) => turn.status), ['succeeded', 'waiting']);
+    assert.equal(providerCalls, 5);
+    assert.equal(stepRequests, 1);
+    // The user has explicitly inspected status and chosen to resume.
+    assert.equal(await runLocalQueue(client, roomId, runnerJob, options), 'completed');
+    assert.equal(providerCalls, 6);
+    assert.equal(stepRequests, 2);
+    assert.match(JSON.stringify(providerBodies[5].messages), /Jawaban contoh nomor 5/);
+    const replyCount = await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [runnerJob]);
+    assert.equal(replyCount.rows[0].n, 2);
+    assert.equal((await client.status(roomId, runnerJob)).continuityFinalized, false);
+    assert.equal((await client.finalize(roomId, runnerJob)).result.kind, 'finalized');
+
+    // Expired running work remains uncertain and cannot be retried by the runner.
+    const uncertainJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: uncertainJob, content: '@all tes tidak pasti' })).status, 200);
+    await db.query("UPDATE collaboration_turns SET status='running',claim_id=$2,lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [uncertainJob, randomUUID()]);
+    assert.equal(await runLocalQueue(client, roomId, uncertainJob, options), 'blocked');
+    assert.equal(providerCalls, 6);
+    assert.equal(stepRequests, 2);
+    const uncertainStatus = await client.status(roomId, uncertainJob);
+    assert.equal(uncertainStatus.turns[0].status, 'uncertain');
+    assert.equal((await client.resolve(roomId, uncertainJob, 0, 'skip', uncertainStatus.turns[0].uncertaintyVersion)).changed, true);
+    assert.equal(await runLocalQueue(client, roomId, uncertainJob, options), 'completed');
+    assert.equal(providerCalls, 7);
+    assert.equal(stepRequests, 3);
+    assert.deepEqual((await client.status(roomId, uncertainJob)).turns.map((turn) => turn.status), ['skipped', 'succeeded']);
+    assert.equal((await client.finalize(roomId, uncertainJob)).result.kind, 'finalized');
   } finally {
     if (heldResponse) heldResponse();
     await new Promise((resolve) => mock.close(resolve));
