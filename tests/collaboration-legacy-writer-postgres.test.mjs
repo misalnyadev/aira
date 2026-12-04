@@ -27,7 +27,7 @@ test('prototype gate serializes legacy writers with queued creation across conne
       CREATE TABLE characters(id uuid PRIMARY KEY, user_id uuid NOT NULL, name text NOT NULL, memory_enabled boolean NOT NULL);
       CREATE TABLE character_continuity_memories(id uuid PRIMARY KEY, user_id uuid NOT NULL, character_id uuid NOT NULL, source_room_id uuid NOT NULL, source_message_id uuid NOT NULL, source_mode text NOT NULL, continuity_status text NOT NULL, title text NOT NULL, summary text NOT NULL, occurred_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(character_id,source_message_id));
       CREATE TABLE brainstorm_messages(id uuid PRIMARY KEY, room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
-        role text NOT NULL, character_id uuid, content text, image_url text, attachment_name text, attachment_text text, emotion text, created_at timestamptz NOT NULL DEFAULT now())`);
+        role text NOT NULL, character_id uuid, content text, image_url text, attachment_name text, attachment_text text, is_voice_note boolean NOT NULL DEFAULT false, emotion text, created_at timestamptz NOT NULL DEFAULT now())`);
     await admin.query(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
     await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [roomId, userId]);
 
@@ -172,6 +172,39 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal((await withLegacyWriter(legacy, continuityRoom, userId, memoryGate.token, async () => { called = true; return recordRoomTurnContinuityMemories(memoryInput, memoryWriter); })).kind, 'stale');
     assert.equal(called, false);
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [continuityRoom])).rows[0].n, 1);
+
+    // Actual message/continuity persistence functions use one dedicated connection.
+    const { saveFencedLegacyUser, saveFencedLegacyReply, finalizeFencedLegacy } = await import('../src/lib/collaborationQueue/legacyFencedWrites.ts');
+    const writeRoom = randomUUID(), speaker = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode,title) VALUES($1,$2,'scene','write test')", [writeRoom, userId]);
+    const writeGate = await acquireLegacyWriter(legacy, writeRoom, userId);
+    assert.equal(writeGate.kind, 'acquired');
+    const source = await saveFencedLegacyUser(legacy, writeRoom, userId, writeGate.token, { content: 'user dummy', imageUrl: null, attachmentName: 'ref.txt', attachmentText: 'isi dummy' });
+    assert.equal(source.kind, 'written');
+    assert.equal(source.value.attachmentName, 'ref.txt');
+    const time = new Date('2025-01-01T00:00:00Z');
+    await admin.query("ALTER TABLE brainstorm_messages ADD CONSTRAINT fail_test_bubble CHECK (content <> 'invalid bubble')");
+    await assert.rejects(saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'first bubble', emotion: null, createdAt: time }, { content: 'invalid bubble', emotion: null, createdAt: time }]));
+    assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [writeRoom])).rows[0].n, 0);
+    await admin.query('ALTER TABLE brainstorm_messages DROP CONSTRAINT fail_test_bubble');
+    const savedReply = await saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'first bubble', emotion: null, createdAt: time }, { content: 'second bubble', emotion: 'happy', createdAt: time }]);
+    assert.equal(savedReply.kind, 'written');
+    assert.deepEqual(savedReply.value.map(row => [row.characterId, row.content]), [[speaker, 'first bubble'], [speaker, 'second bubble']]);
+    const writeMemory = { ...memoryInput, roomId: writeRoom, sourceMessageId: source.value.id, participants: [{ characterId: speaker, memoryEnabled: true }, { characterId: disabledChar, memoryEnabled: false }], replies: savedReply.value.map(row => ({ characterId: row.characterId, characterName: 'Talent', content: row.content })) };
+    await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, roomId: randomUUID() }), /scope/);
+    const updatedBefore = (await admin.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [writeRoom])).rows[0].updated_at;
+    await admin.query("ALTER TABLE character_continuity_memories ADD CONSTRAINT force_write_failure CHECK (title <> 'Demo') NOT VALID");
+    await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory));
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [writeRoom])).rows[0].n, 0);
+    assert.equal((await admin.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [writeRoom])).rows[0].updated_at.getTime(), updatedBefore.getTime());
+    await admin.query('ALTER TABLE character_continuity_memories DROP CONSTRAINT force_write_failure');
+    assert.equal((await finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory)).kind, 'written');
+    assert.deepEqual((await admin.query('SELECT character_id FROM character_continuity_memories WHERE source_room_id=$1', [writeRoom])).rows.map(row => row.character_id), [speaker]);
+    assert.equal(await revokeLegacyWriter(queued, writeRoom, userId, writeGate.gateId, true), true);
+    assert.equal((await saveFencedLegacyUser(legacy, writeRoom, userId, writeGate.token, { content: 'stale', imageUrl: null, attachmentName: null, attachmentText: null })).kind, 'stale');
+    assert.equal((await saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'stale reply', emotion: null, createdAt: time }])).kind, 'stale');
+    assert.equal((await finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory)).kind, 'stale');
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [writeRoom])).rows[0].n, 3);
 
     const input = { id: jobId, roomId, userId, content: 'queue dummy', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] };
     await assert.rejects(acquireLegacyWriter(legacy, roomId, randomUUID()), /Room not found/);
