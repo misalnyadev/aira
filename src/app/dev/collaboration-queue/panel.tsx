@@ -1,6 +1,7 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { runLocalQueue } from "@/lib/collaborationQueue/localRunner";
 import { LocalQueueClientError, localQueueClient, type LocalQueueStatus } from "@/lib/collaborationQueue/localClient";
 
 type Room = { id: string; title: string; members: { characterId: string; name: string }[] };
@@ -20,6 +21,8 @@ export function LocalQueuePanel() {
   const [lastJobId, setLastJobId] = useState("");
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
+  const mountedRef = useRef(false);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const [notice, setNotice] = useState("Masuk ke akun uji, lalu muat daftar ruangan. Jangan gunakan data asli.");
   const [needsCheck, setNeedsCheck] = useState(false);
   const room = rooms.find((item) => item.id === roomId);
@@ -101,6 +104,21 @@ export function LocalQueuePanel() {
       setNotice("Giliran diproses. Periksa hasil sebelum melanjutkan.");
     });
   }
+  function runWaiting() {
+    if (!roomId || !queue || next?.status !== "waiting" || needsCheck) return;
+    void perform(async () => {
+      const result = await runLocalQueue(client, roomId, queue.jobId, {
+        shouldContinue: () => mountedRef.current,
+        onStatus: setQueue,
+      });
+      if (!mountedRef.current) return;
+      await loadMessages(roomId);
+      if (result !== "completed") setNeedsCheck(true);
+      setNotice(result === "completed"
+        ? "Giliran selesai. Selesaikan kesinambungan secara manual."
+        : "Antrean berhenti. Periksa status dan riwayat sebelum melanjutkan; tidak ada pengulangan otomatis.");
+    });
+  }
   function finalize() {
     if (!roomId || !queue || queue.status !== "completed" || queue.continuityFinalized) return;
     void perform(async () => {
@@ -150,7 +168,10 @@ export function LocalQueuePanel() {
           {queue.turns.map((turn) => <li key={turn.ordinal}>{name(turn.characterId)}: {labels[turn.status]}{turn.failureReason ? ` (${turn.failureReason})` : ""}</li>)}
         </ol>
         {queue.status === "completed" && !queue.continuityFinalized && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={finalize}>Selesaikan kesinambungan</button>}
-        {next?.status === "waiting" && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={step}>Jalankan satu giliran</button>}
+        {next?.status === "waiting" && <div className="flex flex-wrap gap-2">
+          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={step}>Jalankan satu giliran</button>
+          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={runWaiting}>Jalankan hingga berhenti</button>
+        </div>}
         {next?.status === "running" && <p>Giliran masih berjalan. Periksa status lagi tanpa mengirim ulang.</p>}
         {next?.status === "uncertain" && <div className="space-y-2">
           <p>Hasil belum pasti. Mencoba ulang dapat memanggil provider dan memakai kuota lagi.</p>
