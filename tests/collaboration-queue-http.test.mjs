@@ -95,10 +95,27 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
 
     // Simulated fenced legacy operation blocks a new queued message at the API.
-    await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, randomUUID(), randomUUID()]);
+    const gateId = randomUUID(), secret = randomUUID();
+    const gateUrl = `${origin}/api/brainstorm/${roomId}/legacy-writer`;
+    await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, gateId, secret]);
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all bentrok' })).status, 409);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
-    await db.query('DELETE FROM collaboration_legacy_writers WHERE room_id=$1', [roomId]);
+    assert.equal((await http('GET', null, null, gateUrl)).status, 404);
+    assert.equal((await http('GET', null, `aisherly_session=${otherToken}`, gateUrl)).status, 404);
+    assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, `aisherly_session=${otherToken}`, gateUrl)).status, 404);
+    assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, auth, gateUrl, 'http://evil.example')).status, 403);
+    const gateStatus = await http('GET', null, auth, gateUrl);
+    assert.equal(gateStatus.json.gate.gateId, gateId);
+    assert.match(gateStatus.json.warning, /provider.*masih berjalan/i);
+    assert.equal(JSON.stringify(gateStatus.json).includes(secret), false);
+    assert.equal((await http('POST', { gateId }, auth, gateUrl)).status, 400);
+    assert.equal((await http('POST', { gateId: 'bad', confirmProviderMayStillRun: true }, auth, gateUrl)).status, 400);
+    assert.equal((await http('POST', { gateId: randomUUID(), confirmProviderMayStillRun: true }, auth, gateUrl)).status, 409);
+    assert.equal((await http('GET', null, auth, gateUrl)).json.gate.gateId, gateId);
+    assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, auth, gateUrl)).json.revoked, true);
+    assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, auth, gateUrl)).status, 409);
+    assert.equal((await http('GET', null, auth, gateUrl)).json.gate, null);
+    assert.equal(providerCalls, 0);
 
     // Exercise the existing upload route and document extraction before queue creation.
     const docForm = new FormData();
