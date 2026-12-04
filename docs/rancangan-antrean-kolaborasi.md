@@ -1,0 +1,16 @@
+# Rancangan antrean respons kolaborasi
+
+Status: rancangan, belum terintegrasi atau diuji dengan PostgreSQL/provider nyata. Endpoint produksi masih menggunakan satu request dengan batas 90 detik.
+
+## Invarian
+
+- Satu permintaan pengguna memiliki ID idempoten yang dibuat klien dan disimpan atomik bersama pesan pengguna dan daftar peserta berurutan. Validasi kepemilikan ruang dan keanggotaan dilakukan di server. Request dengan ID sama tetapi payload berbeda ditolak.
+- Per giliran simpan indeks, ID karakter, status dan ID klaim acak. Hanya giliran pertama yang belum terminal dapat diklaim. Gunakan conditional update atau kunci baris di transaksi pendek agar dua tab tidak dapat mengklaim giliran yang sama.
+- Jangan tahan transaksi atau koneksi database selama panggilan provider. Setelah provider selesai, simpan seluruh bubble dan transisi status dalam satu transaksi; gunakan constraint unik per giliran/bubble dan token klaim agar worker usang tidak dapat menyimpan setelah klaim berubah.
+- Koneksi terputus bukan bukti provider gagal. Jika proses hilang setelah provider dipanggil, tandai giliran sebagai hasil tidak pasti setelah lease kedaluwarsa. Jangan otomatis mengulang panggilan berbayar; tampilkan pilihan eksplisit untuk mencoba ulang atau melewati giliran. Jawaban yang sudah commit tidak diulang.
+- Hasil yang gagal atau dilewati dilaporkan; antrean berikutnya hanya mendapat jawaban yang benar-benar tersimpan. Konteks perlu mempertahankan pesan, lampiran, urutan, Bible, dan toggle memori yang ada. Jangan campurkan data PM privat ke ruang bersama tanpa izin teknis yang sesuai.
+- Pembukaan ulang harus memulihkan status tanpa memulai panggilan berbayar secara implisit. Bersihkan antrean bersama ruang/pesan induk; lindungi endpoint dengan kepemilikan pengguna. Batasi konkurensi antar permintaan di ruang yang sama.
+
+## Sebelum implementasi dinyalakan
+
+Uji pada PostgreSQL terisolasi: dua klaim bersamaan, ID berulang dengan payload berbeda, koneksi putus sebelum/sesudah commit, worker kedaluwarsa, rollback saat penyimpanan bubble, kegagalan provider, data attachment, toggle memori, hapus ruang, urutan konteks dan pembukaan ulang. Uji lalu lintas nyata provider dan perilaku Vercel secara terpisah setelah deployment siap. Pastikan perubahan tidak membuat migrasi DDL cold start kembali melewati batas waktu. Jangan mencatat key, isi chat, atau error mentah.
