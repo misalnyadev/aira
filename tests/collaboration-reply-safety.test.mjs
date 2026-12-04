@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { stripOwnSpeakerPrefixes, hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripModeratorNotes } from '../src/lib/collaborationReplySafety.ts';
+import { stripOwnSpeakerPrefixes, hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripModeratorNotes, wrapDiagnosticFailure } from '../src/lib/collaborationReplySafety.ts';
 import { AiProviderError } from '../src/lib/ai/types.ts';
 const members = [{ id: '1', name: 'Kirana' }, { id: '2', name: 'Arissa' }, { id: '3', name: 'A. (Zen)' }];
 test('remove only repeated exact own labels without removing content', () => {
@@ -41,4 +41,17 @@ test('classify only known safe categories without error details', () => {
   assert.equal(stripModeratorNotes('Halo [[moderator note: internal]] teman'), 'Halo  teman');
   assert.equal(stripModeratorNotes('Diskusi moderator penting.'), 'Diskusi moderator penting.');
   assert.equal(stripModeratorNotes('[[MODERATOR NOTE: tidak lengkap'), '[[MODERATOR NOTE: tidak lengkap');
+});
+
+test('safe category survives user-facing wrapper without exposing error details', () => {
+  const original = new AiProviderError('PRIVATE KEY AND PROMPT', { status: 429 });
+  const wrapped = wrapDiagnosticFailure('Pesan aman', original);
+  assert.equal(safeFailureCategory(wrapped), 'rate_limit');
+  assert.equal(wrapped.message, 'Pesan aman');
+  assert.equal(wrapped.cause, undefined);
+  assert.equal(safeFailureCategory(new AiProviderError('secret', { diagnosticCategory: 'safety_blocked' })), 'safety_blocked');
+  assert.equal(safeFailureCategory(wrapDiagnosticFailure('aman', new AiProviderError('secret', { diagnosticCategory: 'empty_response' }))), 'empty_response');
+  assert.equal(safeFailureCategory(new Error('private', { cause: { code: 'ECONNRESET' } })), 'network');
+  assert.equal(safeFailureCategory(new Error('private', { cause: { code: 'UND_ERR_HEADERS_TIMEOUT' } })), 'timeout');
+  assert.equal(safeFailureCategory(new Error('ETIMEDOUT secret')), 'unknown');
 });

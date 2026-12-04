@@ -15,6 +15,8 @@ export type GenerateReplyInput = {
   enableWebSearch?: boolean;
 };
 
+export type SafeAiFailureCategory = "rate_limit" | "timeout" | "authorization" | "payment" | "not_found" | "provider_server" | "provider_other" | "safety_blocked" | "empty_response" | "network" | "unknown";
+
 export class AiProviderError extends Error {
   /** Kode HTTP dari penyedia AI, bila ada. */
   status?: number;
@@ -22,16 +24,19 @@ export class AiProviderError extends Error {
   retryable?: boolean;
   /** true = layak dicoba ke provider cadangan lain walau key yang sama tidak perlu diulang. */
   providerFallback?: boolean;
+  /** Allowlisted diagnostic only; never include raw provider content. */
+  diagnosticCategory?: SafeAiFailureCategory;
 
   constructor(
     message: string,
-    options?: { status?: number; retryable?: boolean; providerFallback?: boolean }
+    options?: { status?: number; retryable?: boolean; providerFallback?: boolean; diagnosticCategory?: SafeAiFailureCategory }
   ) {
     super(message);
     this.name = "AiProviderError";
     this.status = options?.status;
     this.retryable = options?.retryable;
     this.providerFallback = options?.providerFallback;
+    this.diagnosticCategory = options?.diagnosticCategory;
   }
 }
 

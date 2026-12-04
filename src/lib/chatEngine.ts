@@ -1,4 +1,5 @@
 import { splitCollaborationReply } from "@/lib/collaborationRoom";
+import { wrapDiagnosticFailure } from "@/lib/collaborationReplySafety";
 import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { apiProviders, characters, contactMessages, messages, users, type ProviderType } from "@/db/schema";
@@ -529,7 +530,7 @@ export async function generateBubbles({
     if (outOfTime || !isProviderFallbackError(providerLastErr)) break;
   }
 
-  throw new AiProviderError(toUserFacingError(lastError));
+  throw wrapDiagnosticFailure(toUserFacingError(lastError), lastError);
 }
 
 async function runTextWithCandidates({
