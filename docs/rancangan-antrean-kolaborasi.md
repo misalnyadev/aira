@@ -37,3 +37,9 @@ Skema persiapan kini mencatat hubungan bubble ke giliran dan urutannya dalam tra
 ### Status dan pemulihan terisolasi
 
 `readQueueStatus` dan `findActiveQueue` menyediakan metadata antrean hanya bagi pemilik ruang tanpa memanggil provider. Pembacaan status dapat menandai lease yang kedaluwarsa sebagai `uncertain`, tetapi tidak mengklaim atau mengulang giliran. Setiap peristiwa `uncertain` mempunyai versi; pilihan ulang/lewati harus menyertakan versi terkini agar keputusan dari tab lama tidak berlaku pada percobaan berikutnya. Kategori kegagalan disimpan melalui allowlist, bukan pesan error mentah. API, tampilan, migrasi produksi, pengujian pemulihan end-to-end, dan continuity memory masih belum terintegrasi.
+
+### API eksperimen untuk pengujian lokal
+
+Route `/api/brainstorm/[id]/queue` menyediakan create/status/step/resolve untuk pengembangan terisolasi. Route hanya aktif pada build development/test dengan opt-in eksplisit dan `DATABASE_URL` yang menunjuk database loopback bernama berakhiran `_test`, tanpa parameter koneksi. Route selalu nonaktif pada build production, termasuk Vercel. Skema harus dipasang secara terpisah **hanya pada database uji yang dibuang**; `ensureDb` belum memasangnya. Ini bukan instruksi untuk mengaktifkannya di deployment pengguna.
+
+API ini belum dihubungkan ke UI, continuity memory atau aktivitas ruang, dan jalur chat lama belum dicegah menulis bersamaan. Belum ada uji HTTP end-to-end, provider nyata, pemulihan browser, maupun uji terhadap Neon/Vercel. Jangan dipakai bersama chat lama atau data asli, dan jangan membuka pembatas production sampai seluruh integrasi, migrasi, keamanan dan uji end-to-end selesai.
