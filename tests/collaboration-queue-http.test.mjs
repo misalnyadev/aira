@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, unlink } from 'node:fs/promises';
+import path from 'node:path';
 import { createServer } from 'node:http';
 import pg from 'pg';
 import { localQueueClient } from '../src/lib/collaborationQueue/localClient.ts';
@@ -54,7 +55,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30000) });
     return { status: response.status, json: await response.json() };
   };
-  let schemaCreated = false;
+  let schemaCreated = false, uploadedFilePath = null;
   try {
     await db.connect();
     const testPage = await fetch(`${origin}/dev/collaboration-queue`, { signal: AbortSignal.timeout(30000) });
@@ -93,8 +94,16 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all', imageUrl: `/api/attachments/${foreignImageId}` })).status, 400);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
 
+    // Exercise the existing upload route and document extraction before queue creation.
+    const docForm = new FormData();
+    docForm.append('file', new File(['dokumen contoh'], 'ref.txt', { type: 'text/plain' }));
+    const docUpload = await fetch(`${origin}/api/upload`, { method: 'POST', headers: { cookie: auth, origin }, body: docForm, signal: AbortSignal.timeout(30000) });
+    assert.equal(docUpload.status, 200);
+    const document = await docUpload.json();
+    assert.equal(document.fileName, 'ref.txt');
+    assert.equal(document.documentText, 'dokumen contoh');
     const jobId = randomUUID();
-    const create = { action: 'create', jobId, content: '@all halo', attachmentName: 'ref.txt', attachmentText: 'dokumen contoh' };
+    const create = { action: 'create', jobId, content: '@all halo', attachmentName: document.fileName, attachmentText: document.documentText };
     const created = await http('POST', create);
     assert.equal(created.status, 200);
     assert.equal(created.json.created.existing, false);
@@ -363,7 +372,23 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.ok(JSON.stringify(providerBodies[beforeFailure + 3].messages).includes(`Jawaban contoh nomor ${beforeFailure + 2}`));
     assert.ok(!JSON.stringify(providerBodies[beforeFailure + 3].messages).includes(`Jawaban contoh nomor ${beforeFailure + 3}`));
     assert.equal((await fiveClient.finalize(otherRoomId, failureJob)).result.kind, 'finalized');
+
+    // Upload a synthetic image via the same endpoint used by the local panel.
+    const imageForm = new FormData();
+    imageForm.append('file', new File([Buffer.from(imageData, 'base64')], 'dummy.png', { type: 'image/png' }));
+    const imageUpload = await fetch(`${origin}/api/upload`, { method: 'POST', headers: { cookie: auth, origin }, body: imageForm, signal: AbortSignal.timeout(30000) });
+    assert.equal(imageUpload.status, 200);
+    const uploadUrl = (await imageUpload.json()).url;
+    assert.match(uploadUrl, /^\/uploads\/[0-9a-f-]+\.png$/);
+    uploadedFilePath = path.join(process.cwd(), 'public', 'uploads', path.basename(uploadUrl));
+    const uploadedJob = randomUUID(), beforeUploadedImage = providerCalls;
+    assert.equal((await http('POST', { action: 'create', jobId: uploadedJob, content: '@Sherly lihat gambar', imageUrl: uploadUrl }, auth, fiveBase)).status, 200);
+    assert.equal((await fiveClient.step(otherRoomId, uploadedJob, 0, 0)).result.kind, 'succeeded');
+    assert.equal(providerCalls, beforeUploadedImage + 1);
+    assert.ok(JSON.stringify(providerBodies[beforeUploadedImage].messages).includes(`data:image/png;base64,${imageData}`));
+    assert.equal((await fiveClient.finalize(otherRoomId, uploadedJob)).result.kind, 'finalized');
   } finally {
+    if (uploadedFilePath) await unlink(uploadedFilePath).catch((error) => { if (error.code !== 'ENOENT') throw error; });
     if (heldResponse) heldResponse();
     await new Promise((resolve) => mock.close(resolve));
     if (schemaCreated) {

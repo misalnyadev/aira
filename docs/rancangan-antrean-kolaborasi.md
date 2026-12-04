@@ -90,3 +90,9 @@ API eksperimen sekarang mewajibkan nomor giliran dan versi ketidakpastian untuk 
 ### Lima talent pada API uji lokal
 
 Tes HTTP dengan lima karakter dummy memeriksa `@all` berurutan, identitas bubble, jawaban sebelumnya dalam konteks setiap giliran, serta pemulihan eksplisit setelah respons giliran ketiga yang sudah commit sengaja dibuang. Jumlah panggilan provider tiruan tetap lima, bukan enam. Skenario lain memaksa provider tiruan gagal pada giliran ketiga: dua giliran berikutnya tetap berjalan dan tidak memperoleh jawaban palsu dari giliran gagal. Pesan tanpa mention tidak memanggil provider. Ini bukan pengujian lima karakter pengguna, provider nyata, browser, deployment, atau timeout production.
+
+### Lampiran pada panel uji lokal
+
+Keterangan lama bahwa panel hanya mendukung teks diperbarui: panel lokal dapat memilih satu gambar atau dokumen PDF/TXT/MD/CSV/JSON, menggunakan kompresi gambar dan endpoint upload yang sudah ada sebelum membuat antrean. Pesan tanpa teks dapat dikirim dengan lampiran; mention tetap menentukan apakah talent merespons. Setelah respons pembuatan hilang, draf lampiran tidak dikirim ulang otomatis dan dibersihkan saat ID yang sama terkonfirmasi. Jika upload gagal, antrean belum dibuat. Seperti alur upload lama, gambar yang berhasil diunggah tetapi tidak terpakai akibat gangguan/konflik dapat tertinggal di penyimpanan uji; gunakan hanya database dan file dummy yang dapat dibuang.
+
+Tes DOM simulasi memeriksa upload dokumen tiruan, kegagalan upload, dan pemulihan pembuatan yang responsnya hilang. Tes HTTP memakai upload TXT dan gambar dummy sungguhan melalui server dan PostgreSQL lokal dengan provider tiruan, lalu membersihkan file gambar tes. Belum ada tes browser/kompresi gambar nyata, upload PDF melalui panel, OCR, R2, atau produksi; panel tetap nonaktif di production dan tidak memperbaiki timeout production.

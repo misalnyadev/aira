@@ -1,21 +1,25 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { compressImageFile } from "@/lib/compressImage";
 import { runLocalQueue } from "@/lib/collaborationQueue/localRunner";
 import { LocalQueueClientError, localQueueClient, type LocalQueueStatus } from "@/lib/collaborationQueue/localClient";
 
 type Room = { id: string; title: string; members: { characterId: string; name: string }[] };
-type Message = { id: string; role: string; characterName?: string | null; content: string };
+type Message = { id: string; role: string; characterName?: string | null; content: string; imageUrl?: string | null; attachmentName?: string | null };
 const client = localQueueClient((url, options) => fetch(url, options));
 const labels: Record<LocalQueueStatus["turns"][number]["status"], string> = {
   waiting: "Menunggu", running: "Sedang diproses", succeeded: "Berhasil", failed: "Gagal", uncertain: "Hasil belum pasti", skipped: "Dilewati",
 };
 
-/** Text-only test harness; no production UI or automatic provider retries. */
+/** Local-only test harness; no production UI or automatic provider retries. */
 export function LocalQueuePanel() {
   const [rooms, setRooms] = useState<Room[]>([]);
   const [roomId, setRoomId] = useState("");
   const [message, setMessage] = useState("");
+  const [attachment, setAttachment] = useState<File | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const pendingDraft = useRef("");
   const [messages, setMessages] = useState<Message[]>([]);
   const [queue, setQueue] = useState<LocalQueueStatus | null>(null);
   const [lastJobId, setLastJobId] = useState("");
@@ -57,6 +61,10 @@ export function LocalQueuePanel() {
       const status = await client.status(id, jobId);
       await loadMessages(id);
       setQueue(status);
+      if (status && status.jobId === pendingDraft.current) {
+        setMessage(""); setAttachment(null); pendingDraft.current = "";
+        if (fileInput.current) fileInput.current.value = "";
+      }
       if (status && (!lastJobId || status.jobId === lastJobId)) setLastJobId(status.jobId);
       const unresolvedId = Boolean(lastJobId && (!status || status.jobId !== lastJobId));
       setNeedsCheck(unresolvedId);
@@ -67,18 +75,42 @@ export function LocalQueuePanel() {
   }
   function create() {
     const text = message.trim();
-    if (!roomId || !text || (queue && !queue.continuityFinalized) || needsCheck) return;
+    if (!roomId || (!text && !attachment) || (queue && !queue.continuityFinalized) || needsCheck) return;
     void perform(async () => {
+      let payload: { imageUrl?: string; attachmentName?: string; attachmentText?: string } = {};
+      if (attachment) {
+        try {
+          const file = attachment.type.startsWith("image/") ? await compressImageFile(attachment) : attachment;
+          const form = new FormData();
+          form.append("file", file);
+          const response = await fetch("/api/upload", { method: "POST", body: form });
+          const data = await response.json().catch(() => null);
+          if (!response.ok || !data) throw new Error("upload failed");
+          if (attachment.type.startsWith("image/")) {
+            if (typeof data.url !== "string" || !data.url) throw new Error("invalid image");
+            payload = { imageUrl: data.url };
+          } else {
+            if (typeof data.documentText !== "string" || !data.documentText.trim()) throw new Error("invalid document");
+            payload = { attachmentName: typeof data.fileName === "string" ? data.fileName : attachment.name, attachmentText: data.documentText };
+          }
+        } catch {
+          setNotice("Lampiran gagal dibaca atau diunggah. Pesan belum dikirim; periksa format dan coba lagi.");
+          return;
+        }
+      }
+      if (!mountedRef.current) return;
       const jobId = crypto.randomUUID();
       setLastJobId(jobId);
+      pendingDraft.current = jobId;
       try { window.sessionStorage.setItem(`local-queue-job:${roomId}`, jobId); } catch { /* ID remains in memory for this tab. */ }
       try {
-        await client.create(roomId, jobId, text);
+        await client.create(roomId, jobId, text, payload);
       } catch (error) {
         // A 409 is returned only when this create was rejected (active queue
         // or ID conflict). Other failures can have happened after commit.
         if (error instanceof LocalQueueClientError && error.status === 409) {
           setLastJobId("");
+          pendingDraft.current = "";
           try {
             const key = `local-queue-job:${roomId}`;
             if (window.sessionStorage.getItem(key) === jobId) window.sessionStorage.removeItem(key);
@@ -86,7 +118,8 @@ export function LocalQueuePanel() {
         }
         throw error;
       }
-      setMessage("");
+      setMessage(""); setAttachment(null); pendingDraft.current = "";
+      if (fileInput.current) fileInput.current.value = "";
       const status = await client.status(roomId, jobId);
       await loadMessages(roomId);
       setQueue(status);
@@ -146,7 +179,7 @@ export function LocalQueuePanel() {
   return (
     <main className="mx-auto max-w-3xl space-y-4 p-4 text-sm">
       <h1 className="text-xl font-semibold">Uji lokal antrean kolaborasi</h1>
-      <p>Halaman ini hanya untuk database uji lokal. Belum terhubung ke tampilan chat production; hanya mendukung pesan teks.</p>
+      <p>Halaman ini hanya untuk database uji lokal. Belum terhubung ke tampilan chat production. Lampiran diproses melalui upload yang ada.</p>
       <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={loadRooms} disabled={busy}>Muat ruangan uji</button>
       <label className="block">Ruangan
         <select className="ml-2 max-w-full rounded border p-2" value={roomId} disabled={busy} onChange={(event) => {
@@ -154,6 +187,8 @@ export function LocalQueuePanel() {
           let remembered = "";
           try { remembered = window.sessionStorage.getItem(`local-queue-job:${selected}`) ?? ""; } catch { /* No persistent browser state. */ }
           setRoomId(selected); setQueue(null); setLastJobId(remembered); setMessages([]); setNeedsCheck(true);
+          setMessage(""); setAttachment(null); pendingDraft.current = "";
+          if (fileInput.current) fileInput.current.value = "";
           setNotice(remembered ? "Periksa ID terakhir dan riwayat sebelum mengirim." : "Periksa antrean aktif dan riwayat sebelum mengirim.");
         }}>
           <option value="">Pilih ruangan</option>
@@ -186,12 +221,16 @@ export function LocalQueuePanel() {
       </section>}
       <section className="space-y-2 rounded border p-3" aria-label="Riwayat ruang uji">
         <h2 className="font-semibold">Riwayat terbaru</h2>
-        {messages.map((item) => <p key={item.id}><strong>{item.role === "user" ? "Pengguna" : item.characterName || "Talent"}:</strong> {item.content}</p>)}
+        {messages.map((item) => <p key={item.id}><strong>{item.role === "user" ? "Pengguna" : item.characterName || "Talent"}:</strong> {item.content}{item.attachmentName ? ` (Lampiran: ${item.attachmentName})` : ""}{item.imageUrl ? " (Lampiran gambar)" : ""}</p>)}
       </section>
-      <label className="block">Pesan uji (teks saja)
+      <label className="block">Pesan uji
         <textarea className="mt-1 block w-full rounded border p-2" value={message} onChange={(event) => setMessage(event.target.value)} disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} />
       </label>
-      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={create} disabled={!roomId || !message.trim() || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)}>Simpan pesan uji</button>
+      <label className="block">Lampiran uji (gambar, PDF, TXT, MD, CSV, JSON)
+        <input ref={fileInput} className="mt-1 block" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json" disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} onChange={(event) => setAttachment(event.target.files?.[0] ?? null)} />
+      </label>
+      {attachment && <p>File dipilih: {attachment.name}</p>}
+      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={create} disabled={!roomId || (!message.trim() && !attachment) || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)}>Simpan pesan uji</button>
     </main>
   );
 }

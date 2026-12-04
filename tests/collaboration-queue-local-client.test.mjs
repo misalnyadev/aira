@@ -33,3 +33,15 @@ test('a failed or disconnected call never triggers an automatic retry', async ()
   await assert.rejects(rejected.create('room', 'job', 'message'), (error) => error instanceof LocalQueueClientError && error.status === 500 && !error.message.includes('private'));
   assert.equal(calls, 2);
 });
+
+test('create forwards uploaded attachment data in a single request', async () => {
+  let calls = 0, body;
+  const client = localQueueClient(async (_url, init) => {
+    calls++;
+    body = JSON.parse(init.body);
+    return Response.json({ created: { jobId: 'job' } });
+  });
+  await client.create('room', 'job', '@all', { attachmentName: 'ref.txt', attachmentText: 'isi uji' });
+  assert.equal(calls, 1);
+  assert.deepEqual(body, { action: 'create', jobId: 'job', content: '@all', attachmentName: 'ref.txt', attachmentText: 'isi uji' });
+});

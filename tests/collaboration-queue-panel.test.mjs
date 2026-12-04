@@ -7,9 +7,11 @@ import { randomUUID } from 'node:crypto';
 // Simulated browser only: this does not replace testing in Safari or on a phone.
 test('local panel recovers after disconnected create/step without automatic provider calls', async () => {
   const originalFetch = globalThis.fetch;
+  const originalFormData = globalThis.FormData;
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost:3000/' });
   globalThis.window = dom.window;
+  globalThis.FormData = dom.window.FormData;
   globalThis.document = dom.window.document;
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -17,17 +19,24 @@ test('local panel recovers after disconnected create/step without automatic prov
   const { render, fireEvent, screen, waitFor, cleanup } = await import('@testing-library/react');
   const { LocalQueuePanel } = await import('../src/app/dev/collaboration-queue/panel.tsx');
   let queue = null;
-  let createCalls = 0, stepCalls = 0, resolveCalls = 0;
+  let createCalls = 0, stepCalls = 0, resolveCalls = 0, uploadCalls = 0, lastCreate;
+  let uploadFailure = false;
   let failCreate = true, failStep = true, hideQueue = false, raceNextCreate = false;
   const messages = [];
   const rooms = [{ id: 'room-1', title: 'Ruang contoh', members: [{ characterId: 'one', name: 'Sherly' }, { characterId: 'two', name: 'Arka' }] }];
   globalThis.fetch = async (path, init = {}) => {
+    if (path === '/api/upload') {
+      uploadCalls++;
+      assert.equal(init.body.get('file').name, 'catatan.txt');
+      return uploadFailure ? Response.json({ error: 'invalid' }, { status: 400 }) : Response.json({ fileName: 'catatan.txt', documentText: 'isi dokumen dummy' });
+    }
     if (path === '/api/brainstorm') return Response.json({ rooms });
     if (path.endsWith('/messages')) return Response.json({ messages });
     if (init.method === 'POST') {
       const body = JSON.parse(init.body);
       if (body.action === 'create') {
         createCalls++;
+        lastCreate = body;
         if (raceNextCreate) {
           raceNextCreate = false;
           queue = { jobId: 'another-job', roomId: 'room-1', userMessageId: 'external', status: 'active', continuityFinalized: false, turns: [
@@ -39,7 +48,7 @@ test('local panel recovers after disconnected create/step without automatic prov
           { ordinal: 0, characterId: 'one', status: 'waiting', failureReason: null, uncertaintyVersion: 0 },
           { ordinal: 1, characterId: 'two', status: 'waiting', failureReason: null, uncertaintyVersion: 0 },
         ] };
-        messages.push({ id: `msg-${createCalls}`, role: 'user', content: body.content });
+        messages.push({ id: `msg-${createCalls}`, role: 'user', content: body.content, attachmentName: body.attachmentName });
         if (failCreate) { failCreate = false; throw new Error('lost after commit'); }
         return Response.json({ created: { jobId: body.jobId } });
       }
@@ -81,8 +90,8 @@ test('local panel recovers after disconnected create/step without automatic prov
     const firstRender = render(React.createElement(LocalQueuePanel));
     await chooseRoom();
     click('Periksa antrean aktif');
-    await waitFor(() => assert.equal(screen.getByRole('textbox', { name: 'Pesan uji (teks saja)' }).disabled, false));
-    fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji (teks saja)' }), { target: { value: '@all halo' } });
+    await waitFor(() => assert.equal(screen.getByRole('textbox', { name: 'Pesan uji' }).disabled, false));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all halo' } });
     click('Simpan pesan uji');
     await screen.findByText(/Koneksi atau permintaan gagal/);
     assert.equal(createCalls, 1);
@@ -118,7 +127,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     click('Selesaikan kesinambungan');
     await screen.findByText(/Kesinambungan diproses/);
 
-    fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji (teks saja)' }), { target: { value: '@all tes lagi' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all tes lagi' } });
     click('Simpan pesan uji');
     await screen.findByText(/Pesan tersimpan/);
     queue.turns[0].status = 'uncertain';
@@ -135,7 +144,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     click('Selesaikan kesinambungan');
     await screen.findByText(/Kesinambungan diproses/);
     raceNextCreate = true;
-    fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji (teks saja)' }), { target: { value: '@all bentrok' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all bentrok' } });
     click('Simpan pesan uji');
     await screen.findByText(/Koneksi atau permintaan gagal/);
     assert.equal(dom.window.sessionStorage.getItem('local-queue-job:room-1'), null);
@@ -144,6 +153,34 @@ test('local panel recovers after disconnected create/step without automatic prov
     await screen.findByText(/Sherly: Menunggu/);
     assert.equal(screen.getByRole('button', { name: 'Jalankan satu giliran' }).disabled, false);
     assert.equal(stepCalls, 3);
+    click('Jalankan satu giliran');
+    await screen.findByText(/Antrean: selesai/);
+    click('Selesaikan kesinambungan');
+    await screen.findByText(/Kesinambungan diproses/);
+
+    const file = new dom.window.File(['dokumen dummy'], 'catatan.txt', { type: 'text/plain' });
+    fireEvent.change(screen.getByLabelText('Lampiran uji (gambar, PDF, TXT, MD, CSV, JSON)'), { target: { files: [file] } });
+    await screen.findByText('File dipilih: catatan.txt');
+    uploadFailure = true;
+    const createsBeforeUpload = createCalls;
+    click('Simpan pesan uji');
+    await screen.findByText(/Lampiran gagal dibaca atau diunggah/);
+    assert.equal(createCalls, createsBeforeUpload);
+    assert.equal(screen.getByRole('button', { name: 'Simpan pesan uji' }).disabled, false);
+    uploadFailure = false;
+    failCreate = true;
+    click('Simpan pesan uji');
+    await screen.findByText(/Koneksi atau permintaan gagal/);
+    assert.equal(uploadCalls, 2);
+    assert.equal(createCalls, createsBeforeUpload + 1);
+    assert.equal(lastCreate.attachmentName, 'catatan.txt');
+    assert.equal(lastCreate.attachmentText, 'isi dokumen dummy');
+    click('Periksa ID terakhir');
+    await screen.findByText(/Lampiran: catatan.txt/);
+    assert.equal(uploadCalls, 2);
+    assert.equal(createCalls, createsBeforeUpload + 1);
+    assert.equal(screen.queryByText('File dipilih: catatan.txt'), null);
+    assert.equal(screen.getByRole('textbox', { name: 'Pesan uji' }).value, '');
   } finally {
     cleanup();
     dom.window.close();
@@ -151,6 +188,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     delete globalThis.document;
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     globalThis.fetch = originalFetch;
+    globalThis.FormData = originalFormData;
     if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator);
   }
 });
