@@ -53,8 +53,8 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
   const history: ChatTurn[] = context.prior.map((message) => {
     if (message.role === "user") {
       const text = message.content || (message.image_url && !message.attachment_text ? "(mengirim gambar tanpa teks)" : "");
-      const file = message.attachment_text ? `Isi file "${message.attachment_name || "lampiran"}":\\n<isi-file>\\n${message.attachment_text}\\n</isi-file>` : "";
-      return { role: "user" as const, content: [text, file].filter(Boolean).join("\\n\\n") };
+      const file = message.attachment_text ? `Isi file "${message.attachment_name || "lampiran"}":\n<isi-file>\n${message.attachment_text}\n</isi-file>` : "";
+      return { role: "user" as const, content: [text, file].filter(Boolean).join("\n\n") };
     }
     return { role: "assistant" as const, content: `[${memberName(message.character_id)}]: ${message.content}` };
   });
