@@ -14,3 +14,9 @@ Status: rancangan, belum terintegrasi atau diuji dengan PostgreSQL/provider nyat
 ## Sebelum implementasi dinyalakan
 
 Uji pada PostgreSQL terisolasi: dua klaim bersamaan, ID berulang dengan payload berbeda, koneksi putus sebelum/sesudah commit, worker kedaluwarsa, rollback saat penyimpanan bubble, kegagalan provider, data attachment, toggle memori, hapus ruang, urutan konteks dan pembukaan ulang. Uji lalu lintas nyata provider dan perilaku Vercel secara terpisah setelah deployment siap. Pastikan perubahan tidak membuat migrasi DDL cold start kembali melewati batas waktu. Jangan mencatat key, isi chat, atau error mentah.
+
+## Prototipe penyimpanan terisolasi
+
+`src/lib/collaborationQueue/schema.sql` dan `store.ts` adalah komponen persiapan, belum dipasang pada `ensureDb`, endpoint atau UI. Skema ini belum menjadi migrasi produksi yang idempoten. Pemanggil wajib memvalidasi konten/lampiran dan pemilihan mention yang sebenarnya, menyediakan koneksi khusus untuk setiap transaksi, serta mengendalikan konkurensi dengan alur chat lama sebelum integrasi. Belum ada pembacaan status melalui API, pemulihan UI, pemrosesan provider, penyimpanan continuity memory atau migrasi terintegrasi. Jangan mengaktifkan sebagian komponen ini sebagai perbaikan timeout.
+
+Tes menggunakan PGlite lokal (PostgreSQL berbasis WebAssembly), tanpa data pengguna. Ini memeriksa transaksi dan constraint dalam satu koneksi, bukan bukti konkurensi antarkoneksi, perilaku Neon/pooler, Vercel, provider, atau deployment. Uji kondisi balapan dengan PostgreSQL server sungguhan dan integrasi end-to-end tetap diperlukan.

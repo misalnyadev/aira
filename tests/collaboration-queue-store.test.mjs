@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { PGlite } from '@electric-sql/pglite';
+import { createQueue, claimNextTurn, finishTurn, resolveUncertainTurn } from '../src/lib/collaborationQueue/store.ts';
+
+async function setup() {
+  const db = new PGlite();
+  await db.exec(`CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL);
+    CREATE TABLE brainstorm_room_members(room_id uuid NOT NULL REFERENCES brainstorm_rooms(id), character_id uuid NOT NULL);
+    CREATE TABLE brainstorm_messages(id uuid PRIMARY KEY, room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
+      role text NOT NULL, character_id uuid, content text CHECK(content <> 'FAIL'), image_url text, attachment_name text,
+      attachment_text text, emotion text, created_at timestamptz NOT NULL DEFAULT now());`);
+  await db.exec(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
+  const userId = randomUUID(), roomId = randomUUID(), characterIds = [randomUUID(), randomUUID()];
+  await db.query("INSERT INTO brainstorm_rooms VALUES($1,$2,'scene')", [roomId, userId]);
+  for (const c of characterIds) await db.query('INSERT INTO brainstorm_room_members VALUES($1,$2)', [roomId, c]);
+  return { db, input: { id: randomUUID(), userId, roomId, characterIds, content: '@all hello', imageUrl: null, attachmentName: null, attachmentText: null } };
+}
+
+test('idempotent creation, scoped access and sequential atomic turns', async () => {
+  const { db, input } = await setup();
+  try {
+    const first = await createQueue(db, input);
+    const repeat = await createQueue(db, input);
+    assert.equal(repeat.userMessageId, first.userMessageId);
+    assert.equal(repeat.existing, true);
+    await assert.rejects(createQueue(db, { ...input, content: 'different' }), /conflict/);
+    await assert.rejects(createQueue(db, { ...input, id: randomUUID() }), /active/);
+    await assert.rejects(claimNextTurn(db, input.id, randomUUID()), /not found/);
+    const claim = await claimNextTurn(db, input.id, input.userId);
+    assert.equal(claim.kind, 'claimed');
+    assert.equal(claim.characterId, input.characterIds[0]);
+    assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'running');
+    const base = { jobId: input.id, userId: input.userId, ordinal: 0, claimId: claim.claimId };
+    assert.equal(await finishTurn(db, { ...base, claimId: randomUUID(), outcome: { kind: 'failed' } }), false);
+    await assert.rejects(finishTurn(db, { ...base, outcome: { kind: 'success', bubbles: [{ content: 'first', emotion: null }, { content: 'FAIL', emotion: null }] } }));
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages')).rows[0].n, 1);
+    assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'running');
+    assert.equal(await finishTurn(db, { ...base, outcome: { kind: 'success', bubbles: [{ content: 'first', emotion: null }, { content: 'second', emotion: null }] } }), true);
+    assert.equal(await finishTurn(db, { ...base, outcome: { kind: 'failed' } }), false);
+    assert.deepEqual((await db.query("SELECT content FROM brainstorm_messages WHERE role='assistant' ORDER BY created_at,id")).rows.map((r) => r.content), ['first', 'second']);
+    const next = await claimNextTurn(db, input.id, input.userId);
+    assert.equal(next.characterId, input.characterIds[1]);
+    assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 1, claimId: next.claimId, outcome: { kind: 'failed' } }), true);
+    assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'done');
+  } finally { await db.close(); }
+});
+
+test('expired claims are fenced and require explicit recovery', async () => {
+  const { db, input } = await setup();
+  try {
+    await createQueue(db, input);
+    const claim = await claimNextTurn(db, input.id, input.userId);
+    await db.query("UPDATE collaboration_turns SET lease_until=now()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [input.id]);
+    assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: claim.claimId, outcome: { kind: 'success', bubbles: [{ content: 'late', emotion: null }] } }), false);
+    assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'uncertain');
+    assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'uncertain');
+    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'skip'), true);
+    assert.equal((await claimNextTurn(db, input.id, input.userId)).characterId, input.characterIds[1]);
+  } finally { await db.close(); }
+});
+
+test('retry is explicit, produces a new claim, and room deletion cascades', async () => {
+  const { db, input } = await setup();
+  try {
+    await createQueue(db, input);
+    const first = await claimNextTurn(db, input.id, input.userId);
+    await db.query("UPDATE collaboration_turns SET lease_until=now()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [input.id]);
+    await claimNextTurn(db, input.id, input.userId);
+    await assert.rejects(resolveUncertainTurn(db, input.id, input.userId, 0, 'unexpected'), /Invalid/);
+    await assert.rejects(resolveUncertainTurn(db, input.id, randomUUID(), 0, 'retry'), /not found/);
+    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'retry'), true);
+    const second = await claimNextTurn(db, input.id, input.userId);
+    assert.equal(second.characterId, first.characterId);
+    assert.notEqual(second.claimId, first.claimId);
+    assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: first.claimId, outcome: { kind: 'failed' } }), false);
+    await db.query('DELETE FROM brainstorm_room_members WHERE room_id=$1', [input.roomId]);
+    await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [input.roomId]);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_jobs')).rows[0].n, 0);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turns')).rows[0].n, 0);
+  } finally { await db.close(); }
+});

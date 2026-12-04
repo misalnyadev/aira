@@ -1,0 +1,127 @@
+import { createHash, randomUUID } from "node:crypto";
+
+/** The caller supplies a dedicated transaction-capable client, never a shared pool query. */
+export interface QueueClient {
+  query(text: string, values?: unknown[]): Promise<{ rows: any[]; rowCount?: number | null }>;
+}
+
+type Input = {
+  id: string; roomId: string; userId: string; content: string;
+  imageUrl: string | null; attachmentName: string | null; attachmentText: string | null;
+  characterIds: string[];
+};
+
+async function inTransaction<T>(client: QueueClient, run: () => Promise<T>): Promise<T> {
+  await client.query("BEGIN");
+  try {
+    const result = await run();
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    try { await client.query("ROLLBACK"); } catch { /* preserve original error */ }
+    throw error;
+  }
+}
+
+/** The caller must already validate the content, attachments and mentioned member selection. */
+export async function createQueue(client: QueueClient, input: Input) {
+  if (input.characterIds.length > 5 || new Set(input.characterIds).size !== input.characterIds.length) {
+    throw new Error("Invalid selected participants");
+  }
+  const fingerprint = createHash("sha256").update(JSON.stringify([
+    input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText, input.characterIds,
+  ])).digest("hex");
+  return inTransaction(client, async () => {
+    // Serializes duplicate submissions and jobs within this room.
+    const room = await client.query("SELECT id FROM brainstorm_rooms WHERE id=$1 AND user_id=$2 AND mode IN ('brainstorm','scene') FOR UPDATE", [input.roomId, input.userId]);
+    if (!room.rows.length) throw new Error("Room not found");
+    const existing = await client.query("SELECT id, room_id, user_message_id, payload_hash FROM collaboration_jobs WHERE id=$1", [input.id]);
+    if (existing.rows.length) {
+      const job = existing.rows[0];
+      if (job.room_id !== input.roomId || job.payload_hash !== fingerprint) throw new Error("Request ID conflict");
+      return { jobId: job.id as string, userMessageId: job.user_message_id as string, existing: true };
+    }
+    const active = await client.query("SELECT id FROM collaboration_jobs WHERE room_id=$1 AND status='active'", [input.roomId]);
+    if (active.rows.length) throw new Error("Room has an active queue");
+    const members = await client.query("SELECT character_id FROM brainstorm_room_members WHERE room_id=$1", [input.roomId]);
+    const allowed = new Set(members.rows.map((row) => row.character_id));
+    if (input.characterIds.some((id) => !allowed.has(id))) throw new Error("Invalid selected participants");
+    const messageId = randomUUID();
+    await client.query(`INSERT INTO brainstorm_messages (id, room_id, role, content, image_url, attachment_name, attachment_text)
+      VALUES ($1,$2,'user',$3,$4,$5,$6)`, [messageId, input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText]);
+    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status) VALUES($1,$2,$3,$4,$5)", [input.id, input.roomId, messageId, fingerprint, input.characterIds.length ? "active" : "completed"]);
+    for (let i = 0; i < input.characterIds.length; i++) {
+      await client.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status) VALUES($1,$2,$3,'waiting')", [input.id, i, input.characterIds[i]]);
+    }
+    return { jobId: input.id, userMessageId: messageId, existing: false };
+  });
+}
+
+async function lockJob(client: QueueClient, jobId: string, userId: string) {
+  const job = await client.query(`SELECT j.id, j.room_id, j.status FROM collaboration_jobs j
+    JOIN brainstorm_rooms r ON r.id=j.room_id WHERE j.id=$1 AND r.user_id=$2 FOR UPDATE OF j`, [jobId, userId]);
+  if (!job.rows.length) throw new Error("Queue not found");
+  return job.rows[0] as { id: string; room_id: string; status: string };
+}
+
+/** Claims only the first unfinished turn; a timed-out claim is never automatically retried. */
+export async function claimNextTurn(client: QueueClient, jobId: string, userId: string, leaseSeconds = 120) {
+  if (!Number.isInteger(leaseSeconds) || leaseSeconds < 90 || leaseSeconds > 600) throw new Error("Invalid lease");
+  return inTransaction(client, async () => {
+    const job = await lockJob(client, jobId, userId);
+    if (job.status === "completed") return { kind: "done" as const };
+    await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL
+      WHERE job_id=$1 AND status='running' AND lease_until <= now()`, [jobId]);
+    const turns = await client.query(`SELECT ordinal, character_id, status FROM collaboration_turns WHERE job_id=$1
+      AND status NOT IN ('succeeded','failed','skipped') ORDER BY ordinal LIMIT 1`, [jobId]);
+    if (!turns.rows.length) {
+      await client.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [jobId]);
+      return { kind: "done" as const };
+    }
+    const turn = turns.rows[0];
+    if (turn.status !== "waiting") return { kind: turn.status as "running" | "uncertain", ordinal: turn.ordinal as number };
+    const claimId = randomUUID();
+    await client.query(`UPDATE collaboration_turns SET status='running',claim_id=$3,lease_until=now()+($4 * interval '1 second') WHERE job_id=$1 AND ordinal=$2`, [jobId, turn.ordinal, claimId, leaseSeconds]);
+    return { kind: "claimed" as const, ordinal: turn.ordinal as number, characterId: turn.character_id as string, claimId };
+  });
+}
+
+/** Saves all bubbles with the successful state in one transaction, fenced by claim and lease. */
+export async function finishTurn(client: QueueClient, input: {
+  jobId: string; userId: string; ordinal: number; claimId: string;
+  outcome: { kind: "success"; bubbles: { content: string; emotion: string | null }[] } | { kind: "failed" };
+}) {
+  if (input.outcome.kind === "success" && (!input.outcome.bubbles.length || input.outcome.bubbles.some((b) => !b.content.trim()))) throw new Error("Empty reply");
+  return inTransaction(client, async () => {
+    const job = await lockJob(client, input.jobId, input.userId);
+    const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL
+      WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running' AND lease_until > now() RETURNING character_id`,
+      [input.jobId, input.ordinal, input.claimId, input.outcome.kind === "success" ? "succeeded" : "failed"]);
+    if (!result.rows.length) return false;
+    if (input.outcome.kind === "success") {
+      for (const bubble of input.outcome.bubbles) {
+        await client.query(`INSERT INTO brainstorm_messages(id,room_id,role,character_id,content,emotion,created_at)
+          SELECT $1,$2,'assistant',$3,$4,$5,
+            GREATEST(clock_timestamp(), COALESCE(MAX(created_at), clock_timestamp()) + interval '1 millisecond')
+          FROM brainstorm_messages WHERE room_id=$2`,
+          [randomUUID(), job.room_id, result.rows[0].character_id, bubble.content, bubble.emotion]);
+      }
+    }
+    const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [input.jobId]);
+    if (!remaining.rows.length) await client.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [input.jobId]);
+    return true;
+  });
+}
+
+/** Resolves an uncertain turn only by an explicit user action. Retry requires a new claim. */
+export async function resolveUncertainTurn(client: QueueClient, jobId: string, userId: string, ordinal: number, action: "retry" | "skip") {
+  if (action !== "retry" && action !== "skip") throw new Error("Invalid recovery action");
+  return inTransaction(client, async () => {
+    await lockJob(client, jobId, userId);
+    const result = await client.query("UPDATE collaboration_turns SET status=$3 WHERE job_id=$1 AND ordinal=$2 AND status='uncertain' RETURNING ordinal", [jobId, ordinal, action === "retry" ? "waiting" : "skipped"]);
+    if (!result.rows.length) return false;
+    const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [jobId]);
+    if (!remaining.rows.length) await client.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [jobId]);
+    return true;
+  });
+}

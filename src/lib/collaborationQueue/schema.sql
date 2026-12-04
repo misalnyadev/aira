@@ -1,0 +1,22 @@
+-- Staged migration only: not applied by ensureDb or the chat route yet.
+CREATE TABLE collaboration_jobs (
+  id uuid PRIMARY KEY,
+  room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
+  user_message_id uuid NOT NULL REFERENCES brainstorm_messages(id) ON DELETE CASCADE,
+  payload_hash text NOT NULL,
+  status text NOT NULL CHECK (status IN ('active', 'completed')),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX collaboration_jobs_one_active_room ON collaboration_jobs(room_id) WHERE status = 'active';
+CREATE TABLE collaboration_turns (
+  job_id uuid NOT NULL REFERENCES collaboration_jobs(id) ON DELETE CASCADE,
+  ordinal integer NOT NULL CHECK (ordinal >= 0),
+  character_id uuid NOT NULL,
+  status text NOT NULL CHECK (status IN ('waiting', 'running', 'succeeded', 'failed', 'uncertain', 'skipped')),
+  claim_id uuid,
+  lease_until timestamptz,
+  PRIMARY KEY (job_id, ordinal),
+  UNIQUE (job_id, character_id),
+  CHECK ((status = 'running' AND claim_id IS NOT NULL AND lease_until IS NOT NULL) OR
+         (status <> 'running' AND claim_id IS NULL AND lease_until IS NULL))
+);
