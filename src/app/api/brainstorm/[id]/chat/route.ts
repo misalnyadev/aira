@@ -1,15 +1,13 @@
 import { saveCollaborationBubbles } from "@/lib/collaborationBubbleSave";
-import { hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripModeratorNotes, stripOwnSpeakerPrefixes } from "@/lib/collaborationReplySafety";
+import { safeFailureCategory } from "@/lib/collaborationReplySafety";
+import { generateCollaborationTurn } from "@/lib/collaborationTurn";
 import { selectMentionedTalents } from "@/lib/talentMentions";
-import { collaborationTranscript } from "@/lib/collaborationTranscript";
 import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
 import { NextResponse } from "next/server";
 import { asc, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { brainstormMessages, brainstormRoomMembers, brainstormRooms, characters } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
-import { extractCallReplyEmotion } from "@/lib/callEmotion";
-import { buildBrainstormAnchor } from "@/lib/brainstormEngine";
 import { buildMemoryExtrasForTurn, generateBubbles, loadUserChatSettings, pickProviderCandidates } from "@/lib/chatEngine";
 import { recordRoomTurnContinuityMemories } from "@/lib/continuityMemory";
 import { buildTeamMemoryContext } from "@/lib/teamMemory";
@@ -178,12 +176,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   emit({ type: "user", userMessage: userOut });
   // Untuk setiap karakter, generate balasan berurutan
   const assistantReplies: (typeof brainstormMessages.$inferSelect)[] = [];
-  const memberInfos = charRows.map((c) => ({
-    name: c.name,
-    gender: c.gender,
-    personality: c.personality,
-    shortBio: c.shortBio,
-  }));
 
   // History yang berkembang selama giliran meja ini; userText ditambahkan oleh generateBubbles.
   const evolvingHistory = [...baseHistory];
@@ -197,87 +189,21 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     let stage = "provider-selection";
     console.info(`[collab-turn] ${idx + 1}/${selected.length} started`);
     try {
-      const candidates = await pickProviderCandidates(userId, character.providerId, autoFallback);
-      if (!candidates.length) {
-        failedTalents.push({ characterId: character.id, name: character.name });
-        console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=provider-selection category=no_provider duration_ms=${Date.now() - turnStarted}`);
+      const turn = await generateCollaborationTurn({
+        userId, roomId, character, members: charRows, mode: roomMode,
+        sceneCanonical: room.sceneCanonical, index: idx, total: selected.length,
+        promptText, image, history: evolvingHistory, profile, autoFallback,
+        setStage: (next) => { stage = next; },
+      }, { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext, generateBubbles });
+      if (turn.kind !== "success") {
+        failedTalents.push({ characterId: character.id, name: character.name,
+          ...(turn.kind === "identity_mismatch" ? { reason: "identity_mismatch" as const } : {}) });
+        const category = turn.kind;
+        const retried = turn.kind === "identity_mismatch" ? " retried=true" : "";
+        console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=${stage} category=${category}${retried} duration_ms=${Date.now() - turnStarted}`);
         continue;
       }
-      stage = "context";
-      const anchor = buildBrainstormAnchor(memberInfos, character.name, roomMode);
-      // Sedikit variasi: beri tahu urutan giliran
-      const turnHint = `Giliranmu ke-${idx + 1} dari ${selected.length} karakter di ruangan ini.`;
-
-      // Bangun memory extras ringan (opsional) — tidak perlu browsing untuk ruang bersama.
-      let memoryExtras = undefined;
-      if (character.memoryEnabled) {
-        try {
-          memoryExtras = await buildMemoryExtrasForTurn({
-            character,
-            userId: userId,
-            chronologicalHistory: [],
-            continuityRoomId: roomId,
-            userText: promptText,
-            now: new Date(),
-          });
-        } catch {}
-      }
-      const teamContext = await buildTeamMemoryContext({
-        ownerUserId: userId,
-        currentCharacterId: character.id,
-      }).catch(() => "");
-      const brainstormExtras = {
-        ...memoryExtras,
-        interactionMode: roomMode,
-        sceneCanonical: roomMode === "scene" && room.sceneCanonical,
-        ...(teamContext ? { teamContext } : {}),
-        sceneAnchor: [memoryExtras?.sceneAnchor, anchor, turnHint].filter(Boolean).join("\n\n"),
-      };
-
-      // Jika ada pesan assistant sebelumnya di giliran ini, masukkan ke history untuk koherensi
-      // (sudah ada di evolvingHistory)
-
-      stage = "generation";
-      let identityAttempts = 0;
-      const checked = await retryMismatchedReply(() => {
-        identityAttempts++;
-        return generateBubbles({
-        userId: userId,
-        character: character as any,
-        candidates,
-        userText: promptText,
-        image,
-        history: collaborationTranscript(evolvingHistory),
-        userProfile: profile,
-        memoryExtras: identityAttempts === 1 ? brainstormExtras : {
-          ...brainstormExtras,
-          sceneAnchor: `${brainstormExtras.sceneAnchor}\nJawaban sebelumnya mengandung label dialog peserta lain. Jawab ulang hanya sebagai dirimu, tanpa label atau dialog peserta lain.`,
-        },
-      });
-      }, (reply) => reply.bubbles.some((bubble) => hasOtherSpeakerLabel(bubble, character.id, charRows)));
-      if (!checked.ok) {
-        failedTalents.push({ characterId: character.id, name: character.name, reason: "identity_mismatch" });
-        console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=generation category=identity_mismatch retried=true duration_ms=${Date.now() - turnStarted}`);
-        continue;
-      }
-      const result = checked.value;
-      stage = "save";
-
-      // Pecah per bubble jadi baris terpisah (biar tampil sebagai gelembung terpisah, bukan [[NEXT]] mentah)
-      const prepared = result.bubbles
-        .map((raw) => {
-          const parsed = extractCallReplyEmotion(raw);
-          const text = stripModeratorNotes(stripOwnSpeakerPrefixes((parsed.cleanText || raw).trim(), character.name));
-          return text ? { content: text, emotion: (parsed.emotion as string) || null } : null;
-        })
-        .filter(Boolean) as { content: string; emotion: string | null }[];
-
-      if (!prepared.length) {
-        failedTalents.push({ characterId: character.id, name: character.name });
-        console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=save category=empty_reply duration_ms=${Date.now() - turnStarted}`);
-        continue;
-      }
-      const toSave = prepared;
+      const toSave = turn.bubbles;
 
       // One SQL INSERT commits the whole turn or none of it. Publish only
       // after it succeeds, so a failed insert never exposes partial bubbles.
@@ -304,7 +230,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       for (const item of toSave) {
         evolvingHistory.push({ role: "assistant", content: `[${character.name}]: ${item.content}` });
       }
-      console.info(`[collab-turn] ${idx + 1}/${selected.length} completed duration_ms=${Date.now() - turnStarted} fallback=${result.fallbackUsed} key_rotated=${result.keyRotated} identity_retry=${checked.retried}`);
+      console.info(`[collab-turn] ${idx + 1}/${selected.length} completed duration_ms=${Date.now() - turnStarted} fallback=${turn.result.fallbackUsed} key_rotated=${turn.result.keyRotated} identity_retry=${turn.retried}`);
     } catch (error) {
       console.info(`[collab-turn] ${idx + 1}/${selected.length} failed stage=${stage} category=${stage === "generation" ? safeFailureCategory(error) : "unknown"} duration_ms=${Date.now() - turnStarted}`);
       // Preserve earlier replies and report failure without provider secrets.
