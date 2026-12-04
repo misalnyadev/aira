@@ -96,10 +96,17 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
 
     // Simulated fenced legacy operation blocks a new queued message at the API.
     const gateId = randomUUID(), secret = randomUUID();
+    const mutationUrl = `${origin}/api/brainstorm/${roomId}/idle-mutations`;
     const gateUrl = `${origin}/api/brainstorm/${roomId}/legacy-writer`;
     await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, gateId, secret]);
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all bentrok' })).status, 409);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
+    assert.equal((await http('POST', { action: 'clear_history', confirm: true }, auth, mutationUrl)).status, 409);
+    assert.equal((await http('POST', { action: 'delete_room', confirm: true }, auth, mutationUrl)).status, 409);
+    assert.equal((await http('POST', { action: 'clear_history', confirm: true }, `aisherly_session=${otherToken}`, mutationUrl)).status, 404);
+    assert.equal((await http('POST', { action: 'delete_room', confirm: true }, auth, mutationUrl, 'http://evil.example')).status, 403);
+    assert.equal((await http('POST', { action: 'clear_history' }, auth, mutationUrl)).status, 400);
+    assert.equal((await http('POST', { action: 'unexpected', confirm: true }, auth, mutationUrl)).status, 400);
     assert.equal((await http('GET', null, null, gateUrl)).status, 404);
     assert.equal((await http('GET', null, `aisherly_session=${otherToken}`, gateUrl)).status, 404);
     assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, `aisherly_session=${otherToken}`, gateUrl)).status, 404);
@@ -207,6 +214,9 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     try { await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('mock provider not reached')), 20000); })]); }
     finally { clearTimeout(timer); }
     assert.equal((await http('GET')).json.queue.turns[0].status, 'running');
+    assert.equal((await http('POST', { action: 'clear_history', confirm: true }, auth, mutationUrl)).status, 409);
+    assert.equal((await http('POST', { action: 'delete_room', confirm: true }, auth, mutationUrl)).status, 409);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 1);
     assert.equal((await http('POST', { action: 'step', jobId, ordinal: 0, uncertaintyVersion: 0 })).json.result.kind, 'running');
     assert.equal(providerCalls, 1);
     heldResponse(); heldResponse = undefined;
@@ -224,6 +234,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [roomId])).rows[0].n, 2);
     assert.equal((await http('GET')).json.queue.continuityFinalized, false);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);
+    assert.equal((await http('POST', { action: 'clear_history', confirm: true }, auth, mutationUrl)).status, 409);
     assert.equal((await http('POST', { action: 'finalize', jobId })).json.result.kind, 'finalized');
     assert.deepEqual((await db.query('SELECT character_id FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows.map((r) => r.character_id), [ids[0]]);
     assert.equal((await http('POST', { action: 'finalize', jobId })).json.result.kind, 'already_finalized');
@@ -243,6 +254,19 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.match(JSON.stringify(providerBodies[2].messages), /Isi file/);
     assert.match(JSON.stringify(providerBodies[2].messages), /dokumen contoh/);
     assert.equal((await http('POST', { action: 'finalize', jobId: recoveryId })).json.result.kind, 'finalized');
+
+    // Destructive API works only on an idle throwaway room and leaves other rooms alone.
+    const disposable = randomUUID(), disposableMessage = randomUUID();
+    await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [disposable, userId]);
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','history dummy')", [disposableMessage, disposable]);
+    const disposableUrl = `${origin}/api/brainstorm/${disposable}/idle-mutations`;
+    const roomCountBefore = (await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n;
+    assert.equal((await http('POST', { action: 'clear_history', confirm: true }, auth, disposableUrl)).json.completed, true);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [disposable])).rows[0].n, 0);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, roomCountBefore);
+    assert.equal((await http('POST', { action: 'delete_room', confirm: true }, auth, disposableUrl)).json.completed, true);
+    assert.equal((await http('POST', { action: 'delete_room', confirm: true }, auth, disposableUrl)).status, 404);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [disposable])).rows[0].n, 0);
 
     // All supported document extensions remain accepted; no mention means no provider call.
     for (const ext of ['pdf', 'txt', 'md', 'csv', 'json']) {
