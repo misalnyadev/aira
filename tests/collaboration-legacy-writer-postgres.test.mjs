@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { createQueue, finalizeQueueContinuity } from '../src/lib/collaborationQueue/store.ts';
-import { acquireLegacyWriter, withLegacyWriter, releaseLegacyWriter } from '../src/lib/collaborationQueue/legacyWriterGate.ts';
+import { acquireLegacyWriter, withLegacyWriter, releaseLegacyWriter, readLegacyWriter, revokeLegacyWriter } from '../src/lib/collaborationQueue/legacyWriterGate.ts';
 
 const url = process.env.COLLABORATION_QUEUE_LOCAL_PG;
 if (url) {
@@ -67,8 +67,52 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal((await withLegacyWriter(legacy, roomId, userId, after.token, () => legacy.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','fenced write')", [randomUUID(), roomId]))).kind, 'written');
     if (token) assert.equal((await withLegacyWriter(queued, roomId, userId, token, async () => { throw new Error('must not run'); })).kind, 'stale');
     await assert.rejects(createQueue(queued, { ...input, id: randomUUID() }), /legacy writer/);
-    assert.equal(await releaseLegacyWriter(legacy, roomId, userId, after.token), true);
+    const status = await readLegacyWriter(legacy, roomId, userId);
+    assert.equal(status.gateId, after.gateId);
+    assert.ok(status.createdAt instanceof Date);
+    assert.equal('token' in status, false);
+    await assert.rejects(readLegacyWriter(queued, roomId, randomUUID()), /Room not found/);
+    await assert.rejects(revokeLegacyWriter(queued, roomId, userId, status.gateId, false), /confirmation/);
+    await assert.rejects(revokeLegacyWriter(queued, roomId, randomUUID(), status.gateId, true), /Room not found/);
+    assert.equal((await readLegacyWriter(legacy, roomId, userId)).gateId, status.gateId);
+    const revocations = await Promise.all([
+      revokeLegacyWriter(legacy, roomId, userId, status.gateId, true),
+      revokeLegacyWriter(queued, roomId, userId, status.gateId, true),
+    ]);
+    assert.deepEqual(revocations.sort(), [false, true]);
     assert.equal((await withLegacyWriter(legacy, roomId, userId, after.token, async () => { throw new Error('must not run'); })).kind, 'stale');
+    const newer = await acquireLegacyWriter(legacy, roomId, userId);
+    assert.equal(newer.kind, 'acquired');
+    assert.notEqual(newer.gateId, status.gateId);
+    assert.equal(await revokeLegacyWriter(queued, roomId, userId, status.gateId, true), false);
+    assert.equal((await readLegacyWriter(legacy, roomId, userId)).gateId, newer.gateId);
+    await assert.rejects(createQueue(queued, { ...input, id: randomUUID() }), /legacy writer/);
+
+    // Revocation waits for an already fenced transaction, then fences all later writes.
+    let unblock, started;
+    const proceed = new Promise((resolve) => { unblock = resolve; });
+    const began = new Promise((resolve) => { started = resolve; });
+    const writer = withLegacyWriter(legacy, roomId, userId, newer.token, async () => {
+      await legacy.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','in flight')", [randomUUID(), roomId]);
+      started(); await proceed;
+    });
+    let revocation;
+    try {
+      await began;
+      const pid = (await queued.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      revocation = revokeLegacyWriter(queued, roomId, userId, newer.gateId, true);
+      let blocked = false;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if ((await admin.query('SELECT cardinality(pg_blocking_pids($1)) AS n', [pid])).rows[0].n > 0) { blocked = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(blocked, true);
+    } finally { unblock(); }
+    assert.equal((await writer).kind, 'written');
+    assert.equal(await revocation, true);
+    assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE content='in flight'")).rows[0].n, 1);
+    assert.equal((await withLegacyWriter(legacy, roomId, userId, newer.token, async () => { throw new Error('must not run'); })).kind, 'stale');
+    assert.equal(await readLegacyWriter(queued, roomId, userId), null);
   } finally {
     for (const client of [legacy, queued]) await client.query('ROLLBACK').catch(() => {});
     await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);

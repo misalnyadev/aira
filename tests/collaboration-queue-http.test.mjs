@@ -95,7 +95,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
 
     // Simulated fenced legacy operation blocks a new queued message at the API.
-    await db.query('INSERT INTO collaboration_legacy_writers(room_id,token) VALUES($1,$2)', [roomId, randomUUID()]);
+    await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, randomUUID(), randomUUID()]);
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all bentrok' })).status, 409);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
     await db.query('DELETE FROM collaboration_legacy_writers WHERE room_id=$1', [roomId]);
