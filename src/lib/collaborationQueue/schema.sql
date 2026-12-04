@@ -9,6 +9,12 @@ CREATE TABLE collaboration_jobs (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX collaboration_jobs_one_active_room ON collaboration_jobs(room_id) WHERE status = 'active' OR continuity_finalized_at IS NULL;
+-- Experimental bridge: legacy writes require a token; never auto-expire it.
+CREATE TABLE collaboration_legacy_writers (
+  room_id uuid PRIMARY KEY REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
+  token uuid NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
 -- Snapshot the room participants, not private memory contents.
 CREATE TABLE collaboration_job_participants (
   job_id uuid NOT NULL REFERENCES collaboration_jobs(id) ON DELETE CASCADE,

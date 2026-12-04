@@ -115,7 +115,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       { ordinal: body.ordinal, uncertaintyVersion: body.uncertaintyVersion });
     return NextResponse.json({ result });
   } catch (error) {
-    if (error instanceof Error && (error.message === "Room has an active queue" || error.message === "Request ID conflict")) {
+    if (error instanceof Error && (error.message === "Room has an active queue" || error.message === "Room has a legacy writer" || error.message === "Request ID conflict")) {
       return NextResponse.json({ error: "Antrean masih aktif atau ID permintaan sudah dipakai untuk pesan lain." }, { status: 409 });
     }
     // Never expose database/provider error text, source content or keys.

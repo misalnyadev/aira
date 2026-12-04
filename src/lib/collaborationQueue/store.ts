@@ -48,6 +48,8 @@ export async function createQueue(client: QueueClient, input: Input) {
       if (job.room_id !== input.roomId || job.payload_hash !== fingerprint) throw new Error("Request ID conflict");
       return { jobId: job.id as string, userMessageId: job.user_message_id as string, existing: true };
     }
+    const writer = await client.query("SELECT 1 FROM collaboration_legacy_writers WHERE room_id=$1", [input.roomId]);
+    if (writer.rows.length) throw new Error("Room has a legacy writer");
     const active = await client.query("SELECT id FROM collaboration_jobs WHERE room_id=$1 AND (status='active' OR continuity_finalized_at IS NULL)", [input.roomId]);
     if (active.rows.length) throw new Error("Room has an active queue");
     const members = await client.query("SELECT character_id FROM brainstorm_room_members WHERE room_id=$1", [input.roomId]);
