@@ -1,5 +1,6 @@
 import { hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripModeratorNotes, stripOwnSpeakerPrefixes } from "@/lib/collaborationReplySafety";
 import { selectMentionedTalents } from "@/lib/talentMentions";
+import { collaborationTranscript } from "@/lib/collaborationTranscript";
 import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
 import { NextResponse } from "next/server";
 import { asc, desc, eq } from "drizzle-orm";
@@ -245,7 +246,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         candidates,
         userText: promptText,
         image,
-        history: evolvingHistory,
+        history: collaborationTranscript(evolvingHistory),
         userProfile: profile,
         memoryExtras: identityAttempts === 1 ? brainstormExtras : {
           ...brainstormExtras,

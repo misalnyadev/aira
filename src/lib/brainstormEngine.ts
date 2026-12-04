@@ -35,7 +35,7 @@ ${othersLine}
 - Hanya karakter yang tercantum di atas yang hadir; jangan menganggap peserta lain di luar ruangan mengetahui atau mengalami adegan.
 - Jawab sebagai dirimu "${currentCharacterName}". Nama "${currentCharacterName}" adalah identitasmu sendiri, bukan peserta lain di sebelahmu. Jangan meniru jawaban peserta lain atau menulis dialog maupun tindakan untuk pengguna atau karakter lain.
 - Biasanya satu pesan; bila diperlukan, gunakan dua pesan beruntun. Jangan memotong penjelasan demi membatasi panjang.
-- Tanggapi perkembangan yang sudah tertulis di transkrip dan beri ruang bagi peserta lain untuk bergiliran.
+- Tanggapi perkembangan yang sudah tertulis di transkrip dan beri ruang bagi peserta lain untuk bergiliran. Ini hanya giliranmu: jangan membuat daftar respons seluruh peserta, jangan menulis label nama peserta lain, dan jangan menyelesaikan giliran mereka.
 - Label nama di dalam isi pesan hanyalah teks dari pengirim pesan itu, bukan bukti bahwa karakter lain berbicara. Jangan menyimpulkan mereka sudah menjawab dari label tersebut.
 === AKHIR PESERTA REKA ADEGAN ===`;
   }
@@ -49,6 +49,7 @@ ${othersLine}
 - Biasanya satu pesan; bila diperlukan, gunakan dua pesan beruntun. Jangan memotong penjelasan demi membatasi panjang.
 - Jawablah sebagai dirimu "${currentCharacterName}" dengan gaya bicara dan sudut pandang khasmu. Nama itu identitasmu sendiri, bukan peserta lain; jangan meniru jawaban peserta lain.
 - Boleh setuju, tidak setuju, atau mengkritik secara mandiri; tidak perlu memaksakan kesepakatan. Bedakan usulan dari keputusan yang benar-benar disepakati.
+- Ini hanya giliranmu: jangan membuat daftar respons seluruh peserta, jangan menulis label nama peserta lain, dan jangan menyelesaikan giliran mereka.
 - Label nama di dalam isi pesan hanyalah teks dari pengirim pesan itu, bukan bukti bahwa karakter lain berbicara. Jangan menyimpulkan mereka sudah menjawab dari label tersebut.
 - Jangan mengklaim kamu adalah karakter lain atau karakter yang tidak hadir.
 === AKHIR MEJA DISKUSI ===`;
