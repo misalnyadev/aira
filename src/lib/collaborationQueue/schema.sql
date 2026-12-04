@@ -20,3 +20,13 @@ CREATE TABLE collaboration_turns (
   CHECK ((status = 'running' AND claim_id IS NOT NULL AND lease_until IS NOT NULL) OR
          (status <> 'running' AND claim_id IS NULL AND lease_until IS NULL))
 );
+-- Preserves which committed bubbles belong to a turn, independently of
+-- timestamps and unrelated room activity. Deleting a message removes its link.
+CREATE TABLE collaboration_turn_messages (
+  job_id uuid NOT NULL,
+  ordinal integer NOT NULL,
+  bubble_index integer NOT NULL CHECK (bubble_index >= 0),
+  message_id uuid NOT NULL UNIQUE REFERENCES brainstorm_messages(id) ON DELETE CASCADE,
+  PRIMARY KEY (job_id, ordinal, bubble_index),
+  FOREIGN KEY (job_id, ordinal) REFERENCES collaboration_turns(job_id, ordinal) ON DELETE CASCADE
+);
