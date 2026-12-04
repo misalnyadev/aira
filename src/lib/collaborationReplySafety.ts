@@ -12,10 +12,14 @@ export function stripOwnSpeakerPrefixes(text: string, name: string): string {
   return text.replace(prefix, "");
 }
 
-/** Detect explicit bracketed labels for another room member, not ordinary mentions. */
+/** Flag only a leading conflicting label, after any labels for the actual speaker.
+ * Labels within the body may be quotations: preserve them as the speaker's text.
+ */
 export function hasOtherSpeakerLabel(text: string, speakerId: string, members: readonly { id: string; name: string }[]): boolean {
+  const speaker = members.find((member) => member.id === speakerId);
+  const body = speaker ? stripOwnSpeakerPrefixes(text, speaker.name) : text;
   return members.some((member) => member.id !== speakerId && member.name.trim() &&
-    new RegExp(`\\[${escapeRegExp(member.name.trim())}\\]\\s*:`, "iu").test(text));
+    new RegExp(`^\\s*\\[${escapeRegExp(member.name.trim())}\\]\\s*:`, "iu").test(body));
 }
 
 // Remove explicit model-generated moderator notes only; leave ordinary dialogue intact.
