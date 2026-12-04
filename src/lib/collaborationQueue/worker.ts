@@ -35,13 +35,13 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
   const room = await deps.loadRoom(userId, context.roomId);
   const character = room?.members.find((member) => member.id === claim.characterId);
   if (!room || !character) {
-    const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed" } }));
+    const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed", reason: "member_unavailable" } }));
     return { kind: saved ? "failed" as const : "stale" as const, ordinal: claim.ordinal, reason: "member_unavailable" as const };
   }
   const source = context.source;
   const image = source.image_url ? await deps.loadImage(source.image_url, userId) : null;
   if (source.image_url && !image) {
-    const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed" } }));
+    const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed", reason: "image_unavailable" } }));
     return { kind: saved ? "failed" as const : "stale" as const, ordinal: claim.ordinal, reason: "image_unavailable" as const };
   }
   // Keep the formatting used by the existing chat route until both paths can
@@ -75,10 +75,10 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
       setStage: (next) => { stage.current = next; } }, deps.turnDeps);
   } catch (error) {
     const category = stage.current === "generation" ? safeFailureCategory(error) : "unknown";
-    const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed" } }));
+    const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed", reason: category } }));
     return { kind: saved ? "failed" as const : "stale" as const, ordinal: claim.ordinal, reason: category };
   }
-  const outcome = turn.kind === "success" ? { kind: "success" as const, bubbles: turn.bubbles } : { kind: "failed" as const };
+  const outcome = turn.kind === "success" ? { kind: "success" as const, bubbles: turn.bubbles } : { kind: "failed" as const, reason: turn.kind };
   // If persistence throws or the request is killed, leave the claim for lease
   // recovery. Never automatically call the provider again.
   const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome }));

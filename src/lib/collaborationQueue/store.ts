@@ -5,6 +5,11 @@ export interface QueueClient {
   query(text: string, values?: unknown[]): Promise<{ rows: any[]; rowCount?: number | null }>;
 }
 
+const FAILURE_REASONS = ["unknown", "rate_limit", "timeout", "authorization", "payment", "not_found",
+  "provider_server", "provider_other", "safety_blocked", "empty_response", "network", "no_provider",
+  "identity_mismatch", "empty_reply", "member_unavailable", "image_unavailable"] as const;
+export type QueueFailureReason = typeof FAILURE_REASONS[number];
+
 type Input = {
   id: string; roomId: string; userId: string; content: string;
   imageUrl: string | null; attachmentName: string | null; attachmentText: string | null;
@@ -70,7 +75,7 @@ export async function claimNextTurn(client: QueueClient, jobId: string, userId: 
   return inTransaction(client, async () => {
     const job = await lockJob(client, jobId, userId);
     if (job.status === "completed") return { kind: "done" as const };
-    await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL
+    await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL, uncertainty_version=uncertainty_version+1
       WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
     const turns = await client.query(`SELECT ordinal, character_id, status FROM collaboration_turns WHERE job_id=$1
       AND status NOT IN ('succeeded','failed','skipped') ORDER BY ordinal LIMIT 1`, [jobId]);
@@ -89,14 +94,16 @@ export async function claimNextTurn(client: QueueClient, jobId: string, userId: 
 /** Saves all bubbles with the successful state in one transaction, fenced by claim and lease. */
 export async function finishTurn(client: QueueClient, input: {
   jobId: string; userId: string; ordinal: number; claimId: string;
-  outcome: { kind: "success"; bubbles: { content: string; emotion: string | null }[] } | { kind: "failed" };
+  outcome: { kind: "success"; bubbles: { content: string; emotion: string | null }[] } | { kind: "failed"; reason?: QueueFailureReason };
 }) {
   if (input.outcome.kind === "success" && (!input.outcome.bubbles.length || input.outcome.bubbles.some((b) => !b.content.trim()))) throw new Error("Empty reply");
+  const failureReason = input.outcome.kind === "failed" ? (input.outcome.reason ?? "unknown") : null;
+  if (failureReason && !FAILURE_REASONS.includes(failureReason)) throw new Error("Invalid failure reason");
   return inTransaction(client, async () => {
     const job = await lockJob(client, input.jobId, input.userId);
-    const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL
+    const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL,failure_reason=$5
       WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running' AND lease_until > clock_timestamp() RETURNING character_id`,
-      [input.jobId, input.ordinal, input.claimId, input.outcome.kind === "success" ? "succeeded" : "failed"]);
+      [input.jobId, input.ordinal, input.claimId, input.outcome.kind === "success" ? "succeeded" : "failed", failureReason]);
     if (!result.rows.length) return false;
     if (input.outcome.kind === "success") {
       for (const [bubbleIndex, bubble] of input.outcome.bubbles.entries()) {
@@ -117,11 +124,12 @@ export async function finishTurn(client: QueueClient, input: {
 }
 
 /** Resolves an uncertain turn only by an explicit user action. Retry requires a new claim. */
-export async function resolveUncertainTurn(client: QueueClient, jobId: string, userId: string, ordinal: number, action: "retry" | "skip") {
+export async function resolveUncertainTurn(client: QueueClient, jobId: string, userId: string, ordinal: number, action: "retry" | "skip", uncertaintyVersion: number) {
+  if (!Number.isSafeInteger(uncertaintyVersion) || uncertaintyVersion < 1) throw new Error("Invalid recovery version");
   if (action !== "retry" && action !== "skip") throw new Error("Invalid recovery action");
   return inTransaction(client, async () => {
     await lockJob(client, jobId, userId);
-    const result = await client.query("UPDATE collaboration_turns SET status=$3 WHERE job_id=$1 AND ordinal=$2 AND status='uncertain' RETURNING ordinal", [jobId, ordinal, action === "retry" ? "waiting" : "skipped"]);
+    const result = await client.query("UPDATE collaboration_turns SET status=$3 WHERE job_id=$1 AND ordinal=$2 AND status='uncertain' AND uncertainty_version=$4 RETURNING ordinal", [jobId, ordinal, action === "retry" ? "waiting" : "skipped", uncertaintyVersion]);
     if (!result.rows.length) return false;
     const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [jobId]);
     if (!remaining.rows.length) await client.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [jobId]);
@@ -163,4 +171,30 @@ export async function readClaimContext(client: QueueClient, input: {
     return { roomId: job.room_id, characterId: claimed.rows[0].character_id as string,
       total: count.rows[0].total as number, source: source.rows[0], prior: prior.rows.reverse(), replies: replies.rows };
   });
+}
+
+/** Read only the owner's queue metadata. Expired leases become uncertain, never claimed. */
+export async function readQueueStatus(client: QueueClient, jobId: string, userId: string) {
+  return inTransaction(client, async () => {
+    const job = await lockJob(client, jobId, userId);
+    await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL,
+      uncertainty_version=uncertainty_version+1 WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
+    const source = await client.query("SELECT user_message_id FROM collaboration_jobs WHERE id=$1", [jobId]);
+    const turns = await client.query(`SELECT ordinal,character_id,status,failure_reason,uncertainty_version
+      FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal`, [jobId]);
+    return {
+      jobId: job.id, roomId: job.room_id, userMessageId: source.rows[0].user_message_id as string,
+      status: job.status as "active" | "completed",
+      turns: turns.rows.map((row) => ({ ordinal: row.ordinal as number, characterId: row.character_id as string,
+        status: row.status as string, failureReason: row.failure_reason as QueueFailureReason | null,
+        uncertaintyVersion: row.uncertainty_version as number })),
+    };
+  });
+}
+
+/** Find the current active job without starting or claiming a provider call. */
+export async function findActiveQueue(client: QueueClient, roomId: string, userId: string) {
+  const result = await client.query(`SELECT j.id FROM collaboration_jobs j JOIN brainstorm_rooms r ON r.id=j.room_id
+    WHERE r.id=$1 AND r.user_id=$2 AND j.status='active'`, [roomId, userId]);
+  return result.rows.length ? result.rows[0].id as string : null;
 }
