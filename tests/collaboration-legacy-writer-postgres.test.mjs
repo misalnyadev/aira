@@ -28,6 +28,57 @@ test('prototype gate serializes legacy writers with queued creation across conne
         role text NOT NULL, character_id uuid, content text, image_url text, attachment_name text, attachment_text text, emotion text, created_at timestamptz NOT NULL DEFAULT now())`);
     await admin.query(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
     await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [roomId, userId]);
+
+    // Force both lock orderings on independent rooms. Pause the first operation
+    // only after its real SELECT FOR UPDATE has acquired the room row lock.
+    async function forcedRace(winner) {
+      const raceRoom = randomUUID(), raceJob = randomUUID();
+      await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [raceRoom, userId]);
+      const raceInput = { id: raceJob, roomId: raceRoom, userId, content: 'race dummy', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] };
+      let release, markLocked;
+      const lockHeld = new Promise((resolve) => { markLocked = resolve; });
+      const proceed = new Promise((resolve) => { release = resolve; });
+      const firstClient = winner === 'legacy' ? legacy : queued;
+      const secondClient = winner === 'legacy' ? queued : legacy;
+      const paused = { query: async (text, values) => {
+        const result = await firstClient.query(text, values);
+        if (text.includes('FROM brainstorm_rooms') && text.includes('FOR UPDATE')) { markLocked(); await proceed; }
+        return result;
+      } };
+      const secondPid = (await secondClient.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const first = winner === 'legacy' ? acquireLegacyWriter(paused, raceRoom, userId) : createQueue(paused, raceInput);
+      let second;
+      try {
+        await lockHeld;
+        second = winner === 'legacy' ? createQueue(secondClient, raceInput) : acquireLegacyWriter(secondClient, raceRoom, userId);
+        // Attach the rejection handler immediately while the lock is held.
+        const secondSettled = second.then(value => ({ value }), error => ({ error }));
+        let blocked = false;
+        for (let attempt = 0; attempt < 100; attempt++) {
+          if ((await admin.query('SELECT cardinality(pg_blocking_pids($1)) AS n', [secondPid])).rows[0].n > 0) { blocked = true; break; }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(blocked, true, `${winner} winner must hold the room lock`);
+        release();
+        const firstResult = await first, secondResult = await secondSettled;
+        if (winner === 'legacy') {
+          assert.equal(firstResult.kind, 'acquired');
+          assert.match(secondResult.error?.message ?? '', /legacy writer/);
+          assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [raceRoom])).rows[0].n, 0);
+          assert.equal(await releaseLegacyWriter(firstClient, raceRoom, userId, firstResult.token), true);
+        } else {
+          assert.equal(secondResult.value?.kind, 'queue_active');
+          assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [raceRoom])).rows[0].n, 1);
+          assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [raceRoom])).rows[0].n, 0);
+        }
+      } finally {
+        release();
+        await Promise.allSettled([first, ...(second ? [second] : [])]);
+      }
+    }
+    await forcedRace('legacy');
+    await forcedRace('queue');
+
     const input = { id: jobId, roomId, userId, content: 'queue dummy', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] };
     await assert.rejects(acquireLegacyWriter(legacy, roomId, randomUUID()), /Room not found/);
     const [writerResult, queueResult] = await Promise.allSettled([acquireLegacyWriter(legacy, roomId, userId), createQueue(queued, input)]);
@@ -38,12 +89,12 @@ test('prototype gate serializes legacy writers with queued creation across conne
       assert.equal(queueResult.status, 'rejected');
       assert.match(queueResult.reason.message, /legacy writer/);
       assert.equal((await acquireLegacyWriter(queued, roomId, userId)).kind, 'writer_active');
-      assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages')).rows[0].n, 0);
+      assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
       await assert.rejects(withLegacyWriter(legacy, roomId, userId, token, async () => {
         await legacy.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','rolled back')", [randomUUID(), roomId]);
         throw new Error('injected failure');
       }), /injected failure/);
-      assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages')).rows[0].n, 0);
+      assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
       assert.equal((await withLegacyWriter(legacy, roomId, userId, token, () => legacy.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','legacy dummy')", [randomUUID(), roomId]))).kind, 'written');
       assert.equal(await releaseLegacyWriter(legacy, roomId, userId, randomUUID()), false);
       assert.equal(await releaseLegacyWriter(legacy, roomId, userId, token), true);
