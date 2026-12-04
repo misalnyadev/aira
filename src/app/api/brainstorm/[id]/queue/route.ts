@@ -1,0 +1,116 @@
+import { NextResponse } from "next/server";
+import { asc, eq } from "drizzle-orm";
+import { db, pool } from "@/db";
+import { brainstormRoomMembers, brainstormRooms, characters } from "@/db/schema";
+import { requireUser } from "@/lib/auth";
+import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
+import { selectMentionedTalents } from "@/lib/talentMentions";
+import { getSupportedDocumentMimeType, MAX_DOCUMENT_TEXT_CHARS, sanitizeAttachmentFileName } from "@/lib/chatAttachmentTypes";
+import { buildMemoryExtrasForTurn, generateBubbles, loadUserChatSettings, pickProviderCandidates } from "@/lib/chatEngine";
+import { buildTeamMemoryContext } from "@/lib/teamMemory";
+import { readImageAsBase64 } from "@/lib/uploads";
+import { createQueue, findActiveQueue, readQueueStatus, resolveUncertainTurn, type QueueClient } from "@/lib/collaborationQueue/store";
+import { processQueuedTurn } from "@/lib/collaborationQueue/worker";
+import { localQueueApiEnabled, localQueueSameOrigin } from "@/lib/collaborationQueue/localGate";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+export const maxDuration = 90;
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// This experimental endpoint is deliberately impossible to enable in a
+// production build, including Vercel previews; it is not the live chat path.
+function disabled() { return NextResponse.json({ error: "Tidak ditemukan." }, { status: 404 }); }
+async function withClient<T>(fn: (client: QueueClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try { return await fn({ query: (text, values) => client.query(text, values) }); }
+  finally { client.release(); }
+}
+async function loadRoom(userId: string, roomId: string) {
+  const [room] = await db.select().from(brainstormRooms).where(eq(brainstormRooms.id, roomId)).limit(1);
+  if (!room || room.userId !== userId || (room.mode !== "scene" && room.mode !== "brainstorm")) return null;
+  const mode: "scene" | "brainstorm" = room.mode;
+  const rows = await db.select().from(brainstormRoomMembers).innerJoin(characters, eq(characters.id, brainstormRoomMembers.characterId))
+    .where(eq(brainstormRoomMembers.roomId, roomId)).orderBy(asc(brainstormRoomMembers.createdAt));
+  const settings = await loadUserChatSettings(userId);
+  return { mode, sceneCanonical: room.sceneCanonical, members: rows.map((row) => row.characters), ...settings };
+}
+async function getAuthorizedRoom(roomId: string) {
+  if (!uuid.test(roomId)) return null;
+  const user = await requireUser();
+  if (!user) return null;
+  const [room] = await db.select({ userId: brainstormRooms.userId }).from(brainstormRooms).where(eq(brainstormRooms.id, roomId)).limit(1);
+  return room?.userId === user.id ? user : null;
+}
+async function statusForRoom(roomId: string, userId: string, jobId: string) {
+  const status = await withClient((client) => readQueueStatus(client, jobId, userId));
+  return status.roomId === roomId ? status : null;
+}
+
+export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  if (!localQueueApiEnabled(process.env)) return disabled();
+  const { id: roomId } = await ctx.params;
+  const user = await getAuthorizedRoom(roomId);
+  if (!user) return disabled();
+  try {
+    const requested = new URL(req.url).searchParams.get("jobId");
+    if (requested && !uuid.test(requested)) return NextResponse.json({ error: "ID antrean tidak valid." }, { status: 400 });
+    const id = requested || await withClient((client) => findActiveQueue(client, roomId, user.id));
+    if (!id) return NextResponse.json({ queue: null });
+    const queue = await statusForRoom(roomId, user.id, id);
+    return queue ? NextResponse.json({ queue }) : disabled();
+  } catch (error) {
+    if (error instanceof Error && error.message === "Queue not found") return disabled();
+    return NextResponse.json({ error: "Status antrean belum dapat dibaca." }, { status: 500 });
+  }
+}
+
+export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  if (!localQueueApiEnabled(process.env)) return disabled();
+  if (!localQueueSameOrigin(req.url, req.headers.get("origin"))) return NextResponse.json({ error: "Origin tidak valid." }, { status: 403 });
+  const { id: roomId } = await ctx.params;
+  const user = await getAuthorizedRoom(roomId);
+  if (!user) return disabled();
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== "object") return NextResponse.json({ error: "Permintaan tidak valid." }, { status: 400 });
+  const id = typeof body.jobId === "string" ? body.jobId : "";
+  if (!uuid.test(id)) return NextResponse.json({ error: "ID antrean tidak valid." }, { status: 400 });
+  try {
+    if (body.action === "create") {
+      const room = await loadRoom(user.id, roomId);
+      if (!room) return disabled();
+      if (room.members.length < (room.mode === "scene" ? 1 : 2) || room.members.length > MAX_COLLABORATION_MEMBERS) {
+        return NextResponse.json({ error: "Jumlah talent di ruangan tidak valid." }, { status: 400 });
+      }
+      const content = typeof body.content === "string" ? body.content.trim() : "";
+      const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() || null : null;
+      const attachmentText = typeof body.attachmentText === "string" ? body.attachmentText.trim().slice(0, MAX_DOCUMENT_TEXT_CHARS + 100) : "";
+      const attachmentName = attachmentText && typeof body.attachmentName === "string" ? sanitizeAttachmentFileName(body.attachmentName) : null;
+      if (attachmentText && (!attachmentName || !getSupportedDocumentMimeType(attachmentName))) return NextResponse.json({ error: "Jenis file lampiran tidak didukung." }, { status: 400 });
+      if (!content && !imageUrl && !attachmentText) return NextResponse.json({ error: "Pesan tidak boleh kosong." }, { status: 400 });
+      if (imageUrl && !await readImageAsBase64(imageUrl, user.id)) return NextResponse.json({ error: "Gambar tidak dapat dibaca atau tidak diizinkan." }, { status: 400 });
+      const selected = selectMentionedTalents(content, room.members);
+      const created = await withClient((client) => createQueue(client, { id, roomId, userId: user.id, content, imageUrl, attachmentName, attachmentText: attachmentText || null, characterIds: selected.map((c) => c.id) }));
+      return NextResponse.json({ created });
+    }
+    if (body.action !== "step" && body.action !== "resolve") return NextResponse.json({ error: "Aksi tidak valid." }, { status: 400 });
+    const queue = await statusForRoom(roomId, user.id, id);
+    if (!queue) return disabled();
+    if (body.action === "resolve") {
+      if (!Number.isSafeInteger(body.ordinal) || body.ordinal < 0 || !Number.isSafeInteger(body.uncertaintyVersion) || body.uncertaintyVersion < 1 || (body.choice !== "retry" && body.choice !== "skip")) {
+        return NextResponse.json({ error: "Pilihan pemulihan tidak valid." }, { status: 400 });
+      }
+      const changed = await withClient((client) => resolveUncertainTurn(client, id, user.id, body.ordinal, body.choice, body.uncertaintyVersion));
+      return NextResponse.json({ changed });
+    }
+    const result = await processQueuedTurn(id, user.id, { withClient, loadRoom, loadImage: readImageAsBase64,
+      turnDeps: { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext, generateBubbles } });
+    return NextResponse.json({ result });
+  } catch (error) {
+    if (error instanceof Error && (error.message === "Room has an active queue" || error.message === "Request ID conflict")) {
+      return NextResponse.json({ error: "Antrean masih aktif atau ID permintaan sudah dipakai untuk pesan lain." }, { status: 409 });
+    }
+    // Never expose database/provider error text, source content or keys.
+    return NextResponse.json({ error: "Antrean belum dapat diproses. Periksa status sebelum mencoba lagi." }, { status: 500 });
+  }
+}
