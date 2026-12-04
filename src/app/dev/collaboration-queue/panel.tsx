@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { localQueueClient, type LocalQueueStatus } from "@/lib/collaborationQueue/localClient";
+import { LocalQueueClientError, localQueueClient, type LocalQueueStatus } from "@/lib/collaborationQueue/localClient";
 
 type Room = { id: string; title: string; members: { characterId: string; name: string }[] };
 type Message = { id: string; role: string; characterName?: string | null; content: string };
@@ -69,7 +69,20 @@ export function LocalQueuePanel() {
       const jobId = crypto.randomUUID();
       setLastJobId(jobId);
       try { window.sessionStorage.setItem(`local-queue-job:${roomId}`, jobId); } catch { /* ID remains in memory for this tab. */ }
-      await client.create(roomId, jobId, text);
+      try {
+        await client.create(roomId, jobId, text);
+      } catch (error) {
+        // A 409 is returned only when this create was rejected (active queue
+        // or ID conflict). Other failures can have happened after commit.
+        if (error instanceof LocalQueueClientError && error.status === 409) {
+          setLastJobId("");
+          try {
+            const key = `local-queue-job:${roomId}`;
+            if (window.sessionStorage.getItem(key) === jobId) window.sessionStorage.removeItem(key);
+          } catch { /* Inspection is still required before another send. */ }
+        }
+        throw error;
+      }
       setMessage("");
       const status = await client.status(roomId, jobId);
       await loadMessages(roomId);
