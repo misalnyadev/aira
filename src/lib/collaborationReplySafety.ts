@@ -18,6 +18,11 @@ export function hasOtherSpeakerLabel(text: string, speakerId: string, members: r
     new RegExp(`\\[${escapeRegExp(member.name.trim())}\\]\\s*:`, "iu").test(text));
 }
 
+// Remove explicit model-generated moderator notes only; leave ordinary dialogue intact.
+export function stripModeratorNotes(text: string): string {
+  return text.replace(/\[\[\s*MODERATOR\s+NOTE\s*:[\s\S]*?\]\]/gi, "").trim();
+}
+
 export type ReplyCheck<T> = { ok: true; value: T; retried: boolean } | { ok: false; retried: true };
 
 export async function retryMismatchedReply<T>(generate: () => Promise<T>, isMismatch: (value: T) => boolean): Promise<ReplyCheck<T>> {

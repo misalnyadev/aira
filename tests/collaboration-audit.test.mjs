@@ -16,7 +16,7 @@ test('synthetic five-member anchors keep separate speaker and scene boundaries',
   for (const member of members) {
     const scene = buildBrainstormAnchor(members, member.name, 'scene');
     assert.ok(scene.includes(`Jawab sebagai dirimu "${member.name}"`));
-    assert.match(scene, /Jangan menulis dialog atau tindakan untuk pengguna maupun karakter lain/);
+    assert.match(scene, /Jangan meniru jawaban peserta lain atau menulis dialog maupun tindakan untuk pengguna atau karakter lain/);
     assert.match(scene, /Hanya karakter yang tercantum/);
     for (const m of members) assert.ok(scene.includes(`- ${m.name}:`));
   }

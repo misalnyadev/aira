@@ -1,4 +1,4 @@
-import { hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripOwnSpeakerPrefixes } from "@/lib/collaborationReplySafety";
+import { hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripModeratorNotes, stripOwnSpeakerPrefixes } from "@/lib/collaborationReplySafety";
 import { selectMentionedTalents } from "@/lib/talentMentions";
 import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
 import { NextResponse } from "next/server";
@@ -265,7 +265,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       const prepared = result.bubbles
         .map((raw) => {
           const parsed = extractCallReplyEmotion(raw);
-          const text = stripOwnSpeakerPrefixes((parsed.cleanText || raw).trim(), character.name);
+          const text = stripModeratorNotes(stripOwnSpeakerPrefixes((parsed.cleanText || raw).trim(), character.name));
           return text ? { content: text, emotion: (parsed.emotion as string) || null } : null;
         })
         .filter(Boolean) as { content: string; emotion: string | null }[];
