@@ -42,4 +42,11 @@ Skema persiapan kini mencatat hubungan bubble ke giliran dan urutannya dalam tra
 
 Route `/api/brainstorm/[id]/queue` menyediakan create/status/step/resolve untuk pengembangan terisolasi. Route hanya aktif pada build development/test dengan opt-in eksplisit dan `DATABASE_URL` yang menunjuk database loopback bernama berakhiran `_test`, tanpa parameter koneksi. Route selalu nonaktif pada build production, termasuk Vercel. Skema harus dipasang secara terpisah **hanya pada database uji yang dibuang**; `ensureDb` belum memasangnya. Ini bukan instruksi untuk mengaktifkannya di deployment pengguna.
 
-API ini belum dihubungkan ke UI, continuity memory atau aktivitas ruang, dan jalur chat lama belum dicegah menulis bersamaan. Belum ada uji HTTP end-to-end, provider nyata, pemulihan browser, maupun uji terhadap Neon/Vercel. Jangan dipakai bersama chat lama atau data asli, dan jangan membuka pembatas production sampai seluruh integrasi, migrasi, keamanan dan uji end-to-end selesai.
+API ini belum dihubungkan ke UI, continuity memory atau aktivitas ruang, dan jalur chat lama belum dicegah menulis bersamaan. Uji HTTP dengan PostgreSQL lokal dan provider palsu tersedia; belum ada uji provider nyata, pemulihan browser, maupun uji terhadap Neon/Vercel. Jangan dipakai bersama chat lama atau data asli, dan jangan membuka pembatas production sampai seluruh integrasi, migrasi, keamanan dan uji end-to-end selesai.
+
+
+### Uji HTTP terisolasi
+
+`tests/collaboration-queue-http.test.mjs` adalah tes opt-in untuk database PostgreSQL lokal kosong yang khusus bernama `queue_http_test` dan server Next lokal yang diarahkan ke database tersebut. Tes membuat akun, sesi, ruang dan provider palsu sementara, memverifikasi otorisasi, idempotensi, antrean serial, penolakan origin lain, request paralel dan pemulihan. Tes menolak database non-lokal, database dengan pengguna, atau schema antrean yang sudah ada; jangan menjalankannya pada database berisi data pengguna. Provider yang digunakan adalah server HTTP palsu di loopback, bukan provider AI sungguhan.
+
+Saat Next mendengarkan pada `0.0.0.0`, URL request internal dapat memakai alamat bind itu alih-alih host browser. Pemeriksaan origin eksperimen membandingkan origin terhadap header Host dan protokol yang diteruskan; sebelum diaktifkan untuk deployment, validasi trust boundary proxy dan CSRF harus ditinjau dan diuji lagi.

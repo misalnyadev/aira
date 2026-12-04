@@ -1,0 +1,129 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomUUID, randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import pg from 'pg';
+
+// This destructive fixture is ONLY for a freshly created, isolated local DB.
+const enabled = process.env.COLLABORATION_QUEUE_HTTP_TEST === '1';
+const dbUrl = process.env.LOCAL_QUEUE_HTTP_DATABASE_URL;
+const origin = process.env.LOCAL_QUEUE_HTTP_ORIGIN;
+if (enabled) {
+  const db = new URL(dbUrl ?? '');
+  const web = new URL(origin ?? '');
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(db.hostname) || db.pathname !== '/queue_http_test' || db.search || db.hash ||
+      !['postgres:', 'postgresql:'].includes(db.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(web.hostname) || web.protocol !== 'http:' || web.pathname !== '/' || web.search || web.hash) {
+    throw new Error('This test requires a dedicated local queue_http_test database and local HTTP server');
+  }
+}
+
+test('experimental HTTP API exercises authentication, idempotency, serial turns and recovery', { skip: !enabled, timeout: 120000 }, async () => {
+  const db = new pg.Client({ connectionString: dbUrl });
+  const userId = randomUUID(), otherUserId = randomUUID(), roomId = randomUUID(), otherRoomId = randomUUID(), providerId = randomUUID();
+  const ids = [randomUUID(), randomUUID()];
+  const token = randomBytes(32).toString('hex'), otherToken = randomBytes(32).toString('hex');
+  const sessionHash = (s) => createHash('sha256').update(s).digest('hex');
+  let heldResponse, markCalled, holdNext = false;
+  let providerCalls = 0;
+  const providerBodies = [];
+  const mock = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    providerBodies.push(JSON.parse(body));
+    providerCalls++;
+    if (holdNext) {
+      holdNext = false;
+      await new Promise((resolve) => { heldResponse = resolve; markCalled(); });
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: `Jawaban contoh nomor ${providerCalls}.` } }] }));
+  });
+  const base = `${origin}/api/brainstorm/${roomId}/queue`;
+  const auth = `aisherly_session=${token}`;
+  const http = async (method, body, cookie = auth, target = base, suppliedOrigin = origin) => {
+    const response = await fetch(target, { method, headers: { ...(cookie ? { cookie } : {}), ...(suppliedOrigin ? { origin: suppliedOrigin } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30000) });
+    return { status: response.status, json: await response.json() };
+  };
+  let schemaCreated = false;
+  try {
+    await db.connect();
+    // Trigger regular test DB initialization with an invalid test-only cookie.
+    await http('GET', null, 'aisherly_session=invalid');
+    const count = await db.query("SELECT (SELECT count(*) FROM users)::int AS users, to_regclass('public.collaboration_jobs') AS jobs");
+    if (count.rows[0].users !== 0 || count.rows[0].jobs !== null) throw new Error('Refusing to use a nonempty or previously prepared database');
+    await db.query(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
+    schemaCreated = true;
+    await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
+    const mockUrl = `http://127.0.0.1:${mock.address().port}/v1`;
+    for (const [id, email, session] of [[userId, 'queue-test-one@example.invalid', token], [otherUserId, 'queue-test-two@example.invalid', otherToken]]) {
+      await db.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'local-test-only')", [id, email]);
+      await db.query("INSERT INTO sessions(id,user_id,expires_at) VALUES($1,$2,now()+interval '1 hour')", [sessionHash(session), id]);
+    }
+    await db.query("INSERT INTO api_providers(id,user_id,type,label,model,base_url,is_default) VALUES($1,$2,'custom','mock','mock-model',$3,true)", [providerId, userId, mockUrl]);
+    for (const [index, id] of ids.entries()) {
+      await db.query('INSERT INTO characters(id,user_id,name,provider_id) VALUES($1,$2,$3,$4)', [id, userId, ['Sherly', 'Arka'][index], providerId]);
+    }
+    for (const room of [roomId, otherRoomId]) await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [room, userId]);
+    for (const id of ids) await db.query('INSERT INTO brainstorm_room_members(id,room_id,character_id,created_at) VALUES($1,$2,$3,clock_timestamp())', [randomUUID(), roomId, id]);
+    assert.equal((await http('GET', null, null)).status, 404);
+    assert.equal((await http('GET', null, `aisherly_session=${otherToken}`)).status, 404);
+    assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all test' }, auth, base, 'http://evil.example')).status, 403);
+
+    const jobId = randomUUID();
+    const create = { action: 'create', jobId, content: '@all halo', attachmentName: 'ref.txt', attachmentText: 'dokumen contoh' };
+    const created = await http('POST', create);
+    assert.equal(created.status, 200);
+    assert.equal(created.json.created.existing, false);
+    const repeat = await http('POST', create);
+    assert.equal(repeat.json.created.existing, true);
+    assert.equal(repeat.json.created.userMessageId, created.json.created.userMessageId);
+    assert.equal((await http('POST', { ...create, content: '@all berubah' })).status, 409);
+    assert.equal((await http('GET', null, auth, `${origin}/api/brainstorm/${otherRoomId}/queue?jobId=${jobId}`)).status, 404);
+    assert.deepEqual((await http('GET')).json.queue.turns.map((t) => t.status), ['waiting', 'waiting']);
+    const started = new Promise((resolve) => { markCalled = resolve; });
+    holdNext = true;
+    const first = http('POST', { action: 'step', jobId });
+    let timer;
+    try { await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('mock provider not reached')), 20000); })]); }
+    finally { clearTimeout(timer); }
+    assert.equal((await http('GET')).json.queue.turns[0].status, 'running');
+    assert.equal((await http('POST', { action: 'step', jobId })).json.result.kind, 'running');
+    assert.equal(providerCalls, 1);
+    heldResponse(); heldResponse = undefined;
+    assert.equal((await first).json.result.kind, 'succeeded');
+    assert.equal((await http('POST', { action: 'step', jobId })).json.result.kind, 'succeeded');
+    assert.equal(providerCalls, 2);
+    assert.match(JSON.stringify(providerBodies[1].messages), /Jawaban contoh nomor 1/);
+    assert.match(JSON.stringify(providerBodies[1].messages), /dokumen contoh/);
+    const done = await http('GET', null, auth, `${base}?jobId=${jobId}`);
+    assert.equal(done.json.queue.status, 'completed');
+    assert.deepEqual(done.json.queue.turns.map((t) => t.status), ['succeeded', 'succeeded']);
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [roomId])).rows[0].n, 2);
+    assert.equal((await http('GET')).json.queue, null);
+
+    // A lease expiration detected on status refresh must not call provider again.
+    const recoveryId = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: recoveryId, content: '@all ulang tes' })).status, 200);
+    await db.query("UPDATE collaboration_turns SET status='running',claim_id=$2,lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [recoveryId, randomUUID()]);
+    const uncertain = (await http('GET')).json.queue.turns[0];
+    assert.equal(uncertain.status, 'uncertain');
+    assert.equal(providerCalls, 2);
+    assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'skip', uncertaintyVersion: uncertain.uncertaintyVersion })).json.changed, true);
+    assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'retry', uncertaintyVersion: uncertain.uncertaintyVersion })).json.changed, false);
+    assert.equal((await http('POST', { action: 'step', jobId: recoveryId })).json.result.kind, 'succeeded');
+    assert.equal(providerCalls, 3);
+  } finally {
+    if (heldResponse) heldResponse();
+    await new Promise((resolve) => mock.close(resolve));
+    if (schemaCreated) {
+      await db.query('DELETE FROM brainstorm_rooms WHERE id=$1 OR id=$2', [roomId, otherRoomId]);
+      await db.query('DELETE FROM characters WHERE id=$1 OR id=$2', ids);
+      await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
+      await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
+      await db.query('DROP TABLE collaboration_turn_messages, collaboration_turns, collaboration_jobs');
+    }
+    await db.end();
+  }
+});
