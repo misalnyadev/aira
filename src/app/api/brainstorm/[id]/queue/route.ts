@@ -67,7 +67,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   if (!localQueueApiEnabled(process.env)) return disabled();
-  if (!localQueueSameOrigin(req.url, req.headers.get("origin"))) return NextResponse.json({ error: "Origin tidak valid." }, { status: 403 });
+  if (!localQueueSameOrigin(req.url, req.headers.get("origin"), req.headers.get("host"), req.headers.get("x-forwarded-proto"))) return NextResponse.json({ error: "Origin tidak valid." }, { status: 403 });
   const { id: roomId } = await ctx.params;
   const user = await getAuthorizedRoom(roomId);
   if (!user) return disabled();

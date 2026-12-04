@@ -17,10 +17,15 @@ test('experimental API requires explicit opt-in to a local test database in a no
 });
 
 
-test('mutating requests require a matching origin', () => {
-  assert.equal(localQueueSameOrigin('http://localhost:3000/api/queue', 'http://localhost:3000'), true);
-  assert.equal(localQueueSameOrigin('http://localhost:3000/api/queue', 'http://localhost:3001'), false);
-  assert.equal(localQueueSameOrigin('http://localhost:3000/api/queue', null), false);
-  assert.equal(localQueueSameOrigin('http://localhost:3000/api/queue', 'null'), false);
-  assert.equal(localQueueSameOrigin('http://localhost:3000/api/queue', 'https://evil.example'), false);
+test('mutations match browser Host even if Next reports the bind address', () => {
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', 'http://localhost:3000', 'localhost:3000'), true);
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', 'http://localhost:3001', 'localhost:3000'), false);
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', null, 'localhost:3000'), false);
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', 'null', 'localhost:3000'), false);
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', 'https://evil.example', 'localhost:3000'), false);
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', 'http://localhost:3000', 'evil.example@localhost:3000'), false);
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', 'http://localhost:3000', null), false);
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', 'https://preview.example', 'preview.example', 'https'), true);
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', 'http://localhost:3000/path', 'localhost:3000'), false);
+  assert.equal(localQueueSameOrigin('http://0.0.0.0:3000/api/queue', 'http://localhost:3000', 'localhost:3000', 'https,http'), false);
 });

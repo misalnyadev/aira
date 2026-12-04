@@ -9,8 +9,13 @@ export function localQueueApiEnabled(env: NodeJS.ProcessEnv): boolean {
   } catch { return false; }
 }
 
-/** Mutating local test requests must originate from the same browser origin. */
-export function localQueueSameOrigin(requestUrl: string, origin: string | null): boolean {
-  if (!origin) return false;
-  try { return new URL(requestUrl).origin === new URL(origin).origin; } catch { return false; }
+/** Match the browser origin against the actual Host header, not Next's bind host. */
+export function localQueueSameOrigin(requestUrl: string, origin: string | null, host: string | null, forwardedProto: string | null = null): boolean {
+  if (!origin || !host || /[\s/@\\?#]/.test(host)) return false;
+  try {
+    if (forwardedProto && forwardedProto !== "http" && forwardedProto !== "https") return false;
+    const protocol = forwardedProto ? `${forwardedProto}:` : new URL(requestUrl).protocol;
+    const parsedOrigin = new URL(origin);
+    return parsedOrigin.origin === origin && parsedOrigin.origin === new URL(`${protocol}//${host}`).origin;
+  } catch { return false; }
 }
