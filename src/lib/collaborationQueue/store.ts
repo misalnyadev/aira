@@ -99,12 +99,15 @@ export async function finishTurn(client: QueueClient, input: {
       [input.jobId, input.ordinal, input.claimId, input.outcome.kind === "success" ? "succeeded" : "failed"]);
     if (!result.rows.length) return false;
     if (input.outcome.kind === "success") {
-      for (const bubble of input.outcome.bubbles) {
+      for (const [bubbleIndex, bubble] of input.outcome.bubbles.entries()) {
+        const messageId = randomUUID();
         await client.query(`INSERT INTO brainstorm_messages(id,room_id,role,character_id,content,emotion,created_at)
           SELECT $1,$2,'assistant',$3,$4,$5,
             GREATEST(clock_timestamp(), COALESCE(MAX(created_at), clock_timestamp()) + interval '1 millisecond')
           FROM brainstorm_messages WHERE room_id=$2`,
-          [randomUUID(), job.room_id, result.rows[0].character_id, bubble.content, bubble.emotion]);
+          [messageId, job.room_id, result.rows[0].character_id, bubble.content, bubble.emotion]);
+        await client.query(`INSERT INTO collaboration_turn_messages(job_id,ordinal,bubble_index,message_id)
+          VALUES($1,$2,$3,$4)`, [input.jobId, input.ordinal, bubbleIndex, messageId]);
       }
     }
     const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [input.jobId]);
@@ -123,5 +126,39 @@ export async function resolveUncertainTurn(client: QueueClient, jobId: string, u
     const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [jobId]);
     if (!remaining.rows.length) await client.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [jobId]);
     return true;
+  });
+}
+
+/**
+ * Load a claimed turn's source and ordered context. This is a preparation
+ * primitive, not an API: callers still validate the room, member and media.
+ * Prior room history is bounded at the original user message, so messages
+ * arriving later cannot silently enter a resumed turn's prompt.
+ */
+export async function readClaimContext(client: QueueClient, input: {
+  jobId: string; userId: string; ordinal: number; claimId: string;
+}) {
+  return inTransaction(client, async () => {
+    const job = await lockJob(client, input.jobId, input.userId);
+    const claimed = await client.query(`SELECT t.character_id, j.user_message_id
+      FROM collaboration_turns t JOIN collaboration_jobs j ON j.id=t.job_id
+      WHERE t.job_id=$1 AND t.ordinal=$2 AND t.claim_id=$3 AND t.status='running'
+        AND t.lease_until > clock_timestamp() AND j.status='active'`,
+      [input.jobId, input.ordinal, input.claimId]);
+    if (!claimed.rows.length) return null;
+    const source = await client.query(`SELECT id, content, image_url, attachment_name, attachment_text, created_at
+      FROM brainstorm_messages WHERE id=$1 AND room_id=$2 AND role='user'`,
+      [claimed.rows[0].user_message_id, job.room_id]);
+    if (!source.rows.length) throw new Error("Queue source message not found");
+    const prior = await client.query(`SELECT id, role, character_id, content, image_url, attachment_name, attachment_text, created_at
+      FROM brainstorm_messages WHERE room_id=$1 AND (created_at,id) <
+        (SELECT created_at,id FROM brainstorm_messages WHERE id=$2 AND room_id=$1)
+      ORDER BY created_at DESC,id DESC LIMIT 119`, [job.room_id, claimed.rows[0].user_message_id]);
+    const replies = await client.query(`SELECT t.ordinal, l.bubble_index, m.id, m.character_id, m.content, m.emotion, m.created_at
+      FROM collaboration_turn_messages l JOIN collaboration_turns t ON t.job_id=l.job_id AND t.ordinal=l.ordinal
+      JOIN brainstorm_messages m ON m.id=l.message_id
+      WHERE l.job_id=$1 AND l.ordinal<$2 AND t.status='succeeded' AND m.room_id=$3
+      ORDER BY l.ordinal,l.bubble_index`, [input.jobId, input.ordinal, job.room_id]);
+    return { characterId: claimed.rows[0].character_id as string, source: source.rows[0], prior: prior.rows.reverse(), replies: replies.rows };
   });
 }

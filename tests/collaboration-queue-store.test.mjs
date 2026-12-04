@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { createQueue, claimNextTurn, finishTurn, resolveUncertainTurn } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, finishTurn, resolveUncertainTurn, readClaimContext } from '../src/lib/collaborationQueue/store.ts';
 
 async function setup() {
   const db = new PGlite();
@@ -37,12 +37,19 @@ test('idempotent creation, scoped access and sequential atomic turns', async () 
     assert.equal(await finishTurn(db, { ...base, claimId: randomUUID(), outcome: { kind: 'failed' } }), false);
     await assert.rejects(finishTurn(db, { ...base, outcome: { kind: 'success', bubbles: [{ content: 'first', emotion: null }, { content: 'FAIL', emotion: null }] } }));
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages')).rows[0].n, 1);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages')).rows[0].n, 0);
     assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'running');
     assert.equal(await finishTurn(db, { ...base, outcome: { kind: 'success', bubbles: [{ content: 'first', emotion: null }, { content: 'second', emotion: null }] } }), true);
     assert.equal(await finishTurn(db, { ...base, outcome: { kind: 'failed' } }), false);
     assert.deepEqual((await db.query("SELECT content FROM brainstorm_messages WHERE role='assistant' ORDER BY created_at,id")).rows.map((r) => r.content), ['first', 'second']);
     const next = await claimNextTurn(db, input.id, input.userId);
     assert.equal(next.characterId, input.characterIds[1]);
+    const context = await readClaimContext(db, { jobId: input.id, userId: input.userId, ordinal: 1, claimId: next.claimId });
+    assert.equal(context.source.content, input.content);
+    assert.deepEqual(context.replies.map((r) => r.content), ['first', 'second']);
+    assert.deepEqual(context.replies.map((r) => r.bubble_index), [0, 1]);
+    assert.equal(await readClaimContext(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: claim.claimId }), null);
+    await assert.rejects(readClaimContext(db, { jobId: input.id, userId: randomUUID(), ordinal: 1, claimId: next.claimId }), /not found/);
     assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 1, claimId: next.claimId, outcome: { kind: 'failed' } }), true);
     assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'done');
   } finally { await db.close(); }
@@ -80,5 +87,31 @@ test('retry is explicit, produces a new claim, and room deletion cascades', asyn
     await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [input.roomId]);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_jobs')).rows[0].n, 0);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turns')).rows[0].n, 0);
+  } finally { await db.close(); }
+});
+
+test('claimed context excludes later unrelated messages and bounds prior history', async () => {
+  const { db, input } = await setup();
+  try {
+    for (let i = 0; i < 125; i++) {
+      await db.query(`INSERT INTO brainstorm_messages(id,room_id,role,content,created_at)
+        VALUES($1,$2,'user',$3,now()-interval '10 minutes'+($4 * interval '1 second'))`,
+        [randomUUID(), input.roomId, `old-${i}`, i]);
+    }
+    input.attachmentName = 'ref.txt';
+    input.attachmentText = 'reference';
+    await createQueue(db, input);
+    const first = await claimNextTurn(db, input.id, input.userId);
+    await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: first.claimId,
+      outcome: { kind: 'success', bubbles: [{ content: 'reply', emotion: null }] } });
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content,created_at) VALUES($1,$2,'user','unrelated',now()+interval '1 second')", [randomUUID(), input.roomId]);
+    const second = await claimNextTurn(db, input.id, input.userId);
+    const context = await readClaimContext(db, { jobId: input.id, userId: input.userId, ordinal: 1, claimId: second.claimId });
+    assert.equal(context.source.attachment_text, 'reference');
+    assert.equal(context.prior.length, 119);
+    assert.equal(context.prior[0].content, 'old-6');
+    assert.equal(context.prior.at(-1).content, 'old-124');
+    assert.deepEqual(context.replies.map((row) => row.content), ['reply']);
+    assert.equal(context.prior.some((row) => row.content === 'unrelated'), false);
   } finally { await db.close(); }
 });

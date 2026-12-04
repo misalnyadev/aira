@@ -24,3 +24,7 @@ Tes menggunakan PGlite lokal (PostgreSQL berbasis WebAssembly), tanpa data pengg
 ### Tes konkurensi PostgreSQL lokal
 
 `tests/collaboration-queue-postgres.test.mjs` dapat dijalankan dengan `COLLABORATION_QUEUE_LOCAL_PG` menunjuk ke database PostgreSQL lokal terisolasi dan `npx tsx --test tests/collaboration-queue-postgres.test.mjs`. Tes dilewati bila variabel tidak disetel dan menolak host non-lokal; ia membuat dan menghapus schema uji acak. Tes ini menjalankan dua pengiriman identik, klaim bersamaan, penyelesaian ganda, serta worker yang menunggu kunci melewati batas lease. Lease memakai `clock_timestamp()` setelah memperoleh kunci: `now()` mencerminkan awal transaksi dan dapat menjadi usang selama menunggu. Tes ini tidak membuktikan perilaku pooler, deployment Vercel, provider, atau keseluruhan integrasi.
+
+### Penyiapan konteks untuk giliran terpisah
+
+Skema persiapan kini mencatat hubungan bubble ke giliran dan urutannya dalam transaksi yang sama dengan jawaban. `readClaimContext` membaca konteks hanya untuk klaim aktif milik pemilik ruang, membatasi riwayat sebelum pesan pengguna (maksimum 119 pesan sebelumnya) serta mengambil bubble giliran sukses terdahulu berdasarkan urutan yang tercatat. Ini bukan snapshot isi riwayat yang kebal perubahan atau penghapusan. Integrasi tetap harus membentuk prompt/lampiran yang setara dengan jalur lama, menjaga continuity memory dan akses media, serta menguji perilaku anggota yang berubah dan pesan lain yang masuk bersamaan. Skema tetap belum terpasang di production.
