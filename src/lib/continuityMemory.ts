@@ -15,6 +15,8 @@ type RoomTurnParticipant = {
  * Simpan satu ringkasan giliran bersama per karakter yang mengaktifkan ingatan
  * jangka panjang. `occurredAt` memakai waktu pesan user (UTC di DB, diformat WIB
  * saat diberikan ke model); menghapus pesan/ruang sumber ikut menghapus memorinya.
+ * Writer opsional memungkinkan pemanggil eksperimen menggunakan koneksi yang
+ * sama dengan transaksinya. Pemanggil lama tetap menggunakan db seperti biasa.
  */
 export async function recordRoomTurnContinuityMemories({
   userId,
@@ -40,7 +42,7 @@ export async function recordRoomTurnContinuityMemories({
   occurredAt: Date;
   participants: RoomTurnParticipant[];
   replies: RoomTurnReply[];
-}): Promise<number> {
+}, writer: Pick<typeof db, "insert"> = db): Promise<number> {
   const enabledParticipants = participants.filter((participant) => participant.memoryEnabled);
   if (!enabledParticipants.length || !replies.length) return 0;
 
@@ -54,7 +56,7 @@ export async function recordRoomTurnContinuityMemories({
 
   if (!summary.trim()) return 0;
 
-  await db
+  await writer
     .insert(characterContinuityMemories)
     .values(
       enabledParticipants.map((participant) => ({
