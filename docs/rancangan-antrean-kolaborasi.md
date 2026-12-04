@@ -160,3 +160,9 @@ Tes PostgreSQL lokal memeriksa pencabutan ketika provider tiruan tertahan: jawab
 Fungsi continuity legacy kini menerima writer Drizzle opsional agar simulasi dapat memakai **koneksi yang sama** dengan transaksi gate. Pemanggil lama tetap memakai `db` default, sehingga route chat belum menggunakan gate dan belum berubah alur. Pemanggil baru bertanggung jawab memastikan writer benar-benar memakai koneksi transaksi yang sama; memberikan pool lain tidak menjadi aman secara otomatis. Pengaturan peserta dan toggle tetap menggunakan input sebagaimana sebelumnya.
 
 Tes PostgreSQL lokal menjalankan fungsi continuity nyata melalui fence dengan writer pada koneksi yang sama: rollback menghapus insert, pengulangan tidak menggandakan baris, peserta bertoggle mati tidak memperoleh memori, dan token yang dicabut tidak menjalankan callback. Data hanya dummy. Ini belum mengintegrasikan route chat, belum menguji toggle yang berubah selama panggilan, dan belum menyelesaikan risiko provider maupun timeout production.
+
+### Penyimpanan legacy berpagar yang lebih konkret
+
+`legacyFencedWrites.ts` menyiapkan fungsi eksperimen untuk menyimpan pesan pengguna, seluruh bubble satu talent, dan continuity beserta waktu ruang. Fence dan Drizzle memakai `PoolClient` yang sama; provider dan publikasi stream tetap di luar transaksi. Tes PostgreSQL lokal menggunakan tabel dummy memeriksa lampiran, identitas bubble, rollback satu bubble gagal dan rollback finalisasi, toggle mati, serta penolakan seluruh operasi setelah token dicabut.
+
+Ini **belum dipakai route chat lama**: pemanggil masih harus memvalidasi anggota, kepemilikan pesan sumber/lampiran dan izin/toggle ingatan terkini. Pencabutan tidak membatalkan provider, finalisasi dan pelepasan gate bukan satu operasi, dan migrasi/rollout serta koordinasi seluruh penulis masih belum dibuat. Jangan menganggap perubahan ini sebagai solusi production atau timeout.
