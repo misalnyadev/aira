@@ -4,13 +4,14 @@ import type { PoolClient } from "pg";
 import { brainstormMessages, brainstormRooms } from "@/db/schema";
 import { recordRoomTurnContinuityMemories } from "@/lib/continuityMemory";
 import { withLegacyWriter } from "./legacyWriterGate";
+import { queuedUserPrompt } from "./userPrompt";
 
 /**
  * Experimental persistence only, not used by the existing chat route. The
  * dedicated client is used both for the fence and for all Drizzle writes.
  * Never call a provider or publish a stream event from inside these functions.
- * Callers must validate attachments and supply authentic reply content; reply
- * linkage and history deletion are not yet covered by this prototype.
+ * Callers must validate attachments. History deletion and coordination of other
+ * writers are not yet covered by this prototype.
  */
 const fence = <T>(client: PoolClient, roomId: string, userId: string, token: string, write: (db: NodePgDatabase) => Promise<T>) =>
   withLegacyWriter({ query: (text, values) => client.query(text, values) }, roomId, userId, token, () => write(drizzle(client)));
@@ -37,13 +38,22 @@ export async function saveFencedLegacyUser(client: PoolClient, roomId: string, u
 export async function saveFencedLegacyReply(client: PoolClient, roomId: string, userId: string, token: string, characterId: string, bubbles: readonly Reply[]) {
   if (!bubbles.length || bubbles.some((bubble) => !bubble.content.trim())) throw new Error("Invalid bubbles");
   return fence(client, roomId, userId, token, async (db) => {
+    const gate = await client.query("SELECT continuity_finalized_at FROM collaboration_legacy_writers WHERE room_id=$1", [roomId]);
+    if (gate.rows[0]?.continuity_finalized_at) throw new Error("Legacy turn already finalized");
     const member = await client.query(`SELECT 1 FROM brainstorm_room_members m JOIN characters c ON c.id=m.character_id
       JOIN collaboration_legacy_participants p ON p.room_id=m.room_id AND p.character_id=c.id
       WHERE m.room_id=$1 AND c.id=$2 AND c.user_id=$3`, [roomId, characterId, userId]);
     if (!member.rows.length) throw new Error("Invalid room member");
-    return db.insert(brainstormMessages).values(
+    const existing = await client.query("SELECT 1 FROM collaboration_legacy_bubbles WHERE room_id=$1 AND character_id=$2", [roomId, characterId]);
+    if (existing.rows.length) throw new Error("Legacy turn already saved");
+    const order = await client.query("SELECT COALESCE(MAX(turn_order),-1)+1 AS next FROM collaboration_legacy_bubbles WHERE room_id=$1", [roomId]);
+    const saved = await db.insert(brainstormMessages).values(
       bubbles.map((bubble) => ({ roomId, role: "assistant", characterId, ...bubble })),
     ).returning();
+    for (const [index, message] of saved.entries()) {
+      await client.query("INSERT INTO collaboration_legacy_bubbles(room_id,character_id,turn_order,bubble_index,message_id) VALUES($1,$2,$3,$4,$5)", [roomId, characterId, order.rows[0].next, index, message.id]);
+    }
+    return saved;
   });
 }
 
@@ -51,18 +61,32 @@ export async function saveFencedLegacyReply(client: PoolClient, roomId: string, 
 export async function finalizeFencedLegacy(client: PoolClient, roomId: string, userId: string, token: string, input: Parameters<typeof recordRoomTurnContinuityMemories>[0]) {
   if (input.roomId !== roomId || input.userId !== userId) throw new Error("Invalid continuity scope");
   return fence(client, roomId, userId, token, async (db) => {
-    const source = await client.query(`SELECT 1 FROM brainstorm_messages m JOIN brainstorm_rooms r ON r.id=m.room_id
+    const source = await client.query(`SELECT m.content,m.image_url,m.attachment_name,m.attachment_text,m.created_at,r.mode,r.scene_canonical,r.title,g.continuity_finalized_at FROM brainstorm_messages m JOIN brainstorm_rooms r ON r.id=m.room_id
       JOIN collaboration_legacy_writers g ON g.room_id=r.id AND g.source_message_id=m.id
       WHERE m.id=$1 AND m.room_id=$2 AND m.role='user' AND r.user_id=$3 AND r.mode=$4`,
       [input.sourceMessageId, roomId, userId, input.sourceMode]);
     if (!source.rows.length) throw new Error("Invalid continuity source");
+    if (source.rows[0].continuity_finalized_at) return 0;
     // Use the persisted original participant set, never the caller-supplied
     // list. Only currently owned characters with memory enabled receive it.
     const current = await client.query(`SELECT c.id,c.memory_enabled FROM collaboration_legacy_participants p
       JOIN characters c ON c.id=p.character_id WHERE p.room_id=$1 AND c.user_id=$2 ORDER BY c.id FOR SHARE OF c`, [roomId, userId]);
     const participants = current.rows.map((row) => ({ characterId: row.id as string, memoryEnabled: row.memory_enabled === true }));
-    const count = await recordRoomTurnContinuityMemories({ ...input, participants }, db);
+    const sourceRow = source.rows[0];
+    const bubbleRows = await client.query(`SELECT m.character_id,c.name AS character_name,m.content
+      FROM collaboration_legacy_bubbles b JOIN brainstorm_messages m ON m.id=b.message_id
+      LEFT JOIN characters c ON c.id=b.character_id AND c.user_id=$2
+      WHERE b.room_id=$1 AND m.room_id=b.room_id AND m.role='assistant' AND m.character_id=b.character_id
+      ORDER BY b.turn_order,b.bubble_index`, [roomId, userId]);
+    const count = await recordRoomTurnContinuityMemories({
+      userId, roomId, sourceMessageId: input.sourceMessageId, sourceMode: sourceRow.mode,
+      sceneCanonical: sourceRow.scene_canonical, roomTitle: sourceRow.title,
+      userText: queuedUserPrompt({ content: sourceRow.content, imageUrl: sourceRow.image_url, attachmentName: sourceRow.attachment_name, attachmentText: sourceRow.attachment_text }),
+      hasImage: Boolean(sourceRow.image_url), occurredAt: sourceRow.created_at, participants,
+      replies: bubbleRows.rows.map((row) => ({ characterId: row.character_id, characterName: row.character_name, content: row.content })),
+    }, db);
     await db.update(brainstormRooms).set({ updatedAt: new Date() }).where(eq(brainstormRooms.id, roomId));
+    await client.query("UPDATE collaboration_legacy_writers SET continuity_finalized_at=clock_timestamp() WHERE room_id=$1", [roomId]);
     return count;
   });
 }

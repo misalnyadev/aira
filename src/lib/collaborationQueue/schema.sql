@@ -15,6 +15,7 @@ CREATE TABLE collaboration_legacy_writers (
   gate_id uuid NOT NULL UNIQUE,
   token uuid NOT NULL UNIQUE,
   source_message_id uuid UNIQUE REFERENCES brainstorm_messages(id) ON DELETE SET NULL,
+  continuity_finalized_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 -- Experimental original participant snapshot, tied to the live writer gate.
@@ -22,6 +23,16 @@ CREATE TABLE collaboration_legacy_participants (
   room_id uuid NOT NULL REFERENCES collaboration_legacy_writers(room_id) ON DELETE CASCADE,
   character_id uuid NOT NULL,
   PRIMARY KEY (room_id, character_id)
+);
+-- Associate saved legacy bubbles with their fenced operation and turn order.
+CREATE TABLE collaboration_legacy_bubbles (
+  room_id uuid NOT NULL REFERENCES collaboration_legacy_writers(room_id) ON DELETE CASCADE,
+  character_id uuid NOT NULL,
+  turn_order integer NOT NULL CHECK (turn_order >= 0),
+  bubble_index integer NOT NULL CHECK (bubble_index >= 0),
+  message_id uuid NOT NULL UNIQUE REFERENCES brainstorm_messages(id) ON DELETE CASCADE,
+  PRIMARY KEY (room_id, turn_order, bubble_index),
+  UNIQUE (room_id, character_id, bubble_index)
 );
 -- Snapshot the room participants, not private memory contents.
 CREATE TABLE collaboration_job_participants (
