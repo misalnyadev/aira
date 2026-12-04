@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { createQueue, finalizeQueueContinuity } from '../src/lib/collaborationQueue/store.ts';
 import { acquireLegacyWriter, withLegacyWriter, releaseLegacyWriter, readLegacyWriter, revokeLegacyWriter } from '../src/lib/collaborationQueue/legacyWriterGate.ts';
+import { runLegacyWriterPrototype } from '../src/lib/collaborationQueue/legacyWriterPrototype.ts';
 
 const url = process.env.COLLABORATION_QUEUE_LOCAL_PG;
 if (url) {
@@ -78,6 +79,71 @@ test('prototype gate serializes legacy writers with queued creation across conne
     }
     await forcedRace('legacy');
     await forcedRace('queue');
+
+    // Simulated workflow uses real fenced transactions but never invokes the actual chat route.
+    const simulatedRoom = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [simulatedRoom, userId]);
+    let providerCalls = 0, releaseProvider, providerStarted;
+    const startedProvider = new Promise(resolve => { providerStarted = resolve; });
+    const continueProvider = new Promise(resolve => { releaseProvider = resolve; });
+    const deps = {
+      withClient: (fn) => fn(legacy),
+      saveUser: async (client) => { const id = randomUUID(); await client.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','prototype user')", [id, simulatedRoom]); return id; },
+      generate: async () => { providerCalls++; providerStarted(); await continueProvider; return { kind: 'success', reply: 'late reply' }; },
+      saveReply: (client, _turn, reply) => client.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'assistant',$3)", [randomUUID(), simulatedRoom, reply]),
+      finalize: (client) => client.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'assistant','continuity marker')", [randomUUID(), simulatedRoom]),
+    };
+    const simulated = runLegacyWriterPrototype(simulatedRoom, userId, ['first', 'second'], deps);
+    try {
+      await startedProvider;
+      const gate = await readLegacyWriter(queued, simulatedRoom, userId);
+      assert.ok(gate);
+      await assert.rejects(createQueue(queued, { id: randomUUID(), roomId: simulatedRoom, userId, content: 'blocked', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] }), /legacy writer/);
+      assert.equal(await revokeLegacyWriter(queued, simulatedRoom, userId, gate.gateId, true), true);
+    } finally { releaseProvider(); }
+    assert.equal((await simulated).kind, 'stale');
+    assert.equal(providerCalls, 1);
+    assert.deepEqual((await admin.query('SELECT content FROM brainstorm_messages WHERE room_id=$1', [simulatedRoom])).rows.map(row => row.content), ['prototype user']);
+
+    // A thrown provider error is ambiguous: no automatic retry or gate release.
+    const errorRoom = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [errorRoom, userId]);
+    let errors = 0;
+    await assert.rejects(runLegacyWriterPrototype(errorRoom, userId, [1], {
+      ...deps, saveUser: async (client) => { await client.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','error user')", [randomUUID(), errorRoom]); return 'user'; },
+      generate: async () => { errors++; throw new Error('unknown provider outcome'); },
+    }), /unknown provider outcome/);
+    assert.equal(errors, 1);
+    assert.ok(await readLegacyWriter(queued, errorRoom, userId));
+    await assert.rejects(createQueue(queued, { id: randomUUID(), roomId: errorRoom, userId, content: 'blocked', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] }), /legacy writer/);
+
+    // Confirmed failures continue in order, with only persisted replies in later context.
+    const completeRoom = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [completeRoom, userId]);
+    const seen = [];
+    const completed = await runLegacyWriterPrototype(completeRoom, userId, [1, 2, 3], {
+      withClient: (fn) => fn(legacy),
+      saveUser: async (client) => { await client.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','complete user')", [randomUUID(), completeRoom]); return 'user'; },
+      generate: async (turn, _user, prior) => { seen.push([...prior]); return turn === 2 ? { kind: 'failed' } : { kind: 'success', reply: `reply ${turn}` }; },
+      saveReply: (client, _turn, reply) => client.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'assistant',$3)", [randomUUID(), completeRoom, reply]),
+      finalize: (client, _user, replies) => client.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'assistant',$3)", [randomUUID(), completeRoom, `final ${replies.join(',')}`]),
+    });
+    assert.equal(completed.kind, 'completed');
+    assert.deepEqual(seen, [[], ['reply 1'], ['reply 1']]);
+    assert.deepEqual(completed.replies, ['reply 1', 'reply 3']);
+    assert.equal(await readLegacyWriter(queued, completeRoom, userId), null);
+
+    const rollbackRoom = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [rollbackRoom, userId]);
+    await assert.rejects(runLegacyWriterPrototype(rollbackRoom, userId, [], {
+      withClient: (fn) => fn(legacy),
+      saveUser: async (client) => { await client.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','rollback user')", [randomUUID(), rollbackRoom]); return 'user'; },
+      generate: async () => { throw new Error('not called'); },
+      saveReply: async () => { throw new Error('not called'); },
+      finalize: async (client) => { await client.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'assistant','partial finalize')", [randomUUID(), rollbackRoom]); throw new Error('finalize failed'); },
+    }), /finalize failed/);
+    assert.deepEqual((await admin.query('SELECT content FROM brainstorm_messages WHERE room_id=$1', [rollbackRoom])).rows.map(row => row.content), ['rollback user']);
+    assert.ok(await readLegacyWriter(queued, rollbackRoom, userId));
 
     const input = { id: jobId, roomId, userId, content: 'queue dummy', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] };
     await assert.rejects(acquireLegacyWriter(legacy, roomId, randomUUID()), /Room not found/);
