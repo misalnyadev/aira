@@ -222,6 +222,48 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(stepRequests, 3);
     assert.deepEqual((await client.status(roomId, uncertainJob)).turns.map((turn) => turn.status), ['skipped', 'succeeded']);
     assert.equal((await client.finalize(roomId, uncertainJob)).result.kind, 'finalized');
+
+    // Two runners both see the same waiting turn before either sends a step.
+    // Hold the provider so the loser must observe a running claim and stop.
+    const raceJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: raceJob, content: '@all dua runner' })).status, 200);
+    let releaseBoth, arrivals = 0;
+    const barrier = new Promise((resolve) => { releaseBoth = resolve; });
+    const racingClient = () => {
+      let firstStatus = true;
+      return {
+        status: async (...args) => {
+          const status = await client.status(...args);
+          if (firstStatus) {
+            firstStatus = false;
+            assert.equal(status.turns[0].status, 'waiting');
+            if (++arrivals === 2) releaseBoth();
+            await barrier;
+          }
+          return status;
+        },
+        step: (...args) => client.step(...args),
+      };
+    };
+    const providerStarted = new Promise((resolve) => { markCalled = resolve; });
+    holdNext = true;
+    const racers = [runLocalQueue(racingClient(), roomId, raceJob, options), runLocalQueue(racingClient(), roomId, raceJob, options)];
+    let raceTimer;
+    try {
+      await Promise.race([providerStarted, new Promise((_, reject) => { raceTimer = setTimeout(() => reject(new Error('race provider not reached')), 20000); })]);
+    } finally { clearTimeout(raceTimer); }
+    let blockTimer;
+    try {
+      assert.equal(await Promise.race([...racers, new Promise((_, reject) => { blockTimer = setTimeout(() => reject(new Error('second runner did not stop')), 20000); })]), 'blocked');
+    } finally { clearTimeout(blockTimer); }
+    assert.equal(providerCalls, 8);
+    assert.equal((await client.status(roomId, raceJob)).turns[0].status, 'running');
+    heldResponse(); heldResponse = undefined;
+    assert.deepEqual((await Promise.all(racers)).sort(), ['blocked', 'completed']);
+    assert.equal(providerCalls, 9);
+    assert.deepEqual((await client.status(roomId, raceJob)).turns.map((turn) => turn.status), ['succeeded', 'succeeded']);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [raceJob])).rows[0].n, 2);
+    assert.equal((await client.finalize(roomId, raceJob)).result.kind, 'finalized');
   } finally {
     if (heldResponse) heldResponse();
     await new Promise((resolve) => mock.close(resolve));
