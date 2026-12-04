@@ -86,3 +86,7 @@ Tes HTTP lokal juga mensimulasikan dua runner yang sama-sama membaca giliran men
 ### Pengaman permintaan giliran yang usang
 
 API eksperimen sekarang mewajibkan nomor giliran dan versi ketidakpastian untuk aksi `step`. Pemeriksaan dilakukan saat memegang kunci job sebelum klaim; bila status sudah maju ke giliran lain atau telah melalui siklus pemulihan, request lama menghasilkan `stale` tanpa memanggil provider. Panel dan runner mengirim nilai dari status yang mereka lihat; saat `stale`, panel meminta pemeriksaan ulang. Ini perubahan kontrak **API uji lokal**, bukan migrasi production. Primitif store tanpa ekspektasi masih tersedia untuk tes internal; semua pemanggil worker/API wajib menyertakan ekspektasi. Tes PostgreSQL/HTTP lokal memakai data dan provider tiruan; belum membuktikan perilaku deployment, UI utama, atau provider nyata.
+
+### Lima talent pada API uji lokal
+
+Tes HTTP dengan lima karakter dummy memeriksa `@all` berurutan, identitas bubble, jawaban sebelumnya dalam konteks setiap giliran, serta pemulihan eksplisit setelah respons giliran ketiga yang sudah commit sengaja dibuang. Jumlah panggilan provider tiruan tetap lima, bukan enam. Skenario lain memaksa provider tiruan gagal pada giliran ketiga: dua giliran berikutnya tetap berjalan dan tidak memperoleh jawaban palsu dari giliran gagal. Pesan tanpa mention tidak memanggil provider. Ini bukan pengujian lima karakter pengguna, provider nyata, browser, deployment, atau timeout production.
