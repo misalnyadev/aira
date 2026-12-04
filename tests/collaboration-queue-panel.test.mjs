@@ -46,6 +46,8 @@ test('local panel recovers after disconnected create/step without automatic prov
       if (body.action === 'step') {
         stepCalls++;
         const turn = queue.turns.find((t) => t.status === 'waiting');
+        assert.equal(body.ordinal, turn.ordinal);
+        assert.equal(body.uncertaintyVersion, turn.uncertaintyVersion);
         turn.status = 'succeeded';
         messages.push({ id: `reply-${stepCalls}`, role: 'assistant', characterName: turn.ordinal ? 'Arka' : 'Sherly', content: 'Jawaban uji' });
         if (queue.turns.every((t) => t.status === 'succeeded' || t.status === 'skipped')) queue.status = 'completed';

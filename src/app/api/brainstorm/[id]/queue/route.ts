@@ -107,8 +107,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       const changed = await withClient((client) => resolveUncertainTurn(client, id, user.id, body.ordinal, body.choice, body.uncertaintyVersion));
       return NextResponse.json({ changed });
     }
+    if (!Number.isSafeInteger(body.ordinal) || body.ordinal < 0 || !Number.isSafeInteger(body.uncertaintyVersion) || body.uncertaintyVersion < 0) {
+      return NextResponse.json({ error: "Giliran atau versi tidak valid." }, { status: 400 });
+    }
     const result = await processQueuedTurn(id, user.id, { withClient, loadRoom, loadImage: readImageAsBase64,
-      turnDeps: { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext, generateBubbles } });
+      turnDeps: { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext, generateBubbles } },
+      { ordinal: body.ordinal, uncertaintyVersion: body.uncertaintyVersion });
     return NextResponse.json({ result });
   } catch (error) {
     if (error instanceof Error && (error.message === "Room has an active queue" || error.message === "Request ID conflict")) {

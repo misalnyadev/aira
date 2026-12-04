@@ -39,14 +39,14 @@ async function setup() {
 test('worker uses committed earlier replies and generates at most one turn per call', async () => {
   const { db, id, userId, deps, calls } = await setup();
   try {
-    assert.equal((await processQueuedTurn(id, userId, deps)).kind, 'succeeded');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
     assert.equal(calls.length, 1);
     assert.match(calls[0].userText, /file reference/);
-    assert.equal((await processQueuedTurn(id, userId, deps)).kind, 'succeeded');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
     assert.equal(calls.length, 2);
     assert.match(calls[1].history[0].content, /Sherly/);
     assert.match(calls[1].history[0].content, /file reference/);
-    assert.equal((await processQueuedTurn(id, userId, deps)).kind, 'done');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'done');
     assert.equal(calls.length, 2);
     assert.deepEqual((await db.query("SELECT content FROM brainstorm_messages WHERE role='assistant' ORDER BY created_at")).rows.map((r) => r.content), ['reply', 'reply']);
   } finally { await db.close(); }
@@ -60,9 +60,9 @@ test('running turn is not regenerated, and failure continues in order', async ()
     const called = new Promise((resolve) => { started = resolve; });
     let count = 0;
     deps.turnDeps.generateBubbles = async () => { count++; started(); await running; throw new Error('private provider detail'); };
-    const first = processQueuedTurn(id, userId, deps);
+    const first = processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 });
     await called;
-    assert.equal((await processQueuedTurn(id, userId, deps)).kind, 'running');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'running');
     assert.equal(count, 1);
     unblock();
     const result = await first;
@@ -70,7 +70,7 @@ test('running turn is not regenerated, and failure continues in order', async ()
     assert.equal(result.reason, 'unknown');
     assert.doesNotMatch(JSON.stringify(result), /private provider detail/);
     deps.turnDeps.generateBubbles = async () => ({ bubbles: ['second'], fallbackUsed: false, keyRotated: false });
-    assert.equal((await processQueuedTurn(id, userId, deps)).kind, 'succeeded');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
   } finally { await db.close(); }
 });
 
@@ -80,11 +80,11 @@ test('failed database save leaves a claim for explicit recovery, without retryin
     let requests = 0;
     const withClient = deps.withClient;
     deps.withClient = async (fn) => { requests++; if (requests === 3) throw new Error('injected save failure'); return withClient(fn); };
-    await assert.rejects(processQueuedTurn(id, userId, deps), /save failure/);
+    await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), /save failure/);
     assert.equal(calls.length, 1);
-    assert.equal((await processQueuedTurn(id, userId, deps)).kind, 'running');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'running');
     await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
-    assert.equal((await processQueuedTurn(id, userId, deps)).kind, 'uncertain');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'stale');
     assert.equal(calls.length, 1);
   } finally { await db.close(); }
 });
@@ -92,10 +92,10 @@ test('failed database save leaves a claim for explicit recovery, without retryin
 test('unauthorized access or inaccessible source image never calls provider', async () => {
   const { db, id, userId, deps, calls } = await setup();
   try {
-    await assert.rejects(processQueuedTurn(id, randomUUID(), deps), /Queue not found/);
+    await assert.rejects(processQueuedTurn(id, randomUUID(), deps, { ordinal: 0, uncertaintyVersion: 0 }), /Queue not found/);
     await db.query("UPDATE brainstorm_messages SET image_url='/private' WHERE role='user'");
     deps.loadImage = async (url, user) => { assert.equal(user, userId); assert.equal(url, '/private'); return null; };
-    const result = await processQueuedTurn(id, userId, deps);
+    const result = await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 });
     assert.equal(result.kind, 'failed');
     assert.equal(result.reason, 'image_unavailable');
     assert.equal(calls.length, 0);
@@ -119,8 +119,8 @@ test('worker supplies prior attachments and committed replies with legacy newlin
       VALUES($1,$2,'user','catatan lama','lama.txt','bahan lama',clock_timestamp()-interval '1 minute')`, [randomUUID(), job.room_id]);
     await db.query(`INSERT INTO brainstorm_messages(id,room_id,role,content,image_url,created_at)
       VALUES($1,$2,'user','','/old-image',clock_timestamp()-interval '30 seconds')`, [randomUUID(), job.room_id]);
-    assert.equal((await processQueuedTurn(id, userId, deps)).kind, 'succeeded');
-    assert.equal((await processQueuedTurn(id, userId, deps)).kind, 'succeeded');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
     const transcript = calls[1].history[0].content;
     const parsed = JSON.parse(transcript.split('<riwayat-json>\n')[1].split('\n</riwayat-json>')[0]);
     assert.deepEqual(parsed.map((turn) => turn.content), [

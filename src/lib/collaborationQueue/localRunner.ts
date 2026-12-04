@@ -2,7 +2,7 @@ import type { LocalQueueStatus } from "./localClient";
 
 type RunnerClient = {
   status(roomId: string, jobId: string): Promise<LocalQueueStatus | null>;
-  step(roomId: string, jobId: string): Promise<{ result: { kind: string } }>;
+  step(roomId: string, jobId: string, ordinal: number, uncertaintyVersion: number): Promise<{ result: { kind: string } }>;
 };
 
 /** Explicit local test action only. Stops on any ambiguity; never resolves or retries an uncertain turn. */
@@ -21,7 +21,7 @@ export async function runLocalQueue(client: RunnerClient, roomId: string, jobId:
     const next = status.turns.find((turn) => !terminal.has(turn.status));
     if (!next || next.status !== "waiting" || steps >= 5) return "blocked" as const;
     if (!options.shouldContinue()) return "stopped" as const;
-    const result = await client.step(roomId, jobId);
+    const result = await client.step(roomId, jobId, next.ordinal, next.uncertaintyVersion);
     steps++;
     if (!options.shouldContinue()) return "stopped" as const;
     if (result.result?.kind !== "succeeded" && result.result?.kind !== "failed") return "blocked" as const;

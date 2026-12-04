@@ -97,11 +97,14 @@ export function LocalQueuePanel() {
   function step() {
     if (!roomId || !queue || next?.status !== "waiting") return;
     void perform(async () => {
-      await client.step(roomId, queue.jobId);
+      const result = await client.step(roomId, queue.jobId, next.ordinal, next.uncertaintyVersion);
       const status = await client.status(roomId, queue.jobId);
       await loadMessages(roomId);
       setQueue(status);
-      setNotice("Giliran diproses. Periksa hasil sebelum melanjutkan.");
+      if (result.result?.kind === "stale") {
+        setNeedsCheck(true);
+        setNotice("Status giliran sudah berubah. Periksa antrean dan riwayat sebelum melanjutkan.");
+      } else setNotice("Giliran diproses. Periksa hasil sebelum melanjutkan.");
     });
   }
   function runWaiting() {
