@@ -19,7 +19,7 @@ if (enabled) {
   }
 }
 
-test('local panel in Chromium: upload, lost create response, recovery, serial replies and image compression', { skip: !enabled, timeout: 120000 }, async () => {
+test('local panel in Chromium: gate recovery, upload, lost create response, serial replies and image compression', { skip: !enabled, timeout: 120000 }, async () => {
   const { chromium } = await import('playwright-core');
   const db = new pg.Client({ connectionString: dbUrl });
   const userId = randomUUID(), roomId = randomUUID(), providerId = randomUUID(), ids = [randomUUID(), randomUUID()];
@@ -64,6 +64,53 @@ test('local panel in Chromium: upload, lost create response, recovery, serial re
       await page.getByRole('combobox', { name: 'Ruangan' }).selectOption(roomId);
     };
     await chooseRoom();
+    // Exercise the gate panel against the real local API and PostgreSQL.
+    const firstGate = randomUUID();
+    await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, firstGate, randomUUID()]);
+    await button('Periksa gate penulis lama').click();
+    await page.getByText(/Gate dibuat:/).waitFor();
+    assert.equal(await button('Cabut gate yang diperiksa').isDisabled(), true);
+    await page.getByRole('checkbox', { name: /Saya memahami provider/ }).check();
+    let gatePosts = 0, droppedGate = false;
+    await page.route(`**/api/brainstorm/${roomId}/legacy-writer`, async (route) => {
+      if (route.request().method() === 'POST') {
+        gatePosts++;
+        if (!droppedGate) {
+          const response = await route.fetch();
+          assert.equal(response.status(), 200);
+          droppedGate = true;
+          await route.abort('failed');
+          return;
+        }
+      }
+      await route.continue();
+    });
+    await button('Cabut gate yang diperiksa').click();
+    await page.getByText(/Hasil pencabutan belum pasti/).waitFor();
+    assert.equal(gatePosts, 1);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [roomId])).rows[0].n, 0);
+    await button('Periksa gate penulis lama').click();
+    await page.getByText(/Tidak ada gate saat pemeriksaan/).waitFor();
+    const oldGate = randomUUID(), newGate = randomUUID();
+    await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, oldGate, randomUUID()]);
+    await button('Periksa gate penulis lama').click();
+    await page.getByText(/Gate dibuat:/).waitFor();
+    await page.getByRole('checkbox', { name: /Saya memahami provider/ }).check();
+    await db.query('UPDATE collaboration_legacy_writers SET gate_id=$2,token=$3 WHERE room_id=$1', [roomId, newGate, randomUUID()]);
+    await button('Cabut gate yang diperiksa').click();
+    await page.getByText(/Gate sudah berubah/).waitFor();
+    assert.equal(gatePosts, 2);
+    assert.equal((await db.query('SELECT gate_id FROM collaboration_legacy_writers WHERE room_id=$1', [roomId])).rows[0].gate_id, newGate);
+    await button('Periksa gate penulis lama').click();
+    await page.getByText(/Gate dibuat:/).waitFor();
+    assert.equal(await button('Cabut gate yang diperiksa').isDisabled(), true);
+    await page.getByRole('checkbox', { name: /Saya memahami provider/ }).check();
+    await button('Cabut gate yang diperiksa').click();
+    await page.getByText(/Gate dicabut/).waitFor();
+    assert.equal(gatePosts, 3);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [roomId])).rows[0].n, 0);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
+    assert.equal(providerCalls, 0);
     await button('Periksa antrean aktif').click();
     await page.getByText(/Tidak ada antrean aktif/).waitFor();
     await page.getByLabel('Pesan uji', { exact: true }).fill('@all dokumen browser');
