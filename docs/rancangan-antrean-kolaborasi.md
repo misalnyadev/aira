@@ -28,3 +28,7 @@ Tes menggunakan PGlite lokal (PostgreSQL berbasis WebAssembly), tanpa data pengg
 ### Penyiapan konteks untuk giliran terpisah
 
 Skema persiapan kini mencatat hubungan bubble ke giliran dan urutannya dalam transaksi yang sama dengan jawaban. `readClaimContext` membaca konteks hanya untuk klaim aktif milik pemilik ruang, membatasi riwayat sebelum pesan pengguna (maksimum 119 pesan sebelumnya) serta mengambil bubble giliran sukses terdahulu berdasarkan urutan yang tercatat. Ini bukan snapshot isi riwayat yang kebal perubahan atau penghapusan. Integrasi tetap harus membentuk prompt/lampiran yang setara dengan jalur lama, menjaga continuity memory dan akses media, serta menguji perilaku anggota yang berubah dan pesan lain yang masuk bersamaan. Skema tetap belum terpasang di production.
+
+### Worker satu giliran (belum aktif)
+
+`collaborationQueue/worker.ts` menyusun konteks dan memanggil fungsi generasi bersama untuk paling banyak satu talent, lalu menyimpan hasil dengan token klaim. Worker ini masih berupa komponen terisolasi: tidak ada endpoint atau UI yang memanggilnya, schema belum dimigrasikan, dan continuity memory serta pembaruan aktivitas ruang belum terhubung. Kode pemanggil harus menyediakan koneksi yang dilepas setiap operasi, memverifikasi kepemilikan ruang/anggota dan akses gambar, serta mencegah jalur chat lama menulis paralel. Saat penyimpanan atau proses terputus, klaim tetap menunggu kedaluwarsa dan tidak otomatis memanggil provider lagi. Kategori kegagalan belum disimpan permanen untuk pemulihan UI.

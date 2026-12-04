@@ -159,6 +159,8 @@ export async function readClaimContext(client: QueueClient, input: {
       JOIN brainstorm_messages m ON m.id=l.message_id
       WHERE l.job_id=$1 AND l.ordinal<$2 AND t.status='succeeded' AND m.room_id=$3
       ORDER BY l.ordinal,l.bubble_index`, [input.jobId, input.ordinal, job.room_id]);
-    return { characterId: claimed.rows[0].character_id as string, source: source.rows[0], prior: prior.rows.reverse(), replies: replies.rows };
+    const count = await client.query("SELECT count(*)::int AS total FROM collaboration_turns WHERE job_id=$1", [input.jobId]);
+    return { roomId: job.room_id, characterId: claimed.rows[0].character_id as string,
+      total: count.rows[0].total as number, source: source.rows[0], prior: prior.rows.reverse(), replies: replies.rows };
   });
 }
