@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { stripOwnSpeakerPrefixes, hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory } from '../src/lib/collaborationReplySafety.ts';
+import { stripOwnSpeakerPrefixes, hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripModeratorNotes } from '../src/lib/collaborationReplySafety.ts';
 import { AiProviderError } from '../src/lib/ai/types.ts';
 const members = [{ id: '1', name: 'Kirana' }, { id: '2', name: 'Arissa' }, { id: '3', name: 'A. (Zen)' }];
 test('remove only repeated exact own labels without removing content', () => {
@@ -31,4 +31,11 @@ test('classify only known safe categories without error details', () => {
   assert.equal(safeFailureCategory(new AiProviderError('secret', { status: 429 })), 'rate_limit');
   assert.equal(safeFailureCategory(new AiProviderError('secret', { status: 504 })), 'timeout');
   assert.equal(safeFailureCategory(new Error('secret')), 'unknown');
+});
+
+ test('strip only explicit moderator notes and retain surrounding dialogue', () => {
+  assert.equal(stripModeratorNotes('[[MODERATOR NOTE: instruksi respon pendek.]] Sini kopi!'), 'Sini kopi!');
+  assert.equal(stripModeratorNotes('Halo [[moderator note: internal]] teman'), 'Halo  teman');
+  assert.equal(stripModeratorNotes('Diskusi moderator penting.'), 'Diskusi moderator penting.');
+  assert.equal(stripModeratorNotes('[[MODERATOR NOTE: tidak lengkap'), '[[MODERATOR NOTE: tidak lengkap');
 });
