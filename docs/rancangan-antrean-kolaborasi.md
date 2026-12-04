@@ -72,3 +72,5 @@ Tes PGlite memeriksa rollback, idempotensi, peserta dan toggle; tes PostgreSQL l
 ### Format lampiran dalam konteks antrean
 
 Worker lokal memakai pemisah baris yang sama dengan jalur chat lama saat menyusun pesan dan lampiran sebelumnya, bukan karakter literal garis miring terbalik dan huruf `n`. Tes worker dengan PGlite dan generator tiruan memeriksa teks lampiran, gambar tanpa teks, urutan transkrip dan identitas jawaban yang sudah tersimpan. Ini belum membuktikan unggah/akses media end-to-end, perilaku provider sungguhan atau UI production.
+
+Tes HTTP lokal tambahan memeriksa penerimaan teks lampiran dengan nama PDF/TXT/MD/CSV/JSON, penolakan DOCX, sanitasi nama, dan lampiran sebelumnya dalam konteks provider tiruan. Tes juga memeriksa gambar pada tabel lampiran milik akun uji dapat diteruskan, gambar milik akun lain ditolak, dan gambar yang hilang setelah pembuatan menyebabkan giliran gagal tanpa panggilan provider tambahan. Teks dokumen dalam tes sudah diekstrak sebelumnya: ini bukan uji unggah atau ekstraksi PDF, bukan uji R2, dan bukan bukti keamanan semua jalur media. Semua data dan provider yang digunakan bersifat lokal dan tiruan.

@@ -75,6 +75,16 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('GET', null, `aisherly_session=${otherToken}`)).status, 404);
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all test' }, auth, base, 'http://evil.example')).status, 403);
 
+    // Reject unsupported documents and images owned by another account before saving anything.
+    const foreignImageId = randomUUID(), ownedImageId = randomUUID();
+    const imageData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/6ioAAAAASUVORK5CYII=';
+    for (const [attachmentId, owner] of [[foreignImageId, otherUserId], [ownedImageId, userId]]) {
+      await db.query("INSERT INTO attachments(id,user_id,mime_type,data,bytes) VALUES($1,$2,'image/png',$3,$4)", [attachmentId, owner, imageData, Buffer.from(imageData, 'base64').length]);
+    }
+    assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all', attachmentName: 'bad.docx', attachmentText: 'tidak didukung' })).status, 400);
+    assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all', imageUrl: `/api/attachments/${foreignImageId}` })).status, 400);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
+
     const jobId = randomUUID();
     const create = { action: 'create', jobId, content: '@all halo', attachmentName: 'ref.txt', attachmentText: 'dokumen contoh' };
     const created = await http('POST', create);
@@ -129,6 +139,35 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'retry', uncertaintyVersion: uncertain.uncertaintyVersion })).json.changed, false);
     assert.equal((await http('POST', { action: 'step', jobId: recoveryId })).json.result.kind, 'succeeded');
     assert.equal(providerCalls, 3);
+    assert.match(JSON.stringify(providerBodies[2].messages), /Isi file/);
+    assert.match(JSON.stringify(providerBodies[2].messages), /dokumen contoh/);
+    assert.equal((await http('POST', { action: 'finalize', jobId: recoveryId })).json.result.kind, 'finalized');
+
+    // All supported document extensions remain accepted; no mention means no provider call.
+    for (const ext of ['pdf', 'txt', 'md', 'csv', 'json']) {
+      const docId = randomUUID();
+      const doc = await http('POST', { action: 'create', jobId: docId, attachmentName: `folder/example.${ext}`, attachmentText: ' isi contoh ' });
+      assert.equal(doc.status, 200, ext);
+      const saved = (await db.query('SELECT attachment_name,attachment_text FROM brainstorm_messages WHERE id=$1', [doc.json.created.userMessageId])).rows[0];
+      assert.deepEqual(saved, { attachment_name: `example.${ext}`, attachment_text: 'isi contoh' });
+      assert.equal((await http('GET', null, auth, `${base}?jobId=${docId}`)).json.queue.status, 'completed');
+      assert.equal((await http('POST', { action: 'finalize', jobId: docId })).json.result.kind, 'finalized');
+    }
+    assert.equal(providerCalls, 3);
+
+    // An owned DB image reaches the mock provider; if it disappears after creation,
+    // the next queued turn fails safely without a second provider call.
+    const imageJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: imageJob, content: '@all lihat', imageUrl: `/api/attachments/${ownedImageId}` })).status, 200);
+    assert.equal((await http('POST', { action: 'step', jobId: imageJob })).json.result.kind, 'succeeded');
+    assert.equal(providerCalls, 4);
+    assert.ok(JSON.stringify(providerBodies[3].messages).includes(`data:image/png;base64,${imageData}`));
+    await db.query('DELETE FROM attachments WHERE id=$1', [ownedImageId]);
+    const missingImage = await http('POST', { action: 'step', jobId: imageJob });
+    assert.equal(missingImage.json.result.kind, 'failed');
+    assert.equal(missingImage.json.result.reason, 'image_unavailable');
+    assert.equal(providerCalls, 4);
+    assert.equal((await http('POST', { action: 'finalize', jobId: imageJob })).json.result.kind, 'finalized');
   } finally {
     if (heldResponse) heldResponse();
     await new Promise((resolve) => mock.close(resolve));
