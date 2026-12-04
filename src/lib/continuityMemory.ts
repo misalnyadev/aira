@@ -1,18 +1,10 @@
+import { buildRoomContinuitySummary, type RoomTurnReply } from "./continuitySummary";
 import { and, desc, eq, ne } from "drizzle-orm";
 import { db } from "@/db";
 import { characterContinuityMemories } from "@/db/schema";
 import { formatWibFull } from "@/lib/characterMemory";
 
 const MAX_MEMORY_EVENTS = 8;
-const MAX_EVENT_SUMMARY_CHARS = 1_200;
-const MAX_USER_CHARS = 360;
-const MAX_SPEAKER_CHARS = 250;
-
-type RoomTurnReply = {
-  characterId: string | null;
-  characterName: string | null;
-  content: string;
-};
 
 type RoomTurnParticipant = {
   characterId: string;
@@ -58,29 +50,7 @@ export async function recordRoomTurnContinuityMemories({
       : sceneCanonical
         ? "canon"
         : "practice";
-  const userLine = (userText.trim() || (hasImage ? "(pengguna membagikan gambar)" : "")).slice(
-    0,
-    MAX_USER_CHARS
-  );
-  const replyGroups = new Map<string, { name: string; content: string }>();
-  for (const reply of replies) {
-    const content = reply.content.trim();
-    if (!content) continue;
-    const key = reply.characterId ?? reply.characterName ?? "character";
-    const group = replyGroups.get(key) ?? {
-      name: reply.characterName || "Karakter",
-      content: "",
-    };
-    group.content = `${group.content} ${content}`.trim().slice(0, MAX_SPEAKER_CHARS);
-    replyGroups.set(key, group);
-  }
-  const replyLines = [...replyGroups.values()].map(({ name, content }) => `${name}: ${content}`);
-  const summary = [
-    userLine ? `Pengguna: ${userLine}` : "Pengguna memulai giliran tanpa teks.",
-    ...replyLines,
-  ]
-    .join("\n")
-    .slice(0, MAX_EVENT_SUMMARY_CHARS);
+  const summary = buildRoomContinuitySummary(userText, hasImage, replies);
 
   if (!summary.trim()) return 0;
 

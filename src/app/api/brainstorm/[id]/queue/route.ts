@@ -9,7 +9,7 @@ import { getSupportedDocumentMimeType, MAX_DOCUMENT_TEXT_CHARS, sanitizeAttachme
 import { buildMemoryExtrasForTurn, generateBubbles, loadUserChatSettings, pickProviderCandidates } from "@/lib/chatEngine";
 import { buildTeamMemoryContext } from "@/lib/teamMemory";
 import { readImageAsBase64 } from "@/lib/uploads";
-import { createQueue, findActiveQueue, readQueueStatus, resolveUncertainTurn, type QueueClient } from "@/lib/collaborationQueue/store";
+import { createQueue, findActiveQueue, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity, type QueueClient } from "@/lib/collaborationQueue/store";
 import { processQueuedTurn } from "@/lib/collaborationQueue/worker";
 import { localQueueApiEnabled, localQueueSameOrigin } from "@/lib/collaborationQueue/localGate";
 
@@ -93,9 +93,13 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       const created = await withClient((client) => createQueue(client, { id, roomId, userId: user.id, content, imageUrl, attachmentName, attachmentText: attachmentText || null, characterIds: selected.map((c) => c.id) }));
       return NextResponse.json({ created });
     }
-    if (body.action !== "step" && body.action !== "resolve") return NextResponse.json({ error: "Aksi tidak valid." }, { status: 400 });
+    if (body.action !== "step" && body.action !== "resolve" && body.action !== "finalize") return NextResponse.json({ error: "Aksi tidak valid." }, { status: 400 });
     const queue = await statusForRoom(roomId, user.id, id);
     if (!queue) return disabled();
+    if (body.action === "finalize") {
+      const result = await withClient((client) => finalizeQueueContinuity(client, id, user.id));
+      return NextResponse.json({ result });
+    }
     if (body.action === "resolve") {
       if (!Number.isSafeInteger(body.ordinal) || body.ordinal < 0 || !Number.isSafeInteger(body.uncertaintyVersion) || body.uncertaintyVersion < 1 || (body.choice !== "retry" && body.choice !== "skip")) {
         return NextResponse.json({ error: "Pilihan pemulihan tidak valid." }, { status: 400 });

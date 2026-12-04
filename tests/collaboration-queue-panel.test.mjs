@@ -30,12 +30,12 @@ test('local panel recovers after disconnected create/step without automatic prov
         createCalls++;
         if (raceNextCreate) {
           raceNextCreate = false;
-          queue = { jobId: 'another-job', roomId: 'room-1', userMessageId: 'external', status: 'active', turns: [
+          queue = { jobId: 'another-job', roomId: 'room-1', userMessageId: 'external', status: 'active', continuityFinalized: false, turns: [
             { ordinal: 0, characterId: 'one', status: 'waiting', failureReason: null, uncertaintyVersion: 0 },
           ] };
           return Response.json({ error: 'queue active' }, { status: 409 });
         }
-        queue = { jobId: body.jobId, roomId: 'room-1', userMessageId: 'msg-1', status: 'active', turns: [
+        queue = { jobId: body.jobId, roomId: 'room-1', userMessageId: 'msg-1', status: 'active', continuityFinalized: false, turns: [
           { ordinal: 0, characterId: 'one', status: 'waiting', failureReason: null, uncertaintyVersion: 0 },
           { ordinal: 1, characterId: 'two', status: 'waiting', failureReason: null, uncertaintyVersion: 0 },
         ] };
@@ -52,6 +52,7 @@ test('local panel recovers after disconnected create/step without automatic prov
         if (failStep) { failStep = false; throw new Error('lost after saving reply'); }
         return Response.json({ result: { kind: 'succeeded' } });
       }
+      if (body.action === 'finalize') { queue.continuityFinalized = true; return Response.json({ result: { kind: 'finalized' } }); }
       if (body.action === 'resolve') {
         resolveCalls++;
         const turn = queue.turns[body.ordinal];
@@ -112,6 +113,8 @@ test('local panel recovers after disconnected create/step without automatic prov
     await screen.findByText(/Antrean: selesai/);
     assert.equal(stepCalls, 2);
     assert.equal(createCalls, 1);
+    click('Selesaikan kesinambungan');
+    await screen.findByText(/Kesinambungan diproses/);
 
     fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji (teks saja)' }), { target: { value: '@all tes lagi' } });
     click('Simpan pesan uji');
@@ -127,6 +130,8 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.ok(screen.getByRole('button', { name: 'Jalankan satu giliran' }));
     click('Jalankan satu giliran');
     await screen.findByText(/Antrean: selesai/);
+    click('Selesaikan kesinambungan');
+    await screen.findByText(/Kesinambungan diproses/);
     raceNextCreate = true;
     fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji (teks saja)' }), { target: { value: '@all bentrok' } });
     click('Simpan pesan uji');

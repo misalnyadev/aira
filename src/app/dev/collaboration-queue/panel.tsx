@@ -64,7 +64,7 @@ export function LocalQueuePanel() {
   }
   function create() {
     const text = message.trim();
-    if (!roomId || !text || queue?.status === "active" || needsCheck) return;
+    if (!roomId || !text || (queue && !queue.continuityFinalized) || needsCheck) return;
     void perform(async () => {
       const jobId = crypto.randomUUID();
       setLastJobId(jobId);
@@ -99,6 +99,16 @@ export function LocalQueuePanel() {
       await loadMessages(roomId);
       setQueue(status);
       setNotice("Giliran diproses. Periksa hasil sebelum melanjutkan.");
+    });
+  }
+  function finalize() {
+    if (!roomId || !queue || queue.status !== "completed" || queue.continuityFinalized) return;
+    void perform(async () => {
+      const result = await client.finalize(roomId, queue.jobId);
+      const status = await client.status(roomId, queue.jobId);
+      await loadMessages(roomId);
+      setQueue(status);
+      setNotice(result.result?.kind === "pending" ? "Giliran belum selesai; periksa status lagi." : "Kesinambungan diproses sesuai pengaturan ingatan saat ini.");
     });
   }
   function resolve(choice: "retry" | "skip") {
@@ -139,6 +149,7 @@ export function LocalQueuePanel() {
         <ol className="list-inside list-decimal">
           {queue.turns.map((turn) => <li key={turn.ordinal}>{name(turn.characterId)}: {labels[turn.status]}{turn.failureReason ? ` (${turn.failureReason})` : ""}</li>)}
         </ol>
+        {queue.status === "completed" && !queue.continuityFinalized && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={finalize}>Selesaikan kesinambungan</button>}
         {next?.status === "waiting" && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={step}>Jalankan satu giliran</button>}
         {next?.status === "running" && <p>Giliran masih berjalan. Periksa status lagi tanpa mengirim ulang.</p>}
         {next?.status === "uncertain" && <div className="space-y-2">
@@ -154,9 +165,9 @@ export function LocalQueuePanel() {
         {messages.map((item) => <p key={item.id}><strong>{item.role === "user" ? "Pengguna" : item.characterName || "Talent"}:</strong> {item.content}</p>)}
       </section>
       <label className="block">Pesan uji (teks saja)
-        <textarea className="mt-1 block w-full rounded border p-2" value={message} onChange={(event) => setMessage(event.target.value)} disabled={!roomId || busy || needsCheck || queue?.status === "active"} />
+        <textarea className="mt-1 block w-full rounded border p-2" value={message} onChange={(event) => setMessage(event.target.value)} disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} />
       </label>
-      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={create} disabled={!roomId || !message.trim() || busy || needsCheck || queue?.status === "active"}>Simpan pesan uji</button>
+      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={create} disabled={!roomId || !message.trim() || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)}>Simpan pesan uji</button>
     </main>
   );
 }

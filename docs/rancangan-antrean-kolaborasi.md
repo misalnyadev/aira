@@ -62,3 +62,9 @@ Tes HTTP lokal memeriksa halaman dirender dan API, sementara tes transport memer
 
 
 Panel membedakan penolakan `409` yang pasti dari hasil request jaringan yang belum diketahui: setelah `409`, ID yang ditolak dibuang dan pengguna tetap harus memeriksa antrean aktif; setelah gangguan jaringan, ID tetap disimpan agar dapat diperiksa, tanpa resend otomatis. Tes panel memakai JSDOM serta fetch tiruan, tidak membuktikan perilaku browser/perangkat sungguhan.
+
+### Finalisasi continuity pada prototipe lokal
+
+Catatan berikut memperbarui keterangan tahap-tahap sebelumnya: API dan panel lokal sekarang menyediakan aksi finalisasi **manual** setelah semua giliran selesai. Antrean baru di ruang yang sama diblokir sampai finalisasi berhasil; status yang belum difinalisasi tetap dapat ditemukan setelah pemulihan. Peserta ruang dicatat saat antrean dibuat. Finalisasi membaca toggle ingatan terbaru untuk karakter milik pemilik ruang, mengunci baris toggle selama transaksi, dan menyimpan ringkasan hanya jika ada jawaban berhasil dan toggle aktif. Ringkasan, pembaruan aktivitas ruang, serta penanda finalisasi dikomit bersama; pemanggilan ulang tidak menggandakan ingatan. Finalisasi tidak memanggil provider. Perubahan toggle setelah finalisasi tidak membuat ulang ingatan yang sebelumnya dilewati.
+
+Tes PGlite memeriksa rollback, idempotensi, peserta dan toggle; tes PostgreSQL lokal juga memeriksa toggle yang berubah bersamaan; tes HTTP menggunakan akun dan provider palsu. Tes panel menggunakan DOM simulasi, bukan browser nyata. Perubahan schema ini hanya untuk database uji baru: belum ada migrasi untuk schema prototipe lama atau production. Panel utama belum terhubung, finalisasi masih manual, dan fitur ini belum memperbaiki timeout production. Sebelum integrasi tetap diperlukan migrasi aman, koordinasi lintas instance dengan jalur lama, validasi izin/memori bersama, pengujian media serta provider dan deployment nyata.

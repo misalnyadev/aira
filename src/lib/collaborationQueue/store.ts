@@ -1,3 +1,5 @@
+import { buildRoomContinuitySummary } from "../continuitySummary";
+import { queuedUserPrompt } from "./userPrompt";
 import { createHash, randomUUID } from "node:crypto";
 
 /** The caller supplies a dedicated transaction-capable client, never a shared pool query. */
@@ -46,7 +48,7 @@ export async function createQueue(client: QueueClient, input: Input) {
       if (job.room_id !== input.roomId || job.payload_hash !== fingerprint) throw new Error("Request ID conflict");
       return { jobId: job.id as string, userMessageId: job.user_message_id as string, existing: true };
     }
-    const active = await client.query("SELECT id FROM collaboration_jobs WHERE room_id=$1 AND status='active'", [input.roomId]);
+    const active = await client.query("SELECT id FROM collaboration_jobs WHERE room_id=$1 AND (status='active' OR continuity_finalized_at IS NULL)", [input.roomId]);
     if (active.rows.length) throw new Error("Room has an active queue");
     const members = await client.query("SELECT character_id FROM brainstorm_room_members WHERE room_id=$1", [input.roomId]);
     const allowed = new Set(members.rows.map((row) => row.character_id));
@@ -55,6 +57,9 @@ export async function createQueue(client: QueueClient, input: Input) {
     await client.query(`INSERT INTO brainstorm_messages (id, room_id, role, content, image_url, attachment_name, attachment_text)
       VALUES ($1,$2,'user',$3,$4,$5,$6)`, [messageId, input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText]);
     await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status) VALUES($1,$2,$3,$4,$5)", [input.id, input.roomId, messageId, fingerprint, input.characterIds.length ? "active" : "completed"]);
+    for (const member of members.rows) {
+      await client.query("INSERT INTO collaboration_job_participants(job_id,character_id) VALUES($1,$2)", [input.id, member.character_id]);
+    }
     for (let i = 0; i < input.characterIds.length; i++) {
       await client.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status) VALUES($1,$2,$3,'waiting')", [input.id, i, input.characterIds[i]]);
     }
@@ -63,10 +68,10 @@ export async function createQueue(client: QueueClient, input: Input) {
 }
 
 async function lockJob(client: QueueClient, jobId: string, userId: string) {
-  const job = await client.query(`SELECT j.id, j.room_id, j.status FROM collaboration_jobs j
+  const job = await client.query(`SELECT j.id, j.room_id, j.status, j.continuity_finalized_at FROM collaboration_jobs j
     JOIN brainstorm_rooms r ON r.id=j.room_id WHERE j.id=$1 AND r.user_id=$2 FOR UPDATE OF j`, [jobId, userId]);
   if (!job.rows.length) throw new Error("Queue not found");
-  return job.rows[0] as { id: string; room_id: string; status: string };
+  return job.rows[0] as { id: string; room_id: string; status: string; continuity_finalized_at: Date | null };
 }
 
 /** Claims only the first unfinished turn; a timed-out claim is never automatically retried. */
@@ -184,7 +189,7 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
       FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal`, [jobId]);
     return {
       jobId: job.id, roomId: job.room_id, userMessageId: source.rows[0].user_message_id as string,
-      status: job.status as "active" | "completed",
+      status: job.status as "active" | "completed", continuityFinalized: Boolean(job.continuity_finalized_at),
       turns: turns.rows.map((row) => ({ ordinal: row.ordinal as number, characterId: row.character_id as string,
         status: row.status as string, failureReason: row.failure_reason as QueueFailureReason | null,
         uncertaintyVersion: row.uncertainty_version as number })),
@@ -195,6 +200,48 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
 /** Find the current active job without starting or claiming a provider call. */
 export async function findActiveQueue(client: QueueClient, roomId: string, userId: string) {
   const result = await client.query(`SELECT j.id FROM collaboration_jobs j JOIN brainstorm_rooms r ON r.id=j.room_id
-    WHERE r.id=$1 AND r.user_id=$2 AND j.status='active'`, [roomId, userId]);
+    WHERE r.id=$1 AND r.user_id=$2 AND (j.status='active' OR j.continuity_finalized_at IS NULL)`, [roomId, userId]);
   return result.rows.length ? result.rows[0].id as string : null;
+}
+
+/** Commit continuity and its finalization marker atomically, only after all turns end. */
+export async function finalizeQueueContinuity(client: QueueClient, jobId: string, userId: string) {
+  return inTransaction(client, async () => {
+    const job = await lockJob(client, jobId, userId);
+    if (job.status !== "completed") return { kind: "pending" as const };
+    if (job.continuity_finalized_at) return { kind: "already_finalized" as const };
+    const rows = await client.query(`SELECT r.mode,r.scene_canonical,r.title,m.id,m.content,m.image_url,
+      m.attachment_name,m.attachment_text,m.created_at FROM collaboration_jobs j
+      JOIN brainstorm_rooms r ON r.id=j.room_id JOIN brainstorm_messages m ON m.id=j.user_message_id
+      WHERE j.id=$1 AND r.user_id=$2 AND m.room_id=r.id AND m.role='user'`, [jobId, userId]);
+    if (!rows.rows.length) throw new Error("Queue source message not found");
+    const source = rows.rows[0];
+    if (source.mode !== "scene" && source.mode !== "brainstorm") throw new Error("Invalid room mode");
+    // Lock current toggle rows while deciding and writing. Snapshot participants
+    // at creation, so newly added members do not receive this room memory.
+    const participants = await client.query(`SELECT c.id,c.name,c.memory_enabled FROM collaboration_job_participants p
+      JOIN characters c ON c.id=p.character_id WHERE p.job_id=$1 AND c.user_id=$2 ORDER BY c.id FOR SHARE OF c`, [jobId, userId]);
+    const replies = await client.query(`SELECT m.character_id,c.name AS character_name,m.content
+      FROM collaboration_turn_messages l JOIN collaboration_turns t ON t.job_id=l.job_id AND t.ordinal=l.ordinal
+      JOIN brainstorm_messages m ON m.id=l.message_id LEFT JOIN characters c ON c.id=m.character_id
+      WHERE l.job_id=$1 AND t.status='succeeded' AND m.room_id=$2 ORDER BY l.ordinal,l.bubble_index`, [jobId, job.room_id]);
+    const enabled = participants.rows.filter((row) => row.memory_enabled === true);
+    if (enabled.length && replies.rows.length) {
+      const text = queuedUserPrompt({ content: source.content, imageUrl: source.image_url, attachmentName: source.attachment_name, attachmentText: source.attachment_text });
+      const summary = buildRoomContinuitySummary(text, Boolean(source.image_url), replies.rows.map((row) => ({
+        characterId: row.character_id, characterName: row.character_name, content: row.content,
+      })));
+      const status = source.mode === "brainstorm" ? "planning" : source.scene_canonical ? "canon" : "practice";
+      for (const participant of enabled) {
+        await client.query(`INSERT INTO character_continuity_memories
+          (id,user_id,character_id,source_room_id,source_message_id,source_mode,continuity_status,title,summary,occurred_at)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+          ON CONFLICT(character_id,source_message_id) DO NOTHING`,
+          [randomUUID(), userId, participant.id, job.room_id, source.id, source.mode, status, source.title.trim().slice(0, 120), summary, source.created_at]);
+      }
+    }
+    await client.query("UPDATE brainstorm_rooms SET updated_at=clock_timestamp() WHERE id=$1 AND user_id=$2", [job.room_id, userId]);
+    await client.query("UPDATE collaboration_jobs SET continuity_finalized_at=clock_timestamp() WHERE id=$1", [jobId]);
+    return { kind: "finalized" as const };
+  });
 }

@@ -4,6 +4,7 @@ export type LocalQueueStatus = {
   roomId: string;
   userMessageId: string;
   status: "active" | "completed";
+  continuityFinalized: boolean;
   turns: { ordinal: number; characterId: string; status: "waiting" | "running" | "succeeded" | "failed" | "uncertain" | "skipped"; failureReason: string | null; uncertaintyVersion: number }[];
 };
 type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
@@ -27,6 +28,7 @@ export function localQueueClient(fetcher: Fetcher) {
     },
     create(roomId: string, jobId: string, content: string) { return post(roomId, { action: "create", jobId, content }); },
     step(roomId: string, jobId: string) { return post(roomId, { action: "step", jobId }); },
+    finalize(roomId: string, jobId: string) { return post(roomId, { action: "finalize", jobId }); },
     resolve(roomId: string, jobId: string, ordinal: number, choice: "retry" | "skip", uncertaintyVersion: number) {
       return post(roomId, { action: "resolve", jobId, ordinal, choice, uncertaintyVersion });
     },

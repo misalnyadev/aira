@@ -1,0 +1,92 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { PGlite } from '@electric-sql/pglite';
+import { createQueue, claimNextTurn, finishTurn, finalizeQueueContinuity, findActiveQueue } from '../src/lib/collaborationQueue/store.ts';
+import { buildRoomContinuitySummary } from '../src/lib/continuitySummary.ts';
+
+async function setup() {
+  const db = new PGlite();
+  await db.exec(`CREATE TABLE users(id uuid PRIMARY KEY);
+    CREATE TABLE characters(id uuid PRIMARY KEY, user_id uuid, name text, memory_enabled boolean NOT NULL);
+    CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL, scene_canonical boolean NOT NULL DEFAULT false, title text NOT NULL DEFAULT '', updated_at timestamptz NOT NULL DEFAULT now());
+    CREATE TABLE brainstorm_room_members(room_id uuid NOT NULL REFERENCES brainstorm_rooms(id), character_id uuid NOT NULL);
+    CREATE TABLE brainstorm_messages(id uuid PRIMARY KEY, room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
+      role text NOT NULL, character_id uuid, content text, image_url text, attachment_name text, attachment_text text, emotion text, created_at timestamptz NOT NULL DEFAULT now());
+    CREATE TABLE character_continuity_memories(id uuid PRIMARY KEY, user_id uuid NOT NULL, character_id uuid NOT NULL, source_room_id uuid NOT NULL,
+      source_message_id uuid NOT NULL, source_mode text NOT NULL, continuity_status text NOT NULL, title text NOT NULL, summary text NOT NULL, occurred_at timestamptz NOT NULL,
+      UNIQUE(character_id,source_message_id));`);
+  await db.exec(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
+  const userId = randomUUID(), roomId = randomUUID(), id = randomUUID(), ids = [randomUUID(), randomUUID(), randomUUID()];
+  await db.query('INSERT INTO users VALUES($1)', [userId]);
+  for (const [i, characterId] of ids.entries()) await db.query('INSERT INTO characters VALUES($1,$2,$3,$4)', [characterId, userId, ['Sherly','Arka','Baru'][i], i !== 1]);
+  await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode,title) VALUES($1,$2,'scene','Uji')", [roomId, userId]);
+  for (const characterId of ids.slice(0, 2)) await db.query('INSERT INTO brainstorm_room_members VALUES($1,$2)', [roomId, characterId]);
+  const input = { id, roomId, userId, characterIds: ids.slice(0, 2), content: '@all halo', imageUrl: null, attachmentName: null, attachmentText: null };
+  await createQueue(db, input);
+  return { db, input, ids };
+}
+async function complete(db, input) {
+  for (let i = 0; i < 2; i++) {
+    const claim = await claimNextTurn(db, input.id, input.userId);
+    await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: i, claimId: claim.claimId,
+      outcome: { kind: 'success', bubbles: [{ content: i ? 'Jawab dua' : 'Jawab satu', emotion: null }] } });
+  }
+}
+
+test('finalization is atomic, idempotent, scoped to original participants and current toggles', async () => {
+  const { db, input, ids } = await setup();
+  try {
+    assert.equal((await finalizeQueueContinuity(db, input.id, input.userId)).kind, 'pending');
+    await assert.rejects(finalizeQueueContinuity(db, input.id, randomUUID()), /Queue not found/);
+    await complete(db, input);
+    await db.query('INSERT INTO brainstorm_room_members VALUES($1,$2)', [input.roomId, ids[2]]);
+    assert.equal(await findActiveQueue(db, input.roomId, input.userId), input.id);
+    await assert.rejects(createQueue(db, { ...input, id: randomUUID() }), /active queue/);
+    assert.equal((await finalizeQueueContinuity(db, input.id, input.userId)).kind, 'finalized');
+    const memories = (await db.query('SELECT character_id,summary,continuity_status FROM character_continuity_memories')).rows;
+    assert.equal(memories.length, 1);
+    assert.equal(memories[0].character_id, ids[0]);
+    assert.equal(memories[0].continuity_status, 'practice');
+    assert.equal(memories[0].summary, buildRoomContinuitySummary('@all halo', false, [
+      { characterId: ids[0], characterName: 'Sherly', content: 'Jawab satu' },
+      { characterId: ids[1], characterName: 'Arka', content: 'Jawab dua' },
+    ]));
+    await db.query('UPDATE characters SET memory_enabled=true WHERE id=$1', [ids[1]]);
+    assert.equal((await finalizeQueueContinuity(db, input.id, input.userId)).kind, 'already_finalized');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 1);
+    assert.equal(await findActiveQueue(db, input.roomId, input.userId), null);
+  } finally { await db.close(); }
+});
+
+test('failed memory insert rolls back finalization and can be retried without duplicate replies', async () => {
+  const { db, input } = await setup();
+  try {
+    await complete(db, input);
+    await db.exec('ALTER TABLE character_continuity_memories ADD CONSTRAINT force_failure CHECK (summary <> summary)');
+    await assert.rejects(finalizeQueueContinuity(db, input.id, input.userId));
+    assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].continuity_finalized_at, null);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
+    await db.exec('ALTER TABLE character_continuity_memories DROP CONSTRAINT force_failure');
+    assert.equal((await finalizeQueueContinuity(db, input.id, input.userId)).kind, 'finalized');
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE role='assistant'")).rows[0].n, 2);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 1);
+  } finally { await db.close(); }
+});
+
+test('a completed request with no replies produces no memory', async () => {
+  const { db, input } = await setup();
+  try {
+    for (let i = 0; i < 2; i++) {
+      const claim = await claimNextTurn(db, input.id, input.userId);
+      await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: i, claimId: claim.claimId, outcome: { kind: 'failed' } });
+    }
+    assert.equal((await finalizeQueueContinuity(db, input.id, input.userId)).kind, 'finalized');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
+  } finally { await db.close(); }
+});
+
+test('continuity summary preserves legacy newline formatting', () => {
+  assert.equal(buildRoomContinuitySummary('Halo', false, [{ characterId: 'a', characterName: 'A', content: 'Hai' }]), 'Pengguna: Halo\nA: Hai');
+});
