@@ -24,10 +24,11 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   const db = new pg.Client({ connectionString: dbUrl });
   const userId = randomUUID(), otherUserId = randomUUID(), roomId = randomUUID(), otherRoomId = randomUUID(), providerId = randomUUID();
   const ids = [randomUUID(), randomUUID()];
+  const extraIds = [randomUUID(), randomUUID(), randomUUID()];
   const token = randomBytes(32).toString('hex'), otherToken = randomBytes(32).toString('hex');
   const sessionHash = (s) => createHash('sha256').update(s).digest('hex');
   let heldResponse, markCalled, holdNext = false;
-  let providerCalls = 0;
+  let providerCalls = 0, failProviderCall = null;
   const providerBodies = [];
   const mock = createServer(async (req, res) => {
     let body = '';
@@ -37,6 +38,11 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     if (holdNext) {
       holdNext = false;
       await new Promise((resolve) => { heldResponse = resolve; markCalled(); });
+    }
+    if (providerCalls === failProviderCall) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'mock failure' }));
+      return;
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: `Jawaban contoh nomor ${providerCalls}.` } }] }));
@@ -280,12 +286,89 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await client.step(roomId, retryJob, 0, 1)).result.kind, 'succeeded');
     assert.equal(providerCalls, 10);
     assert.equal((await client.finalize(roomId, retryJob)).result.kind, 'finalized');
+
+    // Five distinct fixture talents, with a lost response after the third commit.
+    const allIds = [...ids, ...extraIds];
+    const names = ['Sherly', 'Arka', 'Talenta Tiga', 'Talenta Empat', 'Talenta Lima'];
+    for (const [index, characterId] of extraIds.entries()) {
+      await db.query('INSERT INTO characters(id,user_id,name,provider_id) VALUES($1,$2,$3,$4)', [characterId, userId, names[index + 2], providerId]);
+    }
+    for (const [index, characterId] of allIds.entries()) {
+      await db.query("INSERT INTO brainstorm_room_members(id,room_id,character_id,created_at) VALUES($1,$2,$3,now()+($4 * interval '1 second'))", [randomUUID(), otherRoomId, characterId, index]);
+    }
+    const fiveJob = randomUUID();
+    const fiveBase = `${origin}/api/brainstorm/${otherRoomId}/queue`;
+    assert.equal((await http('POST', { action: 'create', jobId: fiveJob, content: '@all tes lima talent' }, auth, fiveBase)).status, 200);
+    const initialFive = await client.status(otherRoomId, fiveJob);
+    assert.deepEqual(initialFive.turns.map((turn) => turn.characterId), allIds);
+    let droppedThird = false, fiveSteps = 0;
+    const fiveClient = localQueueClient(async (path, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (body?.action === 'step') fiveSteps++;
+      const response = await fetch(`${origin}${path}`, { ...init, headers: { ...init.headers, cookie: auth, origin }, signal: AbortSignal.timeout(30000) });
+      if (body?.action === 'step' && body.ordinal === 2 && !droppedThird) {
+        droppedThird = true;
+        assert.equal((await response.json()).result.kind, 'succeeded');
+        throw new Error('five-talent response lost after commit');
+      }
+      return response;
+    });
+    const beforeFive = providerCalls;
+    await assert.rejects(runLocalQueue(fiveClient, otherRoomId, fiveJob, options), /response lost after commit/);
+    assert.equal(providerCalls - beforeFive, 3);
+    assert.deepEqual((await fiveClient.status(otherRoomId, fiveJob)).turns.map((turn) => turn.status), ['succeeded', 'succeeded', 'succeeded', 'waiting', 'waiting']);
+    assert.equal(providerCalls - beforeFive, 3);
+    assert.equal(await runLocalQueue(fiveClient, otherRoomId, fiveJob, options), 'completed');
+    assert.equal(providerCalls - beforeFive, 5);
+    assert.equal(fiveSteps, 5);
+    const fiveTurns = (await fiveClient.status(otherRoomId, fiveJob)).turns;
+    assert.deepEqual(fiveTurns.map((turn) => turn.status), Array(5).fill('succeeded'));
+    const bubbles = await db.query(`SELECT t.ordinal,m.character_id,m.content FROM collaboration_turn_messages l
+      JOIN collaboration_turns t ON t.job_id=l.job_id AND t.ordinal=l.ordinal
+      JOIN brainstorm_messages m ON m.id=l.message_id WHERE l.job_id=$1 ORDER BY t.ordinal,l.bubble_index`, [fiveJob]);
+    assert.deepEqual(bubbles.rows.map((row) => row.character_id), allIds);
+    assert.deepEqual(bubbles.rows.map((row) => row.content), allIds.map((_, index) => `Jawaban contoh nomor ${beforeFive + index + 1}.`));
+    for (let index = 1; index < 5; index++) {
+      const messages = JSON.stringify(providerBodies[beforeFive + index].messages);
+      for (let prior = 0; prior < index; prior++) {
+        assert.ok(messages.includes(`Jawaban contoh nomor ${beforeFive + prior + 1}`));
+        assert.ok(messages.includes(names[prior]));
+      }
+    }
+    assert.equal((await fiveClient.status(otherRoomId, fiveJob)).continuityFinalized, false);
+    assert.equal((await fiveClient.finalize(otherRoomId, fiveJob)).result.kind, 'finalized');
+
+    // A message without a mention is saved without starting any talent.
+    const noMentionJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: noMentionJob, content: 'catatan tanpa mention' }, auth, fiveBase)).status, 200);
+    const noMention = await fiveClient.status(otherRoomId, noMentionJob);
+    assert.equal(noMention.status, 'completed');
+    assert.deepEqual(noMention.turns, []);
+    assert.equal(providerCalls - beforeFive, 5);
+    assert.equal((await fiveClient.finalize(otherRoomId, noMentionJob)).result.kind, 'finalized');
+
+    // A definite provider failure for the third talent does not block the remaining turns.
+    const failureJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: failureJob, content: '@all tes gagal' }, auth, fiveBase)).status, 200);
+    const beforeFailure = providerCalls;
+    failProviderCall = beforeFailure + 3;
+    assert.equal(await runLocalQueue(fiveClient, otherRoomId, failureJob, options), 'completed');
+    failProviderCall = null;
+    assert.equal(providerCalls - beforeFailure, 5);
+    const failedTurns = (await fiveClient.status(otherRoomId, failureJob)).turns;
+    assert.deepEqual(failedTurns.map((turn) => turn.status), ['succeeded', 'succeeded', 'failed', 'succeeded', 'succeeded']);
+    assert.deepEqual(failedTurns.map((turn) => turn.characterId), allIds);
+    const failedBubbles = await db.query('SELECT ordinal FROM collaboration_turn_messages WHERE job_id=$1 ORDER BY ordinal,bubble_index', [failureJob]);
+    assert.deepEqual(failedBubbles.rows.map((row) => row.ordinal), [0, 1, 3, 4]);
+    assert.ok(JSON.stringify(providerBodies[beforeFailure + 3].messages).includes(`Jawaban contoh nomor ${beforeFailure + 2}`));
+    assert.ok(!JSON.stringify(providerBodies[beforeFailure + 3].messages).includes(`Jawaban contoh nomor ${beforeFailure + 3}`));
+    assert.equal((await fiveClient.finalize(otherRoomId, failureJob)).result.kind, 'finalized');
   } finally {
     if (heldResponse) heldResponse();
     await new Promise((resolve) => mock.close(resolve));
     if (schemaCreated) {
       await db.query('DELETE FROM brainstorm_rooms WHERE id=$1 OR id=$2', [roomId, otherRoomId]);
-      await db.query('DELETE FROM characters WHERE id=$1 OR id=$2', ids);
+      await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds]]);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
       await db.query('DROP TABLE collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_jobs');
