@@ -109,8 +109,8 @@ test('local panel recovers after disconnected create/step without automatic prov
     click('Periksa ID terakhir');
     await screen.findByText(/Sherly: Berhasil/);
     assert.equal(stepCalls, 1);
-    click('Jalankan satu giliran');
-    await screen.findByText(/Antrean: selesai/);
+    click('Jalankan hingga berhenti');
+    await screen.findByText(/Giliran selesai. Selesaikan kesinambungan secara manual/);
     assert.equal(stepCalls, 2);
     assert.equal(createCalls, 1);
     click('Selesaikan kesinambungan');
