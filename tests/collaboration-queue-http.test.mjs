@@ -94,6 +94,12 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all', imageUrl: `/api/attachments/${foreignImageId}` })).status, 400);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
 
+    // Simulated fenced legacy operation blocks a new queued message at the API.
+    await db.query('INSERT INTO collaboration_legacy_writers(room_id,token) VALUES($1,$2)', [roomId, randomUUID()]);
+    assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all bentrok' })).status, 409);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
+    await db.query('DELETE FROM collaboration_legacy_writers WHERE room_id=$1', [roomId]);
+
     // Exercise the existing upload route and document extraction before queue creation.
     const docForm = new FormData();
     docForm.append('file', new File(['dokumen contoh'], 'ref.txt', { type: 'text/plain' }));
@@ -396,7 +402,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds]]);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
-      await db.query('DROP TABLE collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_jobs');
+      await db.query('DROP TABLE collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_writers, collaboration_jobs');
     }
     await db.end();
   }
