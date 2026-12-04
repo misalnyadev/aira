@@ -122,6 +122,7 @@ export async function generateOpenAICompatibleReply(options: Options): Promise<s
   if (!textOut.trim()) {
     throw new AiProviderError(`${providerLabel} tidak mengembalikan teks balasan.`, {
       retryable: false,
+      diagnosticCategory: "empty_response",
     });
   }
 

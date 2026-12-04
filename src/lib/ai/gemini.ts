@@ -150,14 +150,14 @@ export async function generateGeminiReply(input: GenerateReplyInput): Promise<st
     if (blockReason) {
       throw new AiProviderError(
         `Pesan diblokir filter keamanan Gemini (${blockReason}). Coba ubah kalimatnya.`,
-        { retryable: false }
+        { retryable: false, diagnosticCategory: "safety_blocked" }
       );
     }
     throw new AiProviderError(
       finishReason
         ? `Gemini tidak mengembalikan teks (${finishReason}).`
         : "Gemini tidak mengembalikan teks.",
-      { retryable: false }
+      { retryable: false, diagnosticCategory: "empty_response" }
     );
   }
 

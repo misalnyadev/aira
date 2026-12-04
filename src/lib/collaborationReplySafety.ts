@@ -1,4 +1,4 @@
-import { AiProviderError } from "./ai/types";
+import { AiProviderError, type SafeAiFailureCategory } from "./ai/types";
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -37,7 +37,13 @@ export async function retryMismatchedReply<T>(generate: () => Promise<T>, isMism
   return { ok: true, value: second, retried: true };
 }
 
-export function safeFailureCategory(error: unknown): string {
+const SAFE_FAILURE_CATEGORIES: readonly SafeAiFailureCategory[] = [
+  "rate_limit", "timeout", "authorization", "payment", "not_found", "provider_server",
+  "provider_other", "safety_blocked", "empty_response", "network", "unknown",
+];
+
+export function safeFailureCategory(error: unknown): SafeAiFailureCategory {
+  if (error instanceof AiProviderError && error.diagnosticCategory && SAFE_FAILURE_CATEGORIES.includes(error.diagnosticCategory)) return error.diagnosticCategory;
   if (error instanceof AiProviderError && typeof error.status === "number") {
     if (error.status === 429) return "rate_limit";
     if (error.status === 408 || error.status === 504) return "timeout";
@@ -47,6 +53,18 @@ export function safeFailureCategory(error: unknown): string {
     if (error.status >= 500 && error.status <= 599) return "provider_server";
     return "provider_other";
   }
-  if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) return "timeout";
+  let current = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+    if (current instanceof Error && (current.name === "AbortError" || current.name === "TimeoutError")) return "timeout";
+    const code = "code" in current ? current.code : undefined;
+    if (code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT" || code === "UND_ERR_HEADERS_TIMEOUT" || code === "UND_ERR_BODY_TIMEOUT") return "timeout";
+    if (code === "ECONNRESET" || code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EAI_AGAIN" || code === "UND_ERR_SOCKET") return "network";
+    current = "cause" in current ? current.cause : undefined;
+  }
   return "unknown";
+}
+
+/** Preserve only the safe category when turning a provider failure into a user-facing error. */
+export function wrapDiagnosticFailure(message: string, error: unknown): AiProviderError {
+  return new AiProviderError(message, { diagnosticCategory: safeFailureCategory(error) });
 }
