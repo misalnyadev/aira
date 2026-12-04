@@ -71,7 +71,7 @@ export async function claimNextTurn(client: QueueClient, jobId: string, userId: 
     const job = await lockJob(client, jobId, userId);
     if (job.status === "completed") return { kind: "done" as const };
     await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL
-      WHERE job_id=$1 AND status='running' AND lease_until <= now()`, [jobId]);
+      WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
     const turns = await client.query(`SELECT ordinal, character_id, status FROM collaboration_turns WHERE job_id=$1
       AND status NOT IN ('succeeded','failed','skipped') ORDER BY ordinal LIMIT 1`, [jobId]);
     if (!turns.rows.length) {
@@ -81,7 +81,7 @@ export async function claimNextTurn(client: QueueClient, jobId: string, userId: 
     const turn = turns.rows[0];
     if (turn.status !== "waiting") return { kind: turn.status as "running" | "uncertain", ordinal: turn.ordinal as number };
     const claimId = randomUUID();
-    await client.query(`UPDATE collaboration_turns SET status='running',claim_id=$3,lease_until=now()+($4 * interval '1 second') WHERE job_id=$1 AND ordinal=$2`, [jobId, turn.ordinal, claimId, leaseSeconds]);
+    await client.query(`UPDATE collaboration_turns SET status='running',claim_id=$3,lease_until=clock_timestamp()+($4 * interval '1 second') WHERE job_id=$1 AND ordinal=$2`, [jobId, turn.ordinal, claimId, leaseSeconds]);
     return { kind: "claimed" as const, ordinal: turn.ordinal as number, characterId: turn.character_id as string, claimId };
   });
 }
@@ -95,7 +95,7 @@ export async function finishTurn(client: QueueClient, input: {
   return inTransaction(client, async () => {
     const job = await lockJob(client, input.jobId, input.userId);
     const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL
-      WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running' AND lease_until > now() RETURNING character_id`,
+      WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running' AND lease_until > clock_timestamp() RETURNING character_id`,
       [input.jobId, input.ordinal, input.claimId, input.outcome.kind === "success" ? "succeeded" : "failed"]);
     if (!result.rows.length) return false;
     if (input.outcome.kind === "success") {
