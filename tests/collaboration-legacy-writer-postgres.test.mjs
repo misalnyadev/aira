@@ -175,8 +175,10 @@ test('prototype gate serializes legacy writers with queued creation across conne
 
     // Actual message/continuity persistence functions use one dedicated connection.
     const { saveFencedLegacyUser, saveFencedLegacyReply, finalizeFencedLegacy } = await import('../src/lib/collaborationQueue/legacyFencedWrites.ts');
-    const writeRoom = randomUUID(), speaker = randomUUID();
+    const writeRoom = randomUUID(), speaker = randomUUID(), foreignCharacter = randomUUID(), stranger = randomUUID();
     await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode,title) VALUES($1,$2,'scene','write test')", [writeRoom, userId]);
+    await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'speaker',true),($3,$2,'disabled',false),($4,$5,'foreign',true)", [speaker, userId, disabledChar, foreignCharacter, stranger]);
+    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2),($1,$3),($1,$4)', [writeRoom, speaker, disabledChar, foreignCharacter]);
     const writeGate = await acquireLegacyWriter(legacy, writeRoom, userId);
     assert.equal(writeGate.kind, 'acquired');
     const source = await saveFencedLegacyUser(legacy, writeRoom, userId, writeGate.token, { content: 'user dummy', imageUrl: null, attachmentName: 'ref.txt', attachmentText: 'isi dummy' });
@@ -187,11 +189,15 @@ test('prototype gate serializes legacy writers with queued creation across conne
     await assert.rejects(saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'first bubble', emotion: null, createdAt: time }, { content: 'invalid bubble', emotion: null, createdAt: time }]));
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [writeRoom])).rows[0].n, 0);
     await admin.query('ALTER TABLE brainstorm_messages DROP CONSTRAINT fail_test_bubble');
+    await assert.rejects(saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, foreignCharacter, [{ content: 'foreign', emotion: null, createdAt: time }]), /Invalid room member/);
     const savedReply = await saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'first bubble', emotion: null, createdAt: time }, { content: 'second bubble', emotion: 'happy', createdAt: time }]);
     assert.equal(savedReply.kind, 'written');
     assert.deepEqual(savedReply.value.map(row => [row.characterId, row.content]), [[speaker, 'first bubble'], [speaker, 'second bubble']]);
-    const writeMemory = { ...memoryInput, roomId: writeRoom, sourceMessageId: source.value.id, participants: [{ characterId: speaker, memoryEnabled: true }, { characterId: disabledChar, memoryEnabled: false }], replies: savedReply.value.map(row => ({ characterId: row.characterId, characterName: 'Talent', content: row.content })) };
+    const writeMemory = { ...memoryInput, roomId: writeRoom, sourceMessageId: source.value.id, participants: [{ characterId: speaker, memoryEnabled: false }, { characterId: disabledChar, memoryEnabled: true }], replies: savedReply.value.map(row => ({ characterId: row.characterId, characterName: 'Talent', content: row.content })) };
     await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, roomId: randomUUID() }), /scope/);
+    await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, sourceMessageId: sourceId }), /source/);
+    await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, participants: [{ characterId: foreignCharacter, memoryEnabled: true }] }), /participants/);
+    await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, participants: [{ characterId: speaker, memoryEnabled: true }, { characterId: speaker, memoryEnabled: true }] }), /participants/);
     const updatedBefore = (await admin.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [writeRoom])).rows[0].updated_at;
     await admin.query("ALTER TABLE character_continuity_memories ADD CONSTRAINT force_write_failure CHECK (title <> 'Demo') NOT VALID");
     await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory));
@@ -200,6 +206,35 @@ test('prototype gate serializes legacy writers with queued creation across conne
     await admin.query('ALTER TABLE character_continuity_memories DROP CONSTRAINT force_write_failure');
     assert.equal((await finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory)).kind, 'written');
     assert.deepEqual((await admin.query('SELECT character_id FROM character_continuity_memories WHERE source_room_id=$1', [writeRoom])).rows.map(row => row.character_id), [speaker]);
+
+    // Pause the memory insert using an advisory lock; an actual toggle update
+    // on another connection must wait until the fenced finalization commits.
+    await admin.query(`CREATE FUNCTION wait_memory_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(81234, 56789); RETURN NEW; END $$`);
+    await admin.query('CREATE TRIGGER wait_memory BEFORE INSERT ON character_continuity_memories FOR EACH ROW EXECUTE FUNCTION wait_memory_insert()');
+    await admin.query('SELECT pg_advisory_lock(81234, 56789)');
+    const legacyPid = (await legacy.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    const queuedPid = (await queued.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    let finalizePending, togglePending;
+    const waitBlocked = async (pid) => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if ((await admin.query('SELECT cardinality(pg_blocking_pids($1)) AS n', [pid])).rows[0].n > 0) return true;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      return false;
+    };
+    try {
+      finalizePending = finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory);
+      assert.equal(await waitBlocked(legacyPid), true);
+      togglePending = queued.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [speaker]);
+      assert.equal(await waitBlocked(queuedPid), true);
+    } finally {
+      await admin.query('SELECT pg_advisory_unlock(81234, 56789)');
+      await Promise.allSettled([...(finalizePending ? [finalizePending] : []), ...(togglePending ? [togglePending] : [])]);
+      await admin.query('DROP TRIGGER wait_memory ON character_continuity_memories');
+      await admin.query('DROP FUNCTION wait_memory_insert()');
+    }
+    assert.equal((await finalizePending).kind, 'written');
+    assert.equal((await admin.query('SELECT memory_enabled FROM characters WHERE id=$1', [speaker])).rows[0].memory_enabled, false);
     assert.equal(await revokeLegacyWriter(queued, writeRoom, userId, writeGate.gateId, true), true);
     assert.equal((await saveFencedLegacyUser(legacy, writeRoom, userId, writeGate.token, { content: 'stale', imageUrl: null, attachmentName: null, attachmentText: null })).kind, 'stale');
     assert.equal((await saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'stale reply', emotion: null, createdAt: time }])).kind, 'stale');

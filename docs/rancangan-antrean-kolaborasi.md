@@ -165,4 +165,11 @@ Tes PostgreSQL lokal menjalankan fungsi continuity nyata melalui fence dengan wr
 
 `legacyFencedWrites.ts` menyiapkan fungsi eksperimen untuk menyimpan pesan pengguna, seluruh bubble satu talent, dan continuity beserta waktu ruang. Fence dan Drizzle memakai `PoolClient` yang sama; provider dan publikasi stream tetap di luar transaksi. Tes PostgreSQL lokal menggunakan tabel dummy memeriksa lampiran, identitas bubble, rollback satu bubble gagal dan rollback finalisasi, toggle mati, serta penolakan seluruh operasi setelah token dicabut.
 
-Ini **belum dipakai route chat lama**: pemanggil masih harus memvalidasi anggota, kepemilikan pesan sumber/lampiran dan izin/toggle ingatan terkini. Pencabutan tidak membatalkan provider, finalisasi dan pelepasan gate bukan satu operasi, dan migrasi/rollout serta koordinasi seluruh penulis masih belum dibuat. Jangan menganggap perubahan ini sebagai solusi production atau timeout.
+Ini **belum dipakai route chat lama**: pemanggil masih harus memvalidasi lampiran dan membuktikan snapshot peserta/jawaban asli untuk giliran tersebut. Pencabutan tidak membatalkan provider, finalisasi dan pelepasan gate bukan satu operasi, dan migrasi/rollout serta koordinasi seluruh penulis masih belum dibuat. Jangan menganggap perubahan ini sebagai solusi production atau timeout.
+
+
+### Validasi lokal pada penyimpanan berpagar
+
+Fungsi eksperimen kini memeriksa talent sebagai anggota ruang milik pengguna sebelum menyimpan bubble. Finalisasi menolak sumber pesan dari ruang lain, peserta duplikat atau karakter yang bukan anggota milik pengguna, lalu membaca dan mengunci toggle ingatan terbaru hingga penyimpanan selesai. Tes PostgreSQL lokal memakai nilai input toggle yang sengaja berbeda dari database dan menahan insert untuk memastikan perubahan toggle bersamaan menunggu transaksi finalisasi.
+
+Validasi keanggotaan saat ini **bukan bukti snapshot peserta/jawaban asli suatu giliran**; lampiran dan isi snapshot tetap tanggung jawab pemanggil. Penghapusan/ubah anggota bersamaan, seluruh writer lain, route chat lama, provider, migrasi dan rollout belum terintegrasi atau dibuktikan. Tidak ada perubahan pada alur production atau perbaikan timeout.
