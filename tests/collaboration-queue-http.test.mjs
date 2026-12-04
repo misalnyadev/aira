@@ -117,6 +117,64 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('GET', null, auth, gateUrl)).json.gate, null);
     assert.equal(providerCalls, 0);
 
+    // Real local HTTP and PostgreSQL behind a React/jsdom panel (not a real browser).
+    const { JSDOM } = await import('jsdom');
+    const React = (await import('react')).default;
+    const originalFetch = globalThis.fetch;
+    const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: origin });
+    globalThis.window = dom.window; globalThis.document = dom.window.document;
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    const { render, screen, fireEvent, cleanup } = await import('@testing-library/react');
+    const { LegacyGatePanel } = await import('../src/app/dev/collaboration-queue/legacy-gate-panel.tsx');
+    let postCount = 0, loseResponse = true;
+    globalThis.fetch = async (url, init = {}) => {
+      const response = await originalFetch(new URL(url, origin), { ...init, headers: { ...init.headers, cookie: auth, origin }, signal: AbortSignal.timeout(30000) });
+      if (init.method === 'POST') {
+        postCount++;
+        if (loseResponse) { loseResponse = false; assert.equal(response.status, 200); throw new Error('response lost after commit'); }
+      }
+      return response;
+    };
+    const clickGate = (name) => fireEvent.click(screen.getByRole('button', { name }));
+    const inspectGate = async () => { clickGate('Periksa gate penulis lama'); await screen.findByText(/Gate dibuat:/); };
+    const confirmGate = () => fireEvent.click(screen.getByRole('checkbox'));
+    try {
+      const firstGate = randomUUID();
+      await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, firstGate, randomUUID()]);
+      render(React.createElement(LegacyGatePanel, { roomId }));
+      await inspectGate();
+      assert.equal(screen.getByRole('button', { name: 'Cabut gate yang diperiksa' }).disabled, true);
+      confirmGate(); clickGate('Cabut gate yang diperiksa');
+      await screen.findByText(/Hasil pencabutan belum pasti/);
+      assert.equal(postCount, 1);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [roomId])).rows[0].n, 0);
+      clickGate('Periksa gate penulis lama');
+      await screen.findByText(/Tidak ada gate saat pemeriksaan/);
+      assert.equal(postCount, 1);
+
+      const oldGate = randomUUID(), newGate = randomUUID();
+      await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, oldGate, randomUUID()]);
+      await inspectGate(); confirmGate();
+      await db.query('UPDATE collaboration_legacy_writers SET gate_id=$2,token=$3 WHERE room_id=$1', [roomId, newGate, randomUUID()]);
+      clickGate('Cabut gate yang diperiksa');
+      await screen.findByText(/Gate sudah berubah/);
+      assert.equal(postCount, 2);
+      assert.equal((await db.query('SELECT gate_id FROM collaboration_legacy_writers WHERE room_id=$1', [roomId])).rows[0].gate_id, newGate);
+      assert.equal(screen.queryByRole('checkbox'), null);
+      await inspectGate(); confirmGate(); clickGate('Cabut gate yang diperiksa');
+      await screen.findByText(/Gate dicabut/);
+      assert.equal(postCount, 3);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [roomId])).rows[0].n, 0);
+      assert.equal(providerCalls, 0);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
+    } finally {
+      cleanup(); dom.window.close(); globalThis.fetch = originalFetch;
+      delete globalThis.window; delete globalThis.document; delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+      if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator); else delete globalThis.navigator;
+    }
+
     // Exercise the existing upload route and document extraction before queue creation.
     const docForm = new FormData();
     docForm.append('file', new File(['dokumen contoh'], 'ref.txt', { type: 'text/plain' }));
