@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { localQueueClient, LocalQueueClientError } from '../src/lib/collaborationQueue/localClient.ts';
+
+test('each action makes one explicit relative request, without automatic steps or retries', async () => {
+  const calls = [];
+  const client = localQueueClient(async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ queue: { jobId: 'job', status: 'active', turns: [] }, changed: true }), { status: 200 });
+  });
+  await client.status('room');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/brainstorm/room/queue');
+  await client.create('room', 'job', '@all hello');
+  await client.step('room', 'job');
+  await client.resolve('room', 'job', 2, 'skip', 3);
+  await client.status('room', 'job');
+  assert.equal(calls.length, 5);
+  assert.deepEqual(calls.slice(1, 4).map((c) => JSON.parse(c.init.body)), [
+    { action: 'create', jobId: 'job', content: '@all hello' },
+    { action: 'step', jobId: 'job' },
+    { action: 'resolve', jobId: 'job', ordinal: 2, choice: 'skip', uncertaintyVersion: 3 },
+  ]);
+  assert.equal(calls[4].url, '/api/brainstorm/room/queue?jobId=job');
+});
+
+test('a failed or disconnected call never triggers an automatic retry', async () => {
+  let calls = 0;
+  const disconnected = localQueueClient(async () => { calls++; throw new Error('disconnected'); });
+  await assert.rejects(disconnected.step('room', 'job'));
+  assert.equal(calls, 1);
+  const rejected = localQueueClient(async () => { calls++; return new Response('private provider error', { status: 500 }); });
+  await assert.rejects(rejected.create('room', 'job', 'message'), (error) => error instanceof LocalQueueClientError && error.status === 500 && !error.message.includes('private'));
+  assert.equal(calls, 2);
+});
