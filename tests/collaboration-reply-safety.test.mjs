@@ -16,6 +16,9 @@ test('detect explicit other labels and do not flag ordinary names', () => {
   assert.equal(hasOtherSpeakerLabel('[Arissa]: Halo', '1', members), true);
   assert.equal(hasOtherSpeakerLabel('[Kirana]: Arissa setuju', '1', members), false);
   assert.equal(hasOtherSpeakerLabel('[A. (Zen)]: Halo', '1', members), true);
+  assert.equal(hasOtherSpeakerLabel('[Kirana]: [Arissa]: Halo', '1', members), true);
+  assert.equal(hasOtherSpeakerLabel('Arissa tadi berkata "[Arissa]: Halo" dan aku setuju.', '1', members), false);
+  assert.equal(hasOtherSpeakerLabel('[Kirana]: Aku membaca [Arissa]: Halo', '1', members), false);
 });
 test('retry mismatch once, without returning mismatched responses', async () => {
   let calls = 0;
