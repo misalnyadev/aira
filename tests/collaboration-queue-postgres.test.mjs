@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
-import { createQueue, claimNextTurn, finishTurn } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, finishTurn, readQueueStatus, resolveUncertainTurn } from '../src/lib/collaborationQueue/store.ts';
 
 // Explicit opt-in: only an isolated local PostgreSQL server, never DATABASE_URL.
 const url = process.env.COLLABORATION_QUEUE_LOCAL_PG;
@@ -69,8 +69,14 @@ test('PostgreSQL: concurrent submissions, claims and stale completions', { skip:
     await lock.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 millisecond' WHERE job_id=$1 AND ordinal=1", [input.id]);
     await lock.query('COMMIT');
     assert.equal(await pending, false);
-    assert.equal((await claimNextTurn(a, input.id, userId)).kind, 'uncertain');
+    const views = await Promise.all([readQueueStatus(a, input.id, userId), readQueueStatus(b, input.id, userId)]);
+    assert.ok(views.every((view) => view.turns[1].status === 'uncertain' && view.turns[1].uncertaintyVersion === 1));
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE content='late'")).rows[0].n, 0);
+    const decisions = await Promise.all([
+      resolveUncertainTurn(a, input.id, userId, 1, 'retry', 1),
+      resolveUncertainTurn(b, input.id, userId, 1, 'skip', 1),
+    ]);
+    assert.deepEqual(decisions.sort(), [false, true]);
   } finally {
     if (clients[2]) await clients[2].query('ROLLBACK').catch(() => {});
     for (const client of clients) client.release();

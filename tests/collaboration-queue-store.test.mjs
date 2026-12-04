@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { createQueue, claimNextTurn, finishTurn, resolveUncertainTurn, readClaimContext } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, finishTurn, resolveUncertainTurn, readClaimContext, readQueueStatus, findActiveQueue } from '../src/lib/collaborationQueue/store.ts';
 
 async function setup() {
   const db = new PGlite();
@@ -64,7 +64,7 @@ test('expired claims are fenced and require explicit recovery', async () => {
     assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: claim.claimId, outcome: { kind: 'success', bubbles: [{ content: 'late', emotion: null }] } }), false);
     assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'uncertain');
     assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'uncertain');
-    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'skip'), true);
+    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'skip', 1), true);
     assert.equal((await claimNextTurn(db, input.id, input.userId)).characterId, input.characterIds[1]);
   } finally { await db.close(); }
 });
@@ -76,9 +76,9 @@ test('retry is explicit, produces a new claim, and room deletion cascades', asyn
     const first = await claimNextTurn(db, input.id, input.userId);
     await db.query("UPDATE collaboration_turns SET lease_until=now()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [input.id]);
     await claimNextTurn(db, input.id, input.userId);
-    await assert.rejects(resolveUncertainTurn(db, input.id, input.userId, 0, 'unexpected'), /Invalid/);
-    await assert.rejects(resolveUncertainTurn(db, input.id, randomUUID(), 0, 'retry'), /not found/);
-    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'retry'), true);
+    await assert.rejects(resolveUncertainTurn(db, input.id, input.userId, 0, 'unexpected', 1), /Invalid/);
+    await assert.rejects(resolveUncertainTurn(db, input.id, randomUUID(), 0, 'retry', 1), /not found/);
+    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'retry', 1), true);
     const second = await claimNextTurn(db, input.id, input.userId);
     assert.equal(second.characterId, first.characterId);
     assert.notEqual(second.claimId, first.claimId);
@@ -113,5 +113,52 @@ test('claimed context excludes later unrelated messages and bounds prior history
     assert.equal(context.prior.at(-1).content, 'old-124');
     assert.deepEqual(context.replies.map((row) => row.content), ['reply']);
     assert.equal(context.prior.some((row) => row.content === 'unrelated'), false);
+  } finally { await db.close(); }
+});
+
+test('status recovery is owner-scoped and never claims or exposes secrets', async () => {
+  const { db, input } = await setup();
+  try {
+    await createQueue(db, input);
+    assert.equal(await findActiveQueue(db, input.roomId, input.userId), input.id);
+    assert.equal(await findActiveQueue(db, input.roomId, randomUUID()), null);
+    await assert.rejects(readQueueStatus(db, input.id, randomUUID()), /not found/);
+    const waiting = await readQueueStatus(db, input.id, input.userId);
+    assert.deepEqual(waiting.turns.map((t) => t.status), ['waiting', 'waiting']);
+    assert.equal(waiting.status, 'active');
+    assert.doesNotMatch(JSON.stringify(waiting), /payload_hash|claim_id|hello|attachment/);
+    const first = await claimNextTurn(db, input.id, input.userId);
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).turns[0].status, 'running');
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [input.id]);
+    const uncertain = await readQueueStatus(db, input.id, input.userId);
+    assert.equal(uncertain.turns[0].status, 'uncertain');
+    assert.equal(uncertain.turns[0].uncertaintyVersion, 1);
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).turns[0].uncertaintyVersion, 1);
+    assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: first.claimId, outcome: { kind: 'failed' } }), false);
+    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'retry', 1), true);
+    const second = await claimNextTurn(db, input.id, input.userId);
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [input.id]);
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).turns[0].uncertaintyVersion, 2);
+    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'skip', 1), false);
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).turns[0].status, 'uncertain');
+    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'skip', 2), true);
+    assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: second.claimId, outcome: { kind: 'failed' } }), false);
+    const next = await claimNextTurn(db, input.id, input.userId);
+    assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 1, claimId: next.claimId, outcome: { kind: 'failed', reason: 'rate_limit' } }), true);
+    const done = await readQueueStatus(db, input.id, input.userId);
+    assert.equal(done.status, 'completed');
+    assert.equal(done.turns[1].failureReason, 'rate_limit');
+    assert.equal(await findActiveQueue(db, input.roomId, input.userId), null);
+  } finally { await db.close(); }
+});
+
+test('raw error messages cannot become persisted failure reasons', async () => {
+  const { db, input } = await setup();
+  try {
+    await createQueue(db, input);
+    const claim = await claimNextTurn(db, input.id, input.userId);
+    await assert.rejects(finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: claim.claimId,
+      outcome: { kind: 'failed', reason: 'private error or key' } }), /Invalid failure reason/);
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).turns[0].status, 'running');
   } finally { await db.close(); }
 });
