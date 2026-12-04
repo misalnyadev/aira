@@ -27,7 +27,7 @@ export function localQueueClient(fetcher: Fetcher) {
       return (await request(`${url(roomId)}${suffix}`, { cache: "no-store" })).queue ?? null;
     },
     create(roomId: string, jobId: string, content: string) { return post(roomId, { action: "create", jobId, content }); },
-    step(roomId: string, jobId: string) { return post(roomId, { action: "step", jobId }); },
+    step(roomId: string, jobId: string, ordinal: number, uncertaintyVersion: number) { return post(roomId, { action: "step", jobId, ordinal, uncertaintyVersion }); },
     finalize(roomId: string, jobId: string) { return post(roomId, { action: "finalize", jobId }); },
     resolve(roomId: string, jobId: string, ordinal: number, choice: "retry" | "skip", uncertaintyVersion: number) {
       return post(roomId, { action: "resolve", jobId, ordinal, choice, uncertaintyVersion });

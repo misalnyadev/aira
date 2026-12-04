@@ -8,9 +8,13 @@ function fixture(states = ['waiting', 'waiting']) {
     turns: states.map((status, ordinal) => ({ ordinal, characterId: `c${ordinal}`, status, failureReason: null, uncertaintyVersion: 0 })) };
   const client = {
     status: async () => structuredClone(queue),
-    step: async () => {
+    step: async (roomId, jobId, ordinal, uncertaintyVersion) => {
       steps++;
       const turn = queue.turns.find((t) => t.status === 'waiting');
+      assert.equal(roomId, 'r');
+      assert.equal(jobId, 'j');
+      assert.equal(ordinal, turn.ordinal);
+      assert.equal(uncertaintyVersion, turn.uncertaintyVersion);
       turn.status = 'succeeded';
       if (queue.turns.every((t) => ['succeeded', 'failed', 'skipped'].includes(t.status))) queue.status = 'completed';
       return { result: { kind: 'succeeded' } };

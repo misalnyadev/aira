@@ -106,16 +106,19 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1", [roomId])).rows[0].n, 1);
     const started = new Promise((resolve) => { markCalled = resolve; });
     holdNext = true;
-    const first = http('POST', { action: 'step', jobId });
+    const first = http('POST', { action: 'step', jobId, ordinal: 0, uncertaintyVersion: 0 });
     let timer;
     try { await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('mock provider not reached')), 20000); })]); }
     finally { clearTimeout(timer); }
     assert.equal((await http('GET')).json.queue.turns[0].status, 'running');
-    assert.equal((await http('POST', { action: 'step', jobId })).json.result.kind, 'running');
+    assert.equal((await http('POST', { action: 'step', jobId, ordinal: 0, uncertaintyVersion: 0 })).json.result.kind, 'running');
     assert.equal(providerCalls, 1);
     heldResponse(); heldResponse = undefined;
     assert.equal((await first).json.result.kind, 'succeeded');
-    assert.equal((await http('POST', { action: 'step', jobId })).json.result.kind, 'succeeded');
+    assert.equal((await http('POST', { action: 'step', jobId })).status, 400);
+    assert.equal((await http('POST', { action: 'step', jobId, ordinal: 0, uncertaintyVersion: 0 })).json.result.kind, 'stale');
+    assert.equal(providerCalls, 1);
+    assert.equal((await http('POST', { action: 'step', jobId, ordinal: 1, uncertaintyVersion: 0 })).json.result.kind, 'succeeded');
     assert.equal(providerCalls, 2);
     assert.match(JSON.stringify(providerBodies[1].messages), /Jawaban contoh nomor 1/);
     assert.match(JSON.stringify(providerBodies[1].messages), /dokumen contoh/);
@@ -139,7 +142,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(providerCalls, 2);
     assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'skip', uncertaintyVersion: uncertain.uncertaintyVersion })).json.changed, true);
     assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'retry', uncertaintyVersion: uncertain.uncertaintyVersion })).json.changed, false);
-    assert.equal((await http('POST', { action: 'step', jobId: recoveryId })).json.result.kind, 'succeeded');
+    assert.equal((await http('POST', { action: 'step', jobId: recoveryId, ordinal: 1, uncertaintyVersion: 0 })).json.result.kind, 'succeeded');
     assert.equal(providerCalls, 3);
     assert.match(JSON.stringify(providerBodies[2].messages), /Isi file/);
     assert.match(JSON.stringify(providerBodies[2].messages), /dokumen contoh/);
@@ -161,11 +164,11 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     // the next queued turn fails safely without a second provider call.
     const imageJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: imageJob, content: '@all lihat', imageUrl: `/api/attachments/${ownedImageId}` })).status, 200);
-    assert.equal((await http('POST', { action: 'step', jobId: imageJob })).json.result.kind, 'succeeded');
+    assert.equal((await http('POST', { action: 'step', jobId: imageJob, ordinal: 0, uncertaintyVersion: 0 })).json.result.kind, 'succeeded');
     assert.equal(providerCalls, 4);
     assert.ok(JSON.stringify(providerBodies[3].messages).includes(`data:image/png;base64,${imageData}`));
     await db.query('DELETE FROM attachments WHERE id=$1', [ownedImageId]);
-    const missingImage = await http('POST', { action: 'step', jobId: imageJob });
+    const missingImage = await http('POST', { action: 'step', jobId: imageJob, ordinal: 1, uncertaintyVersion: 0 });
     assert.equal(missingImage.json.result.kind, 'failed');
     assert.equal(missingImage.json.result.reason, 'image_unavailable');
     assert.equal(providerCalls, 4);
@@ -264,6 +267,19 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.deepEqual((await client.status(roomId, raceJob)).turns.map((turn) => turn.status), ['succeeded', 'succeeded']);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [raceJob])).rows[0].n, 2);
     assert.equal((await client.finalize(roomId, raceJob)).result.kind, 'finalized');
+
+    // A request observed before an uncertain/retry cycle must not claim that retry.
+    const retryJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: retryJob, content: '@Sherly coba' })).status, 200);
+    await db.query("UPDATE collaboration_turns SET status='running',claim_id=$2,lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [retryJob, randomUUID()]);
+    const retryStatus = await client.status(roomId, retryJob);
+    assert.equal(retryStatus.turns[0].status, 'uncertain');
+    assert.equal((await client.resolve(roomId, retryJob, 0, 'retry', retryStatus.turns[0].uncertaintyVersion)).changed, true);
+    assert.equal((await client.step(roomId, retryJob, 0, 0)).result.kind, 'stale');
+    assert.equal(providerCalls, 9);
+    assert.equal((await client.step(roomId, retryJob, 0, 1)).result.kind, 'succeeded');
+    assert.equal(providerCalls, 10);
+    assert.equal((await client.finalize(roomId, retryJob)).result.kind, 'finalized');
   } finally {
     if (heldResponse) heldResponse();
     await new Promise((resolve) => mock.close(resolve));

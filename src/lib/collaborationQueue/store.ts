@@ -75,20 +75,21 @@ async function lockJob(client: QueueClient, jobId: string, userId: string) {
 }
 
 /** Claims only the first unfinished turn; a timed-out claim is never automatically retried. */
-export async function claimNextTurn(client: QueueClient, jobId: string, userId: string, leaseSeconds = 120) {
+export async function claimNextTurn(client: QueueClient, jobId: string, userId: string, leaseSeconds = 120, expected?: { ordinal: number; uncertaintyVersion: number }) {
   if (!Number.isInteger(leaseSeconds) || leaseSeconds < 90 || leaseSeconds > 600) throw new Error("Invalid lease");
   return inTransaction(client, async () => {
     const job = await lockJob(client, jobId, userId);
     if (job.status === "completed") return { kind: "done" as const };
     await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL, uncertainty_version=uncertainty_version+1
       WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
-    const turns = await client.query(`SELECT ordinal, character_id, status FROM collaboration_turns WHERE job_id=$1
+    const turns = await client.query(`SELECT ordinal, character_id, status, uncertainty_version FROM collaboration_turns WHERE job_id=$1
       AND status NOT IN ('succeeded','failed','skipped') ORDER BY ordinal LIMIT 1`, [jobId]);
     if (!turns.rows.length) {
       await client.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [jobId]);
       return { kind: "done" as const };
     }
     const turn = turns.rows[0];
+    if (expected && (turn.ordinal !== expected.ordinal || turn.uncertainty_version !== expected.uncertaintyVersion)) return { kind: "stale" as const };
     if (turn.status !== "waiting") return { kind: turn.status as "running" | "uncertain", ordinal: turn.ordinal as number };
     const claimId = randomUUID();
     await client.query(`UPDATE collaboration_turns SET status='running',claim_id=$3,lease_until=clock_timestamp()+($4 * interval '1 second') WHERE job_id=$1 AND ordinal=$2`, [jobId, turn.ordinal, claimId, leaseSeconds]);

@@ -162,3 +162,23 @@ test('raw error messages cannot become persisted failure reasons', async () => {
     assert.equal((await readQueueStatus(db, input.id, input.userId)).turns[0].status, 'running');
   } finally { await db.close(); }
 });
+
+
+test('a stale step cannot claim the next turn or a newer retry attempt', async () => {
+  const { db, input } = await setup();
+  try {
+    await createQueue(db, input);
+    const first = await claimNextTurn(db, input.id, input.userId, 120, { ordinal: 0, uncertaintyVersion: 0 });
+    assert.equal(first.kind, 'claimed');
+    assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: first.claimId, outcome: { kind: 'failed' } }), true);
+    assert.equal((await claimNextTurn(db, input.id, input.userId, 120, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'stale');
+    let second = await claimNextTurn(db, input.id, input.userId, 120, { ordinal: 1, uncertaintyVersion: 0 });
+    assert.equal(second.kind, 'claimed');
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=1", [input.id]);
+    assert.equal((await claimNextTurn(db, input.id, input.userId, 120, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'stale');
+    assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 1, 'retry', 1), true);
+    assert.equal((await claimNextTurn(db, input.id, input.userId, 120, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'stale');
+    second = await claimNextTurn(db, input.id, input.userId, 120, { ordinal: 1, uncertaintyVersion: 1 });
+    assert.equal(second.kind, 'claimed');
+  } finally { await db.close(); }
+});

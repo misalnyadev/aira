@@ -25,8 +25,9 @@ type Dependencies = {
 };
 
 /** One explicit request processes at most one talent; never schedules a retry. */
-export async function processQueuedTurn(jobId: string, userId: string, deps: Dependencies) {
-  const claim = await deps.withClient((client) => claimNextTurn(client, jobId, userId));
+export async function processQueuedTurn(jobId: string, userId: string, deps: Dependencies, expected: { ordinal: number; uncertaintyVersion: number }) {
+  if (!expected || !Number.isSafeInteger(expected.ordinal) || expected.ordinal < 0 || !Number.isSafeInteger(expected.uncertaintyVersion) || expected.uncertaintyVersion < 0) throw new Error("Invalid expected turn");
+  const claim = await deps.withClient((client) => claimNextTurn(client, jobId, userId, 120, expected));
   if (claim.kind !== "claimed") return claim;
   const key = { jobId, userId, ordinal: claim.ordinal, claimId: claim.claimId };
   const context = await deps.withClient((client) => readClaimContext(client, key));
