@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { LegacyGatePanel } from "./legacy-gate-panel";
 import { compressImageFile } from "@/lib/compressImage";
 import { runLocalQueue } from "@/lib/collaborationQueue/localRunner";
 import { LocalQueueClientError, localQueueClient, type LocalQueueStatus } from "@/lib/collaborationQueue/localClient";
@@ -200,6 +201,7 @@ export function LocalQueuePanel() {
         {lastJobId && <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" disabled={busy} onClick={() => inspect(roomId, lastJobId)}>Periksa ID terakhir</button>}
       </div>
       <p role="status">{notice}</p>
+      {roomId && <LegacyGatePanel key={roomId} roomId={roomId} />}
       {queue && <section className="space-y-2 rounded border p-3" aria-label="Status antrean">
         <p>Antrean: {queue.status === "active" ? "aktif" : "selesai"}</p>
         <ol className="list-inside list-decimal">
