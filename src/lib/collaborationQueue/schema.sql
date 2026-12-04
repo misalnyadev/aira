@@ -14,7 +14,14 @@ CREATE TABLE collaboration_legacy_writers (
   room_id uuid PRIMARY KEY REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
   gate_id uuid NOT NULL UNIQUE,
   token uuid NOT NULL UNIQUE,
+  source_message_id uuid UNIQUE REFERENCES brainstorm_messages(id) ON DELETE SET NULL,
   created_at timestamptz NOT NULL DEFAULT now()
+);
+-- Experimental original participant snapshot, tied to the live writer gate.
+CREATE TABLE collaboration_legacy_participants (
+  room_id uuid NOT NULL REFERENCES collaboration_legacy_writers(room_id) ON DELETE CASCADE,
+  character_id uuid NOT NULL,
+  PRIMARY KEY (room_id, character_id)
 );
 -- Snapshot the room participants, not private memory contents.
 CREATE TABLE collaboration_job_participants (

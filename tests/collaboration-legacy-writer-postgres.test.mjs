@@ -175,29 +175,32 @@ test('prototype gate serializes legacy writers with queued creation across conne
 
     // Actual message/continuity persistence functions use one dedicated connection.
     const { saveFencedLegacyUser, saveFencedLegacyReply, finalizeFencedLegacy } = await import('../src/lib/collaborationQueue/legacyFencedWrites.ts');
-    const writeRoom = randomUUID(), speaker = randomUUID(), foreignCharacter = randomUUID(), stranger = randomUUID();
+    const writeRoom = randomUUID(), speaker = randomUUID(), foreignCharacter = randomUUID(), addedCharacter = randomUUID(), stranger = randomUUID();
     await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode,title) VALUES($1,$2,'scene','write test')", [writeRoom, userId]);
-    await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'speaker',true),($3,$2,'disabled',false),($4,$5,'foreign',true)", [speaker, userId, disabledChar, foreignCharacter, stranger]);
-    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2),($1,$3),($1,$4)', [writeRoom, speaker, disabledChar, foreignCharacter]);
+    await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'speaker',true),($3,$2,'disabled',false),($4,$5,'foreign',true),($6,$2,'added',true)", [speaker, userId, disabledChar, foreignCharacter, stranger, addedCharacter]);
+    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2),($1,$3)', [writeRoom, speaker, disabledChar]);
     const writeGate = await acquireLegacyWriter(legacy, writeRoom, userId);
     assert.equal(writeGate.kind, 'acquired');
     const source = await saveFencedLegacyUser(legacy, writeRoom, userId, writeGate.token, { content: 'user dummy', imageUrl: null, attachmentName: 'ref.txt', attachmentText: 'isi dummy' });
     assert.equal(source.kind, 'written');
     assert.equal(source.value.attachmentName, 'ref.txt');
+    assert.equal((await admin.query('SELECT source_message_id FROM collaboration_legacy_writers WHERE room_id=$1', [writeRoom])).rows[0].source_message_id, source.value.id);
+    assert.deepEqual((await admin.query('SELECT character_id FROM collaboration_legacy_participants WHERE room_id=$1 ORDER BY character_id', [writeRoom])).rows.map(row => row.character_id), [speaker, disabledChar].sort());
+    await assert.rejects(saveFencedLegacyUser(legacy, writeRoom, userId, writeGate.token, { content: 'duplicate', imageUrl: null, attachmentName: null, attachmentText: null }), /already saved/);
+    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2),($1,$3)', [writeRoom, foreignCharacter, addedCharacter]);
     const time = new Date('2025-01-01T00:00:00Z');
     await admin.query("ALTER TABLE brainstorm_messages ADD CONSTRAINT fail_test_bubble CHECK (content <> 'invalid bubble')");
     await assert.rejects(saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'first bubble', emotion: null, createdAt: time }, { content: 'invalid bubble', emotion: null, createdAt: time }]));
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [writeRoom])).rows[0].n, 0);
     await admin.query('ALTER TABLE brainstorm_messages DROP CONSTRAINT fail_test_bubble');
     await assert.rejects(saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, foreignCharacter, [{ content: 'foreign', emotion: null, createdAt: time }]), /Invalid room member/);
+    await assert.rejects(saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, addedCharacter, [{ content: 'added later', emotion: null, createdAt: time }]), /Invalid room member/);
     const savedReply = await saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'first bubble', emotion: null, createdAt: time }, { content: 'second bubble', emotion: 'happy', createdAt: time }]);
     assert.equal(savedReply.kind, 'written');
     assert.deepEqual(savedReply.value.map(row => [row.characterId, row.content]), [[speaker, 'first bubble'], [speaker, 'second bubble']]);
-    const writeMemory = { ...memoryInput, roomId: writeRoom, sourceMessageId: source.value.id, participants: [{ characterId: speaker, memoryEnabled: false }, { characterId: disabledChar, memoryEnabled: true }], replies: savedReply.value.map(row => ({ characterId: row.characterId, characterName: 'Talent', content: row.content })) };
+    const writeMemory = { ...memoryInput, roomId: writeRoom, sourceMessageId: source.value.id, participants: [{ characterId: foreignCharacter, memoryEnabled: true }, { characterId: addedCharacter, memoryEnabled: true }], replies: savedReply.value.map(row => ({ characterId: row.characterId, characterName: 'Talent', content: row.content })) };
     await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, roomId: randomUUID() }), /scope/);
     await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, sourceMessageId: sourceId }), /source/);
-    await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, participants: [{ characterId: foreignCharacter, memoryEnabled: true }] }), /participants/);
-    await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, participants: [{ characterId: speaker, memoryEnabled: true }, { characterId: speaker, memoryEnabled: true }] }), /participants/);
     const updatedBefore = (await admin.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [writeRoom])).rows[0].updated_at;
     await admin.query("ALTER TABLE character_continuity_memories ADD CONSTRAINT force_write_failure CHECK (title <> 'Demo') NOT VALID");
     await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory));
@@ -236,10 +239,23 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal((await finalizePending).kind, 'written');
     assert.equal((await admin.query('SELECT memory_enabled FROM characters WHERE id=$1', [speaker])).rows[0].memory_enabled, false);
     assert.equal(await revokeLegacyWriter(queued, writeRoom, userId, writeGate.gateId, true), true);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_participants WHERE room_id=$1', [writeRoom])).rows[0].n, 0);
     assert.equal((await saveFencedLegacyUser(legacy, writeRoom, userId, writeGate.token, { content: 'stale', imageUrl: null, attachmentName: null, attachmentText: null })).kind, 'stale');
     assert.equal((await saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'stale reply', emotion: null, createdAt: time }])).kind, 'stale');
     assert.equal((await finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory)).kind, 'stale');
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [writeRoom])).rows[0].n, 3);
+
+    // Snapshot failure rolls back the source message and gate linkage too.
+    const failedRoom = randomUUID(), failedMember = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [failedRoom, userId]);
+    await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'failed member',false)", [failedMember, userId]);
+    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [failedRoom, failedMember]);
+    const failedGate = await acquireLegacyWriter(legacy, failedRoom, userId);
+    await admin.query(`ALTER TABLE collaboration_legacy_participants ADD CONSTRAINT fail_snapshot CHECK (character_id <> '${failedMember}'::uuid) NOT VALID`);
+    await assert.rejects(saveFencedLegacyUser(legacy, failedRoom, userId, failedGate.token, { content: 'rollback source', imageUrl: null, attachmentName: null, attachmentText: null }));
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [failedRoom])).rows[0].n, 0);
+    assert.equal((await admin.query('SELECT source_message_id FROM collaboration_legacy_writers WHERE room_id=$1', [failedRoom])).rows[0].source_message_id, null);
+    await admin.query('ALTER TABLE collaboration_legacy_participants DROP CONSTRAINT fail_snapshot');
 
     const input = { id: jobId, roomId, userId, content: 'queue dummy', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] };
     await assert.rejects(acquireLegacyWriter(legacy, roomId, randomUUID()), /Room not found/);

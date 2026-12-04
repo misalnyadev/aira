@@ -173,3 +173,9 @@ Ini **belum dipakai route chat lama**: pemanggil masih harus memvalidasi lampira
 Fungsi eksperimen kini memeriksa talent sebagai anggota ruang milik pengguna sebelum menyimpan bubble. Finalisasi menolak sumber pesan dari ruang lain, peserta duplikat atau karakter yang bukan anggota milik pengguna, lalu membaca dan mengunci toggle ingatan terbaru hingga penyimpanan selesai. Tes PostgreSQL lokal memakai nilai input toggle yang sengaja berbeda dari database dan menahan insert untuk memastikan perubahan toggle bersamaan menunggu transaksi finalisasi.
 
 Validasi keanggotaan saat ini **bukan bukti snapshot peserta/jawaban asli suatu giliran**; lampiran dan isi snapshot tetap tanggung jawab pemanggil. Penghapusan/ubah anggota bersamaan, seluruh writer lain, route chat lama, provider, migrasi dan rollout belum terintegrasi atau dibuktikan. Tidak ada perubahan pada alur production atau perbaikan timeout.
+
+### Snapshot peserta untuk penulis legacy eksperimental
+
+Saat fungsi eksperimen menyimpan pesan pengguna, transaksi yang sama mengikat ID pesan ke gate dan mengambil snapshot anggota yang dimiliki pengguna. Finalisasi memakai snapshot tersimpan, bukan daftar peserta dari pemanggil; anggota baru tidak memperoleh continuity dan tidak bisa menulis bubble untuk giliran itu. Toggle ingatan masih diperiksa saat finalisasi. Pencabutan/pelepasan gate menghapus snapshot gate, bukan pesan atau continuity yang sudah tersimpan.
+
+Tes PostgreSQL lokal memeriksa sumber ganda, snapshot dan rollback atomik, anggota baru/asing, daftar peserta palsu, toggle terkini, sumber ruang lain dan cleanup. Tes installer dan HTTP lokal juga lulus. Ini belum membuktikan bahwa teks/jawaban yang diberikan saat finalisasi berasal dari bubble yang tersimpan; penghapusan riwayat dan perubahan keanggotaan bersamaan masih memerlukan protokol. Schema uji berubah dan database uji lama harus dibuat ulang. Tidak ada migrasi atau integrasi production; pilihan mode live belum diaktifkan.
