@@ -121,6 +121,13 @@ Tes multi-koneksi PostgreSQL lokal memeriksa tabrakan klaim gate dengan pembuata
 
 ### Prototipe pemulihan gate penulis lama
 
-Pembaruan atas keterangan sebelumnya: tersedia primitif pemulihan **eksperimen**, belum ada endpoint atau tombol. Pemilik ruang dapat membaca ID gate dan waktu pembuatan tanpa menerima token penulis. Pemanggil harus meminta konfirmasi eksplisit bahwa provider mungkin masih berjalan, lalu mencabut hanya ID gate yang diperiksa. Keputusan ganda atau dari gate lama tidak membatalkan gate baru. Transaksi tulis berpagar yang sudah memegang kunci diselesaikan sebelum pencabutan; setelahnya token lama tidak dapat menulis lagi. Riwayat tidak dihapus dan tidak ada panggilan provider atau retry otomatis.
+Pembaruan atas keterangan sebelumnya: tersedia primitif pemulihan **eksperimen**; endpoint uji lokal dijelaskan di bawah, belum ada tombol. Pemilik ruang dapat membaca ID gate dan waktu pembuatan tanpa menerima token penulis. Pemanggil harus meminta konfirmasi eksplisit bahwa provider mungkin masih berjalan, lalu mencabut hanya ID gate yang diperiksa. Keputusan ganda atau dari gate lama tidak membatalkan gate baru. Transaksi tulis berpagar yang sudah memegang kunci diselesaikan sebelum pencabutan; setelahnya token lama tidak dapat menulis lagi. Riwayat tidak dihapus dan tidak ada panggilan provider atau retry otomatis.
 
 Pencabutan **tidak membatalkan panggilan provider, tidak memastikan hasil/billing, dan tidak membuktikan proses lama sudah berhenti**. Karena itu peringatan, otorisasi, pemeriksaan riwayat dan alur keputusan pemulihan nyata masih harus dirancang dan diuji sebelum integrasi. Jalur lama belum memakai fence, sehingga primitif ini tidak melindungi jalur lama yang sebenarnya. Tes PostgreSQL lokal memeriksa kepemilikan, konfirmasi, pencabutan bersamaan, penolakan gate usang dan urutan terhadap transaksi yang masih berjalan. Schema uji berubah; perlu database uji baru, belum ada migrasi production.
+
+
+### API pemulihan gate khusus uji lokal
+
+Endpoint `GET/POST /api/brainstorm/[id]/legacy-writer` hanya aktif dengan guard API antrean lokal yang sama; production dan preview tidak dapat mengaktifkannya. Pemilik dapat memeriksa ID dan waktu gate tanpa menerima token. POST membutuhkan origin yang sama, ID gate yang diperiksa, dan `confirmProviderMayStillRun: true`; gate yang berubah atau hilang menghasilkan 409. Respons menyertakan peringatan risiko provider, tanpa retry atau panggilan provider otomatis. Endpoint belum terhubung ke panel, dan tidak melindungi jalur chat lama yang belum memakai fence.
+
+Tes HTTP menggunakan akun dan provider tiruan di database lokal memeriksa otorisasi, origin, validasi konfirmasi, ID usang, status tanpa token dan tidak adanya panggilan provider. Ini bukan bukti keamanan atau pengujian production; peringatan dan konfirmasi yang layak bagi pengguna nyata masih perlu dirancang sebelum integrasi.
