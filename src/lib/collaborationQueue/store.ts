@@ -33,25 +33,42 @@ async function inTransaction<T>(client: QueueClient, run: () => Promise<T>): Pro
   }
 }
 
+function queuePayloadHash(input: Input) {
+  return createHash("sha256").update(JSON.stringify([
+    input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText,
+    input.resolveMentionsInTransaction ? "mentions-v1" : input.characterIds,
+  ])).digest("hex");
+}
+
+async function existingQueue(client: QueueClient, input: Input, fingerprint: string) {
+  const result = await client.query("SELECT id, room_id, user_message_id, payload_hash FROM collaboration_jobs WHERE id=$1", [input.id]);
+  if (!result.rows.length) return null;
+  const job = result.rows[0];
+  if (job.room_id !== input.roomId || job.payload_hash !== fingerprint) throw new Error("Request ID conflict");
+  return { jobId: job.id as string, userMessageId: job.user_message_id as string, existing: true };
+}
+
+/** Check a replay without creating anything; callers must still use createQueue for new jobs. */
+export async function findQueueReplay(client: QueueClient, input: Input) {
+  return inTransaction(client, async () => {
+    const room = await client.query("SELECT id FROM brainstorm_rooms WHERE id=$1 AND user_id=$2 AND mode IN ('brainstorm','scene') FOR UPDATE", [input.roomId, input.userId]);
+    if (!room.rows.length) throw new Error("Room not found");
+    return existingQueue(client, input, queuePayloadHash(input));
+  });
+}
+
 /** Caller validates content and attachments; selection can be resolved inside the room lock. */
 export async function createQueue(client: QueueClient, input: Input) {
   if ((input.resolveMentionsInTransaction && input.characterIds.length) || input.characterIds.length > 5 || new Set(input.characterIds).size !== input.characterIds.length) {
     throw new Error("Invalid selected participants");
   }
-  const fingerprint = createHash("sha256").update(JSON.stringify([
-    input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText,
-    input.resolveMentionsInTransaction ? "mentions-v1" : input.characterIds,
-  ])).digest("hex");
+  const fingerprint = queuePayloadHash(input);
   return inTransaction(client, async () => {
     // Serializes duplicate submissions and jobs within this room.
     const room = await client.query("SELECT id, mode FROM brainstorm_rooms WHERE id=$1 AND user_id=$2 AND mode IN ('brainstorm','scene') FOR UPDATE", [input.roomId, input.userId]);
     if (!room.rows.length) throw new Error("Room not found");
-    const existing = await client.query("SELECT id, room_id, user_message_id, payload_hash FROM collaboration_jobs WHERE id=$1", [input.id]);
-    if (existing.rows.length) {
-      const job = existing.rows[0];
-      if (job.room_id !== input.roomId || job.payload_hash !== fingerprint) throw new Error("Request ID conflict");
-      return { jobId: job.id as string, userMessageId: job.user_message_id as string, existing: true };
-    }
+    const existing = await existingQueue(client, input, fingerprint);
+    if (existing) return existing;
     const writer = await client.query("SELECT 1 FROM collaboration_legacy_writers WHERE room_id=$1", [input.roomId]);
     if (writer.rows.length) throw new Error("Room has a legacy writer");
     const active = await client.query("SELECT id FROM collaboration_jobs WHERE room_id=$1 AND (status='active' OR continuity_finalized_at IS NULL)", [input.roomId]);

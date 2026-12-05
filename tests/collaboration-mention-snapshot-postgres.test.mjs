@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
-import { createQueue } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, findQueueReplay } from '../src/lib/collaborationQueue/store.ts';
 
 const url = process.env.COLLABORATION_QUEUE_LOCAL_PG;
 if (url) {
@@ -33,6 +33,7 @@ test('mention selection is captured under room and character locks and replay us
     await a.query('BEGIN');
     await a.query("UPDATE characters SET name='Novi' WHERE id=$1", [first]);
     const pid = (await b.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    assert.equal(await findQueueReplay(b, input), null);
     const pending = createQueue(b, input);
     try {
       let blocked = false;
@@ -47,6 +48,11 @@ test('mention selection is captured under room and character locks and replay us
     assert.deepEqual((await admin.query('SELECT character_id FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal', [job])).rows.map(r => r.character_id), [second, first]);
     await admin.query("UPDATE characters SET name='Sherly' WHERE id=$1", [first]);
     assert.equal((await createQueue(a, input)).existing, true);
+    const replay = await findQueueReplay(a, input);
+    assert.equal(replay.existing, true);
+    assert.equal(replay.userMessageId, created.userMessageId);
+    await assert.rejects(findQueueReplay(a, { ...input, userId: randomUUID() }), /Room not found/);
+    await assert.rejects(findQueueReplay(a, { ...input, content: 'berbeda' }), /Request ID conflict/);
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [room])).rows[0].n, 1);
     await assert.rejects(createQueue(a, { ...input, content: '@all' }), /Request ID conflict/);
     // In the opposite order, a rename waits for the snapshot transaction and

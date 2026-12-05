@@ -7,7 +7,7 @@ import { getSupportedDocumentMimeType, MAX_DOCUMENT_TEXT_CHARS, sanitizeAttachme
 import { buildMemoryExtrasForTurn, generateBubbles, loadUserChatSettings, pickProviderCandidates } from "@/lib/chatEngine";
 import { buildTeamMemoryContext } from "@/lib/teamMemory";
 import { readImageAsBase64 } from "@/lib/uploads";
-import { createQueue, findActiveQueue, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity, type QueueClient } from "@/lib/collaborationQueue/store";
+import { createQueue, findQueueReplay, findActiveQueue, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity, type QueueClient } from "@/lib/collaborationQueue/store";
 import { processQueuedTurn } from "@/lib/collaborationQueue/worker";
 import { localQueueApiEnabled, localQueueSameOrigin } from "@/lib/collaborationQueue/localGate";
 
@@ -81,8 +81,20 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       const attachmentName = attachmentText && typeof body.attachmentName === "string" ? sanitizeAttachmentFileName(body.attachmentName) : null;
       if (attachmentText && (!attachmentName || !getSupportedDocumentMimeType(attachmentName))) return NextResponse.json({ error: "Jenis file lampiran tidak didukung." }, { status: 400 });
       if (!content && !imageUrl && !attachmentText) return NextResponse.json({ error: "Pesan tidak boleh kosong." }, { status: 400 });
-      if (imageUrl && !await readImageAsBase64(imageUrl, user.id)) return NextResponse.json({ error: "Gambar tidak dapat dibaca atau tidak diizinkan." }, { status: 400 });
-      const created = await withClient((client) => createQueue(client, { id, roomId, userId: user.id, content, imageUrl, attachmentName, attachmentText: attachmentText || null, characterIds: [], resolveMentionsInTransaction: true }));
+      const input = { id, roomId, userId: user.id, content, imageUrl, attachmentName, attachmentText: attachmentText || null, characterIds: [], resolveMentionsInTransaction: true };
+      if (imageUrl) {
+        // An exact committed replay needs no media read. A new job still must
+        // validate ownership/access before insertion; never hold a room lock over R2.
+        const replay = await withClient((client) => findQueueReplay(client, input));
+        if (replay) return NextResponse.json({ created: replay });
+        if (!await readImageAsBase64(imageUrl, user.id)) {
+          // Another request might have committed while validation was in flight.
+          const lateReplay = await withClient((client) => findQueueReplay(client, input));
+          if (lateReplay) return NextResponse.json({ created: lateReplay });
+          return NextResponse.json({ error: "Gambar tidak dapat dibaca atau tidak diizinkan. Jika permintaan lain masih berjalan, periksa status sebelum mengulang." }, { status: 400 });
+        }
+      }
+      const created = await withClient((client) => createQueue(client, input));
       return NextResponse.json({ created });
     }
     if (body.action !== "step" && body.action !== "resolve" && body.action !== "finalize") return NextResponse.json({ error: "Aksi tidak valid." }, { status: 400 });

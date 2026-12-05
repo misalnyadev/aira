@@ -153,6 +153,29 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all', imageUrl: `/api/attachments/${foreignImageId}` })).status, 400);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
 
+    // Once committed, a replay survives removal of the source image, while
+    // changed payloads and new requests never bypass the image ownership check.
+    const imageRoom = randomUUID(), replayImageJob = randomUUID(), replayImageId = randomUUID(), replayImage = `/api/attachments/${replayImageId}`;
+    await db.query("INSERT INTO attachments(id,user_id,mime_type,data,bytes) VALUES($1,$2,'image/png',$3,$4)", [replayImageId, userId, imageData, Buffer.from(imageData, 'base64').length]);
+    await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [imageRoom, userId]);
+    await db.query('INSERT INTO brainstorm_room_members(id,room_id,character_id) VALUES($1,$2,$3)', [randomUUID(), imageRoom, ids[0]]);
+    const imageBase = `${origin}/api/brainstorm/${imageRoom}/queue`;
+    const imageBody = { action: 'create', jobId: replayImageJob, content: '@Sherly lihat', imageUrl: replayImage };
+    const imageCreated = await http('POST', imageBody, auth, imageBase);
+    assert.equal(imageCreated.status, 200);
+    assert.equal(imageCreated.json.created.existing, false);
+    await db.query('DELETE FROM attachments WHERE id=$1', [replayImageId]);
+    const imageReplay = await http('POST', imageBody, auth, imageBase);
+    assert.equal(imageReplay.status, 200);
+    assert.equal(imageReplay.json.created.existing, true);
+    assert.equal(imageReplay.json.created.userMessageId, imageCreated.json.created.userMessageId);
+    assert.equal((await http('POST', { ...imageBody, content: 'berbeda' }, auth, imageBase)).status, 409);
+    assert.equal((await http('POST', { ...imageBody, jobId: randomUUID() }, auth, imageBase)).status, 400);
+    assert.equal((await http('POST', imageBody, `aisherly_session=${otherToken}`, imageBase)).status, 404);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [imageRoom])).rows[0].n, 1);
+    assert.equal(providerCalls, 0);
+    await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [imageRoom]);
+
     // Replaying the same HTTP request after a rename must retain its original
     // mention snapshot instead of resolving a different set or creating again.
     const mentionRoom = randomUUID(), mentionJob = randomUUID();
