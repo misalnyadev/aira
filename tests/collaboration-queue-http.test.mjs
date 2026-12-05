@@ -86,8 +86,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
 
     // The separate local creation adapter validates owner, origin, ordering and lock contention.
     const createRoomUrl = `${origin}/api/brainstorm/local-create`;
-    const createBody = { requestId: randomUUID(), mode: 'brainstorm', title: '  Ruang dummy  ', characterIds: [ids[1], ids[0]], sceneCanonical: true };
-    const recoveryUrl = `${createRoomUrl}?requestId=${createBody.requestId}`;
+    const createBody = { expectedUserId: userId, requestId: randomUUID(), mode: 'brainstorm', title: '  Ruang dummy  ', characterIds: [ids[1], ids[0]], sceneCanonical: true };
+    const recoveryUrl = `${createRoomUrl}?requestId=${createBody.requestId}&expectedUserId=${userId}`;
     assert.equal((await http('GET', null, null, recoveryUrl)).status, 404);
     assert.equal((await http('GET', null, auth, createRoomUrl)).status, 400);
     assert.equal((await http('GET', null, auth, `${recoveryUrl}&requestId=${createBody.requestId}`)).status, 400);
@@ -95,7 +95,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', createBody, null, createRoomUrl)).status, 404);
     assert.equal((await http('POST', { ...createBody, requestId: undefined }, auth, createRoomUrl)).status, 400);
     assert.equal((await http('POST', createBody, auth, createRoomUrl, 'http://evil.example')).status, 403);
-    assert.equal((await http('POST', createBody, `aisherly_session=${otherToken}`, createRoomUrl)).status, 404);
+    assert.equal((await http('POST', createBody, `aisherly_session=${otherToken}`, createRoomUrl)).status, 409);
+    assert.equal((await http('POST', { ...createBody, expectedUserId: otherUserId }, `aisherly_session=${otherToken}`, createRoomUrl)).status, 404);
     assert.equal((await http('POST', { ...createBody, characterIds: [ids[0]] }, auth, createRoomUrl)).status, 400);
     assert.equal((await http('POST', { ...createBody, characterIds: [ids[0], ids[0].toUpperCase()] }, auth, createRoomUrl)).status, 400);
     assert.equal((await http('POST', { ...createBody, mode: 'meetup' }, auth, createRoomUrl)).status, 400);
@@ -113,7 +114,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     try {
       await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [inFlightRoom, userId]);
       await db.query("INSERT INTO collaboration_room_creation_requests(user_id,request_id,payload_hash,room_id) VALUES($1,$2,'dummy',$3)", [userId, inFlightId, inFlightRoom]);
-      assert.deepEqual((await http('GET', null, auth, `${createRoomUrl}?requestId=${inFlightId}`)).json, { status: 'unknown' });
+      assert.deepEqual((await http('GET', null, auth, `${createRoomUrl}?requestId=${inFlightId}&expectedUserId=${userId}`)).json, { status: 'unknown' });
     } finally { await db.query('ROLLBACK'); }
     const createdLocalRoom = await http('POST', createBody, auth, createRoomUrl);
     assert.equal(createdLocalRoom.status, 201);
@@ -121,7 +122,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     // Simulate losing the response: GET recovers only the result, never the payload.
     const recovery = await http('GET', null, auth, recoveryUrl);
     assert.deepEqual(recovery.json, { status: 'created', roomId: createdRoom });
-    assert.deepEqual((await http('GET', null, `aisherly_session=${otherToken}`, recoveryUrl)).json, { status: 'unknown' });
+    assert.equal((await http('GET', null, `aisherly_session=${otherToken}`, recoveryUrl)).status, 409);
+    assert.deepEqual((await http('GET', null, `aisherly_session=${otherToken}`, `${createRoomUrl}?requestId=${createBody.requestId}&expectedUserId=${otherUserId}`)).json, { status: 'unknown' });
     const recoveryResponse = await fetch(recoveryUrl, { headers: { cookie: auth } });
     assert.equal(recoveryResponse.headers.get('cache-control'), 'no-store');
     const replay = await http('POST', createBody, auth, createRoomUrl);
@@ -136,7 +138,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.deepEqual((await http('GET', null, auth, recoveryUrl)).json, { status: 'unavailable' });
     assert.equal((await http('POST', createBody, auth, createRoomUrl)).status, 410);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [createdRoom])).rows[0].n, 0);
-    const createdScene = await http('POST', { requestId: randomUUID(), mode: 'scene', sceneCanonical: true, characterIds: [ids[0]] }, auth, createRoomUrl);
+    const createdScene = await http('POST', { expectedUserId: userId, requestId: randomUUID(), mode: 'scene', sceneCanonical: true, characterIds: [ids[0]] }, auth, createRoomUrl);
     assert.equal(createdScene.status, 201);
     assert.deepEqual((await db.query('SELECT title,scene_canonical FROM brainstorm_rooms WHERE id=$1', [createdScene.json.roomId])).rows[0], { title: 'Adegan Baru', scene_canonical: true });
     await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [createdScene.json.roomId]);
@@ -215,10 +217,12 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
         return response;
       };
       const panel = render(React.createElement(RoomCreatePanel));
+      await screen.findByText(/Hanya karakter dummy lokal/);
+      await (await import('@testing-library/react')).waitFor(() => assert.equal(screen.getByRole('button', { name: 'Buat ruang dummy' }).disabled, false));
       fireEvent.change(screen.getByLabelText('UUID anggota uji (sesuai urutan)'), { target: { value: ids[0] } });
       fireEvent.click(screen.getByRole('button', { name: 'Buat ruang dummy' }));
       await screen.findByText(/Respons hilang/);
-      const savedId = dom.window.sessionStorage.getItem('local-room-create-request');
+      const savedId = JSON.parse(dom.window.sessionStorage.getItem('local-room-create-request')).requestId;
       assert.ok(savedId);
       assert.equal(roomPosts, 1);
       panel.unmount();

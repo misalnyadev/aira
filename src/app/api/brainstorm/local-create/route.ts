@@ -21,6 +21,8 @@ export async function POST(req: Request) {
   if (!user) return disabled();
   const body = await req.json().catch(() => null);
   if (!body || typeof body !== "object" || Array.isArray(body)) return reply({ error: "Body tidak valid." }, 400);
+  if (typeof body.expectedUserId !== "string" || !uuid.test(body.expectedUserId)) return reply({ error: "ID akun diperlukan." }, 400);
+  if (body.expectedUserId.toLowerCase() !== user.id.toLowerCase()) return reply({ error: "Akun berubah. Masuk kembali ke akun asal." }, 409);
   const mode = body.mode ?? "brainstorm";
   if ((mode !== "brainstorm" && mode !== "scene") || (body.title !== undefined && typeof body.title !== "string") ||
       (body.sceneCanonical !== undefined && typeof body.sceneCanonical !== "boolean") || typeof body.requestId !== "string" || !uuid.test(body.requestId) || !Array.isArray(body.characterIds) ||
@@ -52,7 +54,11 @@ export async function GET(req: Request) {
   if (!localQueueApiEnabled(process.env)) return disabled();
   const user = await requireUser();
   if (!user) return disabled();
-  const ids = new URL(req.url).searchParams.getAll("requestId");
+  const params = new URL(req.url).searchParams;
+  const expected = params.getAll("expectedUserId");
+  if (expected.length !== 1 || !uuid.test(expected[0])) return reply({ error: "ID akun diperlukan." }, 400);
+  if (expected[0].toLowerCase() !== user.id.toLowerCase()) return reply({ error: "Akun berubah. Masuk kembali ke akun asal." }, 409);
+  const ids = params.getAll("requestId");
   if (ids.length !== 1 || !uuid.test(ids[0])) return reply({ error: "ID permintaan tidak valid." }, 400);
   try {
     const result = await pool.query(`SELECT r.id AS room_id FROM collaboration_room_creation_requests c
