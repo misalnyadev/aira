@@ -23,7 +23,7 @@ export async function POST(req: Request) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return reply({ error: "Body tidak valid." }, 400);
   const mode = body.mode ?? "brainstorm";
   if ((mode !== "brainstorm" && mode !== "scene") || (body.title !== undefined && typeof body.title !== "string") ||
-      (body.sceneCanonical !== undefined && typeof body.sceneCanonical !== "boolean") || !Array.isArray(body.characterIds) ||
+      (body.sceneCanonical !== undefined && typeof body.sceneCanonical !== "boolean") || typeof body.requestId !== "string" || !uuid.test(body.requestId) || !Array.isArray(body.characterIds) ||
       body.characterIds.length > MAX_COLLABORATION_MEMBERS || body.characterIds.some((id: unknown) => typeof id !== "string" || !uuid.test(id.trim()))) {
     return reply({ error: "Pilihan ruang tidak valid." }, 400);
   }
@@ -35,10 +35,12 @@ export async function POST(req: Request) {
     const raw = await pool.connect();
     try {
       const client: QueueClient = { query: (text, values) => raw.query(text, values) };
-      const result = await createRoomWithMembershipLock(client, { roomId, userId: user.id, mode, title, sceneCanonical: mode === "scene" && body.sceneCanonical === true, characterIds });
+      const result = await createRoomWithMembershipLock(client, { roomId, userId: user.id, mode, title, sceneCanonical: mode === "scene" && body.sceneCanonical === true, characterIds, requestId: body.requestId.toLowerCase() });
       if (result.kind === "busy") return reply({ error: "Keanggotaan sedang diubah. Coba lagi setelah operasi selesai." }, 409);
       if (result.kind === "character_not_found") return reply({ error: "Salah satu karakter tidak ditemukan." }, 404);
-      return reply({ roomId }, 201);
+      if (result.kind === "request_conflict") return reply({ error: "ID permintaan sudah dipakai dengan pilihan berbeda." }, 409);
+      if (result.kind === "room_deleted") return reply({ error: "Ruang dari permintaan ini sudah dihapus. Gunakan ID baru untuk membuat ruang baru." }, 410);
+      return reply({ roomId: result.roomId, existing: result.kind === "existing" }, result.kind === "existing" ? 200 : 201);
     } finally { raw.release(); }
   } catch {
     return reply({ error: "Ruang belum dapat dibuat. Periksa daftar ruang sebelum mencoba lagi." }, 500);
