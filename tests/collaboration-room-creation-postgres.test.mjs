@@ -61,6 +61,41 @@ test('room creation and character deletion coordinate with owner membership lock
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [rollbackRoom])).rows[0].n, 0);
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_room_members WHERE room_id=$1', [rollbackRoom])).rows[0].n, 0);
 
+    // Idempotent retries are scoped to owner, payload, and the original room.
+    const requestId = randomUUID(), idempotentRoom = randomUUID();
+    const idem = { ...input, roomId: idempotentRoom, requestId };
+    let resumeIdem, signalIdem;
+    const lockedIdem = new Promise(r => { signalIdem = r; });
+    const waitIdem = new Promise(r => { resumeIdem = r; });
+    const delayedIdem = { query: async (text, values) => {
+      const result = await a.query(text, values);
+      if (text.includes('pg_try_advisory_xact_lock') && result.rows[0].acquired) { signalIdem(); await waitIdem; }
+      return result;
+    } };
+    const firstIdem = createRoomWithMembershipLock(delayedIdem, idem);
+    try {
+      await lockedIdem;
+      assert.equal((await createRoomWithMembershipLock(b, { ...idem, roomId: randomUUID() })).kind, 'busy');
+    } finally { resumeIdem(); }
+    assert.equal((await firstIdem).kind, 'created');
+    assert.deepEqual(await createRoomWithMembershipLock(b, { ...idem, roomId: randomUUID() }), { kind: 'existing', roomId: idempotentRoom });
+    assert.equal((await createRoomWithMembershipLock(b, { ...idem, title: 'changed' })).kind, 'request_conflict');
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_room_creation_requests WHERE user_id=$1 AND request_id=$2', [user, requestId])).rows[0].n, 1);
+    await admin.query('DELETE FROM brainstorm_rooms WHERE id=$1', [idempotentRoom]);
+    assert.equal((await createRoomWithMembershipLock(b, { ...idem, roomId: randomUUID() })).kind, 'room_deleted');
+
+    const rollbackId = randomUUID(), rollbackIdemRoom = randomUUID();
+    const failLedger = { query: async (text, values) => {
+      const result = await a.query(text, values);
+      if (text.startsWith('INSERT INTO collaboration_room_creation_requests')) throw new Error('ledger failure');
+      return result;
+    } };
+    await assert.rejects(createRoomWithMembershipLock(failLedger, { ...input, requestId: rollbackId, roomId: rollbackIdemRoom }), /ledger failure/);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [rollbackIdemRoom])).rows[0].n, 0);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_room_creation_requests WHERE request_id=$1', [rollbackId])).rows[0].n, 0);
+    assert.equal((await createRoomWithMembershipLock(b, { ...input, requestId: rollbackId, roomId: rollbackIdemRoom })).kind, 'created');
+    await admin.query('DELETE FROM brainstorm_rooms WHERE id=$1', [rollbackIdemRoom]);
+
     // Pause after taking the owner lock, proving each conflicting operation returns busy.
     const pauseAfterLock = (client) => {
       let resume, signal;

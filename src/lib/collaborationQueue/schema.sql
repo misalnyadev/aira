@@ -9,6 +9,15 @@ CREATE TABLE collaboration_jobs (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX collaboration_jobs_one_active_room ON collaboration_jobs(room_id) WHERE status = 'active' OR continuity_finalized_at IS NULL;
+-- Local prototype idempotency: tombstone survives room deletion to prevent recreation.
+-- User lifecycle/retention is deliberately not a production migration.
+CREATE TABLE collaboration_room_creation_requests (
+  user_id uuid NOT NULL,
+  request_id uuid NOT NULL,
+  payload_hash text NOT NULL,
+  room_id uuid REFERENCES brainstorm_rooms(id) ON DELETE SET NULL,
+  PRIMARY KEY (user_id, request_id)
+);
 -- Experimental bridge: legacy writes require a token; never auto-expire it.
 CREATE TABLE collaboration_legacy_writers (
   room_id uuid PRIMARY KEY REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,

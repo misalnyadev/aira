@@ -86,8 +86,9 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
 
     // The separate local creation adapter validates owner, origin, ordering and lock contention.
     const createRoomUrl = `${origin}/api/brainstorm/local-create`;
-    const createBody = { mode: 'brainstorm', title: '  Ruang dummy  ', characterIds: [ids[1], ids[0]], sceneCanonical: true };
+    const createBody = { requestId: randomUUID(), mode: 'brainstorm', title: '  Ruang dummy  ', characterIds: [ids[1], ids[0]], sceneCanonical: true };
     assert.equal((await http('POST', createBody, null, createRoomUrl)).status, 404);
+    assert.equal((await http('POST', { ...createBody, requestId: undefined }, auth, createRoomUrl)).status, 400);
     assert.equal((await http('POST', createBody, auth, createRoomUrl, 'http://evil.example')).status, 403);
     assert.equal((await http('POST', createBody, `aisherly_session=${otherToken}`, createRoomUrl)).status, 404);
     assert.equal((await http('POST', { ...createBody, characterIds: [ids[0]] }, auth, createRoomUrl)).status, 400);
@@ -104,11 +105,18 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     const createdLocalRoom = await http('POST', createBody, auth, createRoomUrl);
     assert.equal(createdLocalRoom.status, 201);
     const createdRoom = createdLocalRoom.json.roomId;
+    const replay = await http('POST', createBody, auth, createRoomUrl);
+    assert.deepEqual(replay.json, { roomId: createdRoom, existing: true });
+    assert.equal(replay.status, 200);
+    assert.equal((await http('POST', { ...createBody, title: 'Berbeda' }, auth, createRoomUrl)).status, 409);
+    assert.equal((await http('POST', { ...createBody, characterIds: [...createBody.characterIds].reverse() }, auth, createRoomUrl)).status, 409);
     const createdRow = (await db.query('SELECT user_id,mode,title,scene_canonical FROM brainstorm_rooms WHERE id=$1', [createdRoom])).rows[0];
     assert.deepEqual(createdRow, { user_id: userId, mode: 'brainstorm', title: 'Ruang dummy', scene_canonical: false });
     assert.deepEqual((await db.query('SELECT character_id FROM brainstorm_room_members WHERE room_id=$1 ORDER BY created_at', [createdRoom])).rows.map(row => row.character_id), [ids[1], ids[0]]);
     await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [createdRoom]);
-    const createdScene = await http('POST', { mode: 'scene', sceneCanonical: true, characterIds: [ids[0]] }, auth, createRoomUrl);
+    assert.equal((await http('POST', createBody, auth, createRoomUrl)).status, 410);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [createdRoom])).rows[0].n, 0);
+    const createdScene = await http('POST', { requestId: randomUUID(), mode: 'scene', sceneCanonical: true, characterIds: [ids[0]] }, auth, createRoomUrl);
     assert.equal(createdScene.status, 201);
     assert.deepEqual((await db.query('SELECT title,scene_canonical FROM brainstorm_rooms WHERE id=$1', [createdScene.json.roomId])).rows[0], { title: 'Adegan Baru', scene_canonical: true });
     await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [createdScene.json.roomId]);
