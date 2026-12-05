@@ -46,3 +46,22 @@ export async function POST(req: Request) {
     return reply({ error: "Ruang belum dapat dibuat. Periksa daftar ruang sebelum mencoba lagi." }, 500);
   }
 }
+
+/** Read-only recovery: unknown does not prove that an in-flight POST failed. */
+export async function GET(req: Request) {
+  if (!localQueueApiEnabled(process.env)) return disabled();
+  const user = await requireUser();
+  if (!user) return disabled();
+  const ids = new URL(req.url).searchParams.getAll("requestId");
+  if (ids.length !== 1 || !uuid.test(ids[0])) return reply({ error: "ID permintaan tidak valid." }, 400);
+  try {
+    const result = await pool.query(`SELECT r.id AS room_id FROM collaboration_room_creation_requests c
+      LEFT JOIN brainstorm_rooms r ON r.id=c.room_id AND r.user_id=c.user_id
+      WHERE c.user_id=$1 AND c.request_id=$2`, [user.id, ids[0]]);
+    if (!result.rows.length) return reply({ status: "unknown" });
+    if (!result.rows[0].room_id) return reply({ status: "unavailable" });
+    return reply({ status: "created", roomId: result.rows[0].room_id });
+  } catch {
+    return reply({ error: "Status belum dapat diperiksa." }, 500);
+  }
+}
