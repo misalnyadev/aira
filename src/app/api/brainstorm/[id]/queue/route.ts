@@ -3,8 +3,6 @@ import { asc, eq } from "drizzle-orm";
 import { db, pool } from "@/db";
 import { brainstormRoomMembers, brainstormRooms, characters } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
-import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
-import { selectMentionedTalents } from "@/lib/talentMentions";
 import { getSupportedDocumentMimeType, MAX_DOCUMENT_TEXT_CHARS, sanitizeAttachmentFileName } from "@/lib/chatAttachmentTypes";
 import { buildMemoryExtrasForTurn, generateBubbles, loadUserChatSettings, pickProviderCandidates } from "@/lib/chatEngine";
 import { buildTeamMemoryContext } from "@/lib/teamMemory";
@@ -77,11 +75,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (!uuid.test(id)) return NextResponse.json({ error: "ID antrean tidak valid." }, { status: 400 });
   try {
     if (body.action === "create") {
-      const room = await loadRoom(user.id, roomId);
-      if (!room) return disabled();
-      if (room.members.length < (room.mode === "scene" ? 1 : 2) || room.members.length > MAX_COLLABORATION_MEMBERS) {
-        return NextResponse.json({ error: "Jumlah talent di ruangan tidak valid." }, { status: 400 });
-      }
       const content = typeof body.content === "string" ? body.content.trim() : "";
       const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() || null : null;
       const attachmentText = typeof body.attachmentText === "string" ? body.attachmentText.trim().slice(0, MAX_DOCUMENT_TEXT_CHARS + 100) : "";
@@ -89,8 +82,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       if (attachmentText && (!attachmentName || !getSupportedDocumentMimeType(attachmentName))) return NextResponse.json({ error: "Jenis file lampiran tidak didukung." }, { status: 400 });
       if (!content && !imageUrl && !attachmentText) return NextResponse.json({ error: "Pesan tidak boleh kosong." }, { status: 400 });
       if (imageUrl && !await readImageAsBase64(imageUrl, user.id)) return NextResponse.json({ error: "Gambar tidak dapat dibaca atau tidak diizinkan." }, { status: 400 });
-      const selected = selectMentionedTalents(content, room.members);
-      const created = await withClient((client) => createQueue(client, { id, roomId, userId: user.id, content, imageUrl, attachmentName, attachmentText: attachmentText || null, characterIds: selected.map((c) => c.id) }));
+      const created = await withClient((client) => createQueue(client, { id, roomId, userId: user.id, content, imageUrl, attachmentName, attachmentText: attachmentText || null, characterIds: [], resolveMentionsInTransaction: true }));
       return NextResponse.json({ created });
     }
     if (body.action !== "step" && body.action !== "resolve" && body.action !== "finalize") return NextResponse.json({ error: "Aksi tidak valid." }, { status: 400 });
@@ -115,6 +107,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       { ordinal: body.ordinal, uncertaintyVersion: body.uncertaintyVersion });
     return NextResponse.json({ result });
   } catch (error) {
+    if (error instanceof Error && error.message === "Room not found") return disabled();
+    if (error instanceof Error && error.message === "Invalid room members") return NextResponse.json({ error: "Anggota ruangan tidak valid." }, { status: 400 });
     if (error instanceof Error && (error.message === "Room has an active queue" || error.message === "Room has a legacy writer" || error.message === "Request ID conflict")) {
       return NextResponse.json({ error: "Antrean masih aktif atau ID permintaan sudah dipakai untuk pesan lain." }, { status: 409 });
     }

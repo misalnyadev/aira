@@ -63,8 +63,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.match(await testPage.text(), /Uji lokal antrean kolaborasi/);
     // Trigger regular test DB initialization with an invalid test-only cookie.
     await http('GET', null, 'aisherly_session=invalid');
-    const count = await db.query("SELECT (SELECT count(*) FROM users)::int AS users, to_regclass('public.collaboration_jobs') AS jobs");
-    if (count.rows[0].users !== 0 || count.rows[0].jobs !== null) throw new Error('Refusing to use a nonempty or previously prepared database');
+    const count = await db.query("SELECT (SELECT count(*) FROM users)::int AS users, to_regclass('public.collaboration_jobs') AS jobs, to_regclass('public.collaboration_room_creation_requests') AS room_requests");
+    if (count.rows[0].users !== 0 || count.rows[0].jobs !== null || count.rows[0].room_requests !== null) throw new Error('Refusing to use a nonempty or previously prepared database');
     await db.query(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
     schemaCreated = true;
     await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
@@ -152,6 +152,24 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all', attachmentName: 'bad.docx', attachmentText: 'tidak didukung' })).status, 400);
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all', imageUrl: `/api/attachments/${foreignImageId}` })).status, 400);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
+
+    // Replaying the same HTTP request after a rename must retain its original
+    // mention snapshot instead of resolving a different set or creating again.
+    const mentionRoom = randomUUID(), mentionJob = randomUUID();
+    await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [mentionRoom, userId]);
+    await db.query('INSERT INTO brainstorm_room_members(id,room_id,character_id) VALUES($1,$2,$3)', [randomUUID(), mentionRoom, ids[0]]);
+    const mentionBase = `${origin}/api/brainstorm/${mentionRoom}/queue`;
+    const mentionBody = { action: 'create', jobId: mentionJob, content: '@Sherly halo' };
+    assert.equal((await http('POST', mentionBody, auth, mentionBase)).json.created.existing, false);
+    await db.query("UPDATE characters SET name='Renamed dummy' WHERE id=$1", [ids[0]]);
+    try {
+      assert.equal((await http('POST', mentionBody, auth, mentionBase)).json.created.existing, true);
+      assert.deepEqual((await http('GET', null, auth, `${mentionBase}?jobId=${mentionJob}`)).json.queue.turns.map(turn => turn.characterId), [ids[0]]);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [mentionRoom])).rows[0].n, 1);
+    } finally {
+      await db.query("UPDATE characters SET name='Sherly' WHERE id=$1", [ids[0]]);
+      await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [mentionRoom]);
+    }
 
     // Simulated fenced legacy operation blocks a new queued message at the API.
     const gateId = randomUUID(), secret = randomUUID();
@@ -597,7 +615,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds]]);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
-      await db.query('DROP TABLE collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_bubbles, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
+      await db.query('DROP TABLE collaboration_room_creation_requests, collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_bubbles, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
     }
     await db.end();
   }
