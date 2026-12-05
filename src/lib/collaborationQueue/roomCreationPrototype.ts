@@ -21,10 +21,11 @@ export async function createRoomWithMembershipLock(client: QueueClient, input: {
       return { kind: "character_not_found" as const };
     }
     await client.query("INSERT INTO brainstorm_rooms(id,user_id,title,mode,scene_canonical) VALUES($1,$2,$3,$4,$5)", [input.roomId, input.userId, input.title, input.mode, input.sceneCanonical]);
-    // Insert in selection order with explicit IDs. The schema does not guarantee
-    // retrieval order when created_at timestamps tie; resolve before live integration.
-    for (const characterId of input.characterIds) {
-      await client.query("INSERT INTO brainstorm_room_members(id,room_id,character_id) VALUES($1,$2,$3)", [randomUUID(), input.roomId, characterId]);
+    // now() is constant for a transaction. Separate PostgreSQL timestamps by
+    // one microsecond so existing ORDER BY created_at preserves selection order.
+    // Use SQL arithmetic: JavaScript Date loses PostgreSQL's microsecond precision.
+    for (const [index, characterId] of input.characterIds.entries()) {
+      await client.query("INSERT INTO brainstorm_room_members(id,room_id,character_id,created_at) VALUES($1,$2,$3,transaction_timestamp()+($4 * interval '1 microsecond'))", [randomUUID(), input.roomId, characterId, index]);
     }
     await client.query("COMMIT");
     return { kind: "created" as const };
