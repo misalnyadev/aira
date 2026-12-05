@@ -24,7 +24,7 @@ test('room creation and character deletion coordinate with owner membership lock
     for (const c of [admin, a, b]) await c.query(`SET search_path TO "${schema}"`);
     await admin.query(`CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL, scene_canonical boolean NOT NULL DEFAULT false, title text NOT NULL DEFAULT '', updated_at timestamptz NOT NULL DEFAULT now());
       CREATE TABLE characters(id uuid PRIMARY KEY, user_id uuid NOT NULL, name text NOT NULL, memory_enabled boolean NOT NULL);
-      CREATE TABLE brainstorm_room_members(id uuid PRIMARY KEY, room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE, character_id uuid NOT NULL REFERENCES characters(id) ON DELETE CASCADE, UNIQUE(room_id,character_id));
+      CREATE TABLE brainstorm_room_members(id uuid PRIMARY KEY, room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE, character_id uuid NOT NULL REFERENCES characters(id) ON DELETE CASCADE, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(room_id,character_id));
       CREATE TABLE brainstorm_messages(id uuid PRIMARY KEY, room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE, role text NOT NULL, character_id uuid, content text, image_url text, attachment_name text, attachment_text text, emotion text, created_at timestamptz NOT NULL DEFAULT now())`);
     await admin.query(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
     await admin.query("INSERT INTO characters VALUES($1,$2,'dummy',false)", [charId, user]);
@@ -37,6 +37,29 @@ test('room creation and character deletion coordinate with owner membership lock
     } };
     await assert.rejects(createRoomWithMembershipLock(failing, input), /injected failure/);
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_rooms')).rows[0].n, 0);
+
+    // Selection order is intentionally unrelated to UUID sort order. Check
+    // PostgreSQL's timestamp precision directly, not JS Date milliseconds.
+    const five = Array.from({ length: 5 }, () => randomUUID()).sort().reverse();
+    for (const id of five) await admin.query("INSERT INTO characters VALUES($1,$2,'dummy',false)", [id, user]);
+    for (const [mode, count] of [['scene', 1], ['brainstorm', 2], ['scene', 5], ['brainstorm', 5]]) {
+      const orderedRoom = randomUUID(), selected = five.slice(0, count);
+      assert.equal((await createRoomWithMembershipLock(a, { ...input, roomId: orderedRoom, mode, characterIds: selected })).kind, 'created');
+      const rows = (await admin.query('SELECT character_id, created_at::text AS exact_time FROM brainstorm_room_members WHERE room_id=$1 ORDER BY created_at', [orderedRoom])).rows;
+      assert.deepEqual(rows.map(row => row.character_id), selected);
+      assert.equal(new Set(rows.map(row => row.exact_time)).size, count);
+    }
+    // A failure after multiple inserts rolls back the entire new room.
+    const rollbackRoom = randomUUID();
+    let inserted = 0;
+    const failSecond = { query: async (text, values) => {
+      const result = await a.query(text, values);
+      if (text.startsWith('INSERT INTO brainstorm_room_members') && ++inserted === 2) throw new Error('second member failure');
+      return result;
+    } };
+    await assert.rejects(createRoomWithMembershipLock(failSecond, { ...input, roomId: rollbackRoom, characterIds: five }), /second member failure/);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [rollbackRoom])).rows[0].n, 0);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_room_members WHERE room_id=$1', [rollbackRoom])).rows[0].n, 0);
 
     // Pause after taking the owner lock, proving each conflicting operation returns busy.
     const pauseAfterLock = (client) => {
