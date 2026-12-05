@@ -84,6 +84,35 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('GET', null, `aisherly_session=${otherToken}`)).status, 404);
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all test' }, auth, base, 'http://evil.example')).status, 403);
 
+    // The separate local creation adapter validates owner, origin, ordering and lock contention.
+    const createRoomUrl = `${origin}/api/brainstorm/local-create`;
+    const createBody = { mode: 'brainstorm', title: '  Ruang dummy  ', characterIds: [ids[1], ids[0]], sceneCanonical: true };
+    assert.equal((await http('POST', createBody, null, createRoomUrl)).status, 404);
+    assert.equal((await http('POST', createBody, auth, createRoomUrl, 'http://evil.example')).status, 403);
+    assert.equal((await http('POST', createBody, `aisherly_session=${otherToken}`, createRoomUrl)).status, 404);
+    assert.equal((await http('POST', { ...createBody, characterIds: [ids[0]] }, auth, createRoomUrl)).status, 400);
+    assert.equal((await http('POST', { ...createBody, characterIds: [ids[0], ids[0].toUpperCase()] }, auth, createRoomUrl)).status, 400);
+    assert.equal((await http('POST', { ...createBody, mode: 'meetup' }, auth, createRoomUrl)).status, 400);
+    assert.equal((await http('POST', { ...createBody, characterIds: ['bad', ids[0]] }, auth, createRoomUrl)).status, 400);
+    const roomsBeforeBusy = (await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE user_id=$1', [userId])).rows[0].n;
+    await db.query('BEGIN');
+    try {
+      await db.query('SELECT pg_advisory_xact_lock(1095320138, hashtext($1))', [userId]);
+      assert.equal((await http('POST', createBody, auth, createRoomUrl)).status, 409);
+    } finally { await db.query('ROLLBACK'); }
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE user_id=$1', [userId])).rows[0].n, roomsBeforeBusy);
+    const createdLocalRoom = await http('POST', createBody, auth, createRoomUrl);
+    assert.equal(createdLocalRoom.status, 201);
+    const createdRoom = createdLocalRoom.json.roomId;
+    const createdRow = (await db.query('SELECT user_id,mode,title,scene_canonical FROM brainstorm_rooms WHERE id=$1', [createdRoom])).rows[0];
+    assert.deepEqual(createdRow, { user_id: userId, mode: 'brainstorm', title: 'Ruang dummy', scene_canonical: false });
+    assert.deepEqual((await db.query('SELECT character_id FROM brainstorm_room_members WHERE room_id=$1 ORDER BY created_at', [createdRoom])).rows.map(row => row.character_id), [ids[1], ids[0]]);
+    await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [createdRoom]);
+    const createdScene = await http('POST', { mode: 'scene', sceneCanonical: true, characterIds: [ids[0]] }, auth, createRoomUrl);
+    assert.equal(createdScene.status, 201);
+    assert.deepEqual((await db.query('SELECT title,scene_canonical FROM brainstorm_rooms WHERE id=$1', [createdScene.json.roomId])).rows[0], { title: 'Adegan Baru', scene_canonical: true });
+    await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [createdScene.json.roomId]);
+
     // Reject unsupported documents and images owned by another account before saving anything.
     const foreignImageId = randomUUID(), ownedImageId = randomUUID();
     const imageData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/6ioAAAAASUVORK5CYII=';

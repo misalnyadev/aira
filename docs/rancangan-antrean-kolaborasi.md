@@ -215,3 +215,9 @@ Ini bukan adapter endpoint: validasi mode, batas jumlah, judul, dan respons HTTP
 Untuk ruang baru yang dibuat prototipe, timestamp anggota menggunakan timestamp transaksi ditambah indeks pilihan dalam mikrodetik. Pengurutan SQL `created_at` tetap mengikuti pilihan walaupun transaksi atomik; perhitungan dilakukan di PostgreSQL agar presisi tidak hilang oleh `Date` JavaScript. Tes lokal mencakup pilihan 1, 2, dan 5 karakter dalam kedua mode, UUID berurutan terbalik, dan rollback setelah dua insert.
 
 Ini hanya solusi prototipe untuk daftar anggota baru dalam satu transaksi; timestamp bisa beberapa mikrodetik lebih maju dari awal transaksi. Data lama dengan timestamp sama tidak diperbaiki, dan pembaca yang membulatkan timestamp atau operasi keanggotaan lain belum dijamin. Schema produksi, endpoint live dan data pengguna tidak diubah.
+
+### Adapter pembuatan ruang untuk HTTP uji lokal
+
+`POST /api/brainstorm/local-create` membungkus prototipe atomik dengan guard database uji lokal, autentikasi, origin, validasi mode/anggota, dan batas anggota. Tes HTTP pada Next dan PostgreSQL lokal memeriksa akses, validasi, lock pemilik yang sibuk tanpa membuat ruang, urutan anggota, serta mode scene. Tes menggunakan akun dan karakter dummy.
+
+Adapter ini tidak mengganti endpoint pembuatan ruang live dan belum terhubung UI. Pembentukan ruang ini **belum idempoten**: jika respons hilang setelah commit, pengguna perlu memeriksa daftar ruang sebelum mencoba lagi, bukan otomatis mengulang. Proteksi lintas anggota baru efektif hanya jika semua penulis dan penghapusan yang relevan memakai protokol yang sama; kode produksi dan deployment lama belum menggunakannya. Tes ini tidak membuktikan keamanan produksi, urutan data lama, atau penyelesaian timeout.
