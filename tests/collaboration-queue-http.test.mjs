@@ -205,6 +205,41 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     const inspectGate = async () => { clickGate('Periksa gate penulis lama'); await screen.findByText(/Gate dibuat:/); };
     const confirmGate = () => fireEvent.click(screen.getByRole('checkbox'));
     try {
+      // Simulate a committed room creation with its HTTP response lost,
+      // unmount/remount the panel and recover using only the saved request ID.
+      const { RoomCreatePanel } = await import('../src/app/dev/collaboration-queue/room-create-panel.tsx');
+      let roomPosts = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const response = await originalFetch(new URL(url, origin), { ...init, headers: { ...init.headers, cookie: auth, origin }, signal: AbortSignal.timeout(30000) });
+        if (init.method === 'POST') { roomPosts++; assert.equal(response.status, 201); throw new Error('response lost after commit'); }
+        return response;
+      };
+      const panel = render(React.createElement(RoomCreatePanel));
+      fireEvent.change(screen.getByLabelText('UUID anggota uji (sesuai urutan)'), { target: { value: ids[0] } });
+      fireEvent.click(screen.getByRole('button', { name: 'Buat ruang dummy' }));
+      await screen.findByText(/Respons hilang/);
+      const savedId = dom.window.sessionStorage.getItem('local-room-create-request');
+      assert.ok(savedId);
+      assert.equal(roomPosts, 1);
+      panel.unmount();
+      render(React.createElement(RoomCreatePanel));
+      await screen.findByText(/Ada permintaan sebelumnya/);
+      fireEvent.click(screen.getByRole('button', { name: 'Periksa hasil ruang' }));
+      await screen.findByText(/Ruang terkonfirmasi/);
+      const recoveredRoom = (await db.query('SELECT room_id FROM collaboration_room_creation_requests WHERE user_id=$1 AND request_id=$2', [userId, savedId])).rows[0].room_id;
+      assert.ok(recoveredRoom);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_room_members WHERE room_id=$1', [recoveredRoom])).rows[0].n, 1);
+      assert.equal(roomPosts, 1);
+      cleanup(); dom.window.sessionStorage.removeItem('local-room-create-request');
+      await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [recoveredRoom]);
+      globalThis.fetch = async (url, init = {}) => {
+        const response = await originalFetch(new URL(url, origin), { ...init, headers: { ...init.headers, cookie: auth, origin }, signal: AbortSignal.timeout(30000) });
+        if (init.method === 'POST') {
+          postCount++;
+          if (loseResponse) { loseResponse = false; assert.equal(response.status, 200); throw new Error('response lost after commit'); }
+        }
+        return response;
+      };
       const firstGate = randomUUID();
       await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, firstGate, randomUUID()]);
       render(React.createElement(LegacyGatePanel, { roomId }));
