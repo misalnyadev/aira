@@ -5,10 +5,12 @@ import { useEffect, useRef, useState } from "react";
 const storageKey = "local-room-create-request";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Local dummy-data harness. Only the request ID is stored, never the payload. */
+/** Local dummy-data harness. Only account and request IDs are stored, never the payload. */
 export function RoomCreatePanel() {
   const [ready, setReady] = useState(false);
   const [requestId, setRequestId] = useState("");
+  const [userId, setUserId] = useState("");
+  const [savedUserId, setSavedUserId] = useState("");
   const [mode, setMode] = useState<"scene" | "brainstorm">("scene");
   const [title, setTitle] = useState("");
   const [members, setMembers] = useState("");
@@ -18,13 +20,33 @@ export function RoomCreatePanel() {
   const lock = useRef(false);
 
   useEffect(() => {
-    try {
-      const saved = window.sessionStorage.getItem(storageKey);
-      if (saved && !uuid.test(saved)) { setNotice("ID tersimpan tidak valid. Jangan membuat ruang; periksa penyimpanan tab uji."); return; }
-      setRequestId(saved ?? "");
-      if (saved) setNotice("Ada permintaan sebelumnya. Periksa hasil sebelum membuat ruang lain.");
-      setReady(true);
-    } catch { setNotice("Penyimpanan tab tidak tersedia; pembuatan ruang dinonaktifkan agar ID tidak hilang."); }
+    let active = true;
+    async function initialize() {
+      try {
+        const saved = window.sessionStorage.getItem(storageKey);
+        let record: { requestId: string; userId: string } | null = null;
+        if (saved) {
+          try { record = JSON.parse(saved); } catch { /* Old unscoped IDs must not be assigned to an account. */ }
+          if (!record || !uuid.test(record.requestId) || !uuid.test(record.userId)) {
+            if (active) setNotice("ID lama tidak memiliki akun yang pasti. Jangan membuat ruang; periksa penyimpanan tab uji.");
+            return;
+          }
+        }
+        const response = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
+        const identity = await response.json();
+        if (!response.ok || typeof identity.userId !== "string" || !uuid.test(identity.userId)) throw new Error("identity unavailable");
+        if (!active) return;
+        const current = identity.userId.toLowerCase();
+        setUserId(current);
+        if (record) {
+          setRequestId(record.requestId); setSavedUserId(record.userId.toLowerCase());
+          setNotice(record.userId.toLowerCase() === current ? "Ada permintaan sebelumnya. Periksa hasil sebelum membuat ruang lain." : "Akun berubah. Masuk kembali ke akun asal untuk memeriksa ID tersimpan.");
+        }
+        setReady(true);
+      } catch { if (active) setNotice("Akun atau penyimpanan tab tidak tersedia; pembuatan ruang dinonaktifkan."); }
+    }
+    void initialize();
+    return () => { active = false; };
   }, []);
 
   async function create() {
@@ -37,10 +59,10 @@ export function RoomCreatePanel() {
     try {
       const id = crypto.randomUUID();
       // Persist before any network call; failures must not fall through to POST.
-      window.sessionStorage.setItem(storageKey, id);
-      setRequestId(id);
+      window.sessionStorage.setItem(storageKey, JSON.stringify({ requestId: id, userId }));
+      setRequestId(id); setSavedUserId(userId);
       try {
-        const response = await fetch("/api/brainstorm/local-create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: id, title, mode, characterIds }) });
+        const response = await fetch("/api/brainstorm/local-create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: id, expectedUserId: userId, title, mode, characterIds }) });
         const result = await response.json();
         if (response.ok && typeof result.roomId === "string") setNotice(`Ruang terkonfirmasi: ${result.roomId}. Periksa daftar ruangan uji.`);
         else setNotice("Pembuatan belum terkonfirmasi. Periksa ID ini dan daftar ruang; jangan membuat ID baru otomatis.");
@@ -50,11 +72,12 @@ export function RoomCreatePanel() {
   }
 
   async function inspect() {
-    if (!requestId || lock.current) return;
+    if (!requestId || savedUserId !== userId || lock.current) return;
     lock.current = true; setBusy(true);
     try {
-      const response = await fetch(`/api/brainstorm/local-create?requestId=${encodeURIComponent(requestId)}`, { cache: "no-store" });
+      const response = await fetch(`/api/brainstorm/local-create?requestId=${encodeURIComponent(requestId)}&expectedUserId=${encodeURIComponent(savedUserId)}`, { cache: "no-store" });
       const result = await response.json();
+      if (response.status === 409) { setNotice("Akun berubah. Masuk kembali ke akun asal untuk memeriksa ID tersimpan."); return; }
       if (!response.ok) throw new Error("status unavailable");
       if (result.status === "created" && typeof result.roomId === "string") setNotice(`Ruang terkonfirmasi: ${result.roomId}. Periksa daftar ruangan uji.`);
       else if (result.status === "unavailable") setNotice("Ruang dari ID ini tidak tersedia. Tidak dibuat ulang.");
@@ -64,27 +87,34 @@ export function RoomCreatePanel() {
     finally { lock.current = false; setBusy(false); }
   }
 
-  function forget() {
-    if (!confirmForget || lock.current) return;
+  async function forget() {
+    if (!confirmForget || savedUserId !== userId || lock.current) return;
+    lock.current = true; setBusy(true);
     try {
+      const response = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
+      const identity = await response.json();
+      if (!response.ok || typeof identity.userId !== "string" || identity.userId.toLowerCase() !== savedUserId) {
+        setNotice("Akun berubah atau tidak dapat diperiksa. ID tetap tersimpan; masuk kembali ke akun asal."); return;
+      }
       window.sessionStorage.removeItem(storageKey);
-      setRequestId(""); setConfirmForget(false);
+      setRequestId(""); setSavedUserId(""); setConfirmForget(false);
       setNotice("ID dilupakan secara manual. Periksa daftar ruang sebelum membuat ruang baru.");
-    } catch { setReady(false); setNotice("ID tidak dapat dihapus dari penyimpanan tab. Pembuatan dinonaktifkan."); }
+    } catch { setNotice("Akun atau penyimpanan tidak dapat diperiksa. ID tetap tersimpan."); }
+    finally { lock.current = false; setBusy(false); }
   }
 
   return <section className="space-y-2 rounded border p-3" aria-label="Pembuatan ruang uji">
     <h2 className="font-semibold">Buat ruang uji lokal</h2>
-    <p>Hanya ID disimpan di tab ini, bukan judul atau pilihan anggota. Tidak ada pengiriman ulang otomatis.</p>
+    <p>Hanya ID akun dan permintaan disimpan di tab ini, bukan judul atau pilihan anggota. Tidak ada pengiriman ulang otomatis.</p>
     <label className="block">Mode <select value={mode} disabled={!ready || busy || Boolean(requestId)} onChange={e => setMode(e.target.value as "scene" | "brainstorm")}><option value="scene">Adegan</option><option value="brainstorm">Brainstorm</option></select></label>
     <label className="block">Judul uji <input className="rounded border p-1" value={title} disabled={!ready || busy || Boolean(requestId)} onChange={e => setTitle(e.target.value)} /></label>
     <label className="block">UUID anggota uji (sesuai urutan) <textarea className="block w-full rounded border p-1" value={members} disabled={!ready || busy || Boolean(requestId)} onChange={e => setMembers(e.target.value)} /></label>
     <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" onClick={create} disabled={!ready || busy || Boolean(requestId)}>Buat ruang dummy</button>
     {requestId && <div className="space-y-2">
       <p>ID permintaan: {requestId}</p>
-      <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy} onClick={inspect}>Periksa hasil ruang</button>
-      <label className="block"><input type="checkbox" checked={confirmForget} disabled={busy} onChange={e => setConfirmForget(e.target.checked)} /> Saya paham melupakan ID saat hasil belum pasti bisa menyebabkan ruang duplikat.</label>
-      <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || !confirmForget} onClick={forget}>Lupakan ID secara manual</button>
+      <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || savedUserId !== userId} onClick={inspect}>Periksa hasil ruang</button>
+      <label className="block"><input type="checkbox" checked={confirmForget} disabled={busy || savedUserId !== userId} onChange={e => setConfirmForget(e.target.checked)} /> Saya paham melupakan ID saat hasil belum pasti bisa menyebabkan ruang duplikat.</label>
+      <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || !confirmForget || savedUserId !== userId} onClick={forget}>Lupakan ID secara manual</button>
     </div>}
     <p role="status">{notice}</p>
   </section>;
