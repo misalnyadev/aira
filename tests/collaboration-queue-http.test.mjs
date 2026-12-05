@@ -87,6 +87,11 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     // The separate local creation adapter validates owner, origin, ordering and lock contention.
     const createRoomUrl = `${origin}/api/brainstorm/local-create`;
     const createBody = { requestId: randomUUID(), mode: 'brainstorm', title: '  Ruang dummy  ', characterIds: [ids[1], ids[0]], sceneCanonical: true };
+    const recoveryUrl = `${createRoomUrl}?requestId=${createBody.requestId}`;
+    assert.equal((await http('GET', null, null, recoveryUrl)).status, 404);
+    assert.equal((await http('GET', null, auth, createRoomUrl)).status, 400);
+    assert.equal((await http('GET', null, auth, `${recoveryUrl}&requestId=${createBody.requestId}`)).status, 400);
+    assert.deepEqual((await http('GET', null, auth, recoveryUrl)).json, { status: 'unknown' });
     assert.equal((await http('POST', createBody, null, createRoomUrl)).status, 404);
     assert.equal((await http('POST', { ...createBody, requestId: undefined }, auth, createRoomUrl)).status, 400);
     assert.equal((await http('POST', createBody, auth, createRoomUrl, 'http://evil.example')).status, 403);
@@ -102,9 +107,23 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal((await http('POST', createBody, auth, createRoomUrl)).status, 409);
     } finally { await db.query('ROLLBACK'); }
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE user_id=$1', [userId])).rows[0].n, roomsBeforeBusy);
+    // A not-yet-committed request is not visible and must remain unknown.
+    const inFlightId = randomUUID(), inFlightRoom = randomUUID();
+    await db.query('BEGIN');
+    try {
+      await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [inFlightRoom, userId]);
+      await db.query("INSERT INTO collaboration_room_creation_requests(user_id,request_id,payload_hash,room_id) VALUES($1,$2,'dummy',$3)", [userId, inFlightId, inFlightRoom]);
+      assert.deepEqual((await http('GET', null, auth, `${createRoomUrl}?requestId=${inFlightId}`)).json, { status: 'unknown' });
+    } finally { await db.query('ROLLBACK'); }
     const createdLocalRoom = await http('POST', createBody, auth, createRoomUrl);
     assert.equal(createdLocalRoom.status, 201);
     const createdRoom = createdLocalRoom.json.roomId;
+    // Simulate losing the response: GET recovers only the result, never the payload.
+    const recovery = await http('GET', null, auth, recoveryUrl);
+    assert.deepEqual(recovery.json, { status: 'created', roomId: createdRoom });
+    assert.deepEqual((await http('GET', null, `aisherly_session=${otherToken}`, recoveryUrl)).json, { status: 'unknown' });
+    const recoveryResponse = await fetch(recoveryUrl, { headers: { cookie: auth } });
+    assert.equal(recoveryResponse.headers.get('cache-control'), 'no-store');
     const replay = await http('POST', createBody, auth, createRoomUrl);
     assert.deepEqual(replay.json, { roomId: createdRoom, existing: true });
     assert.equal(replay.status, 200);
@@ -114,6 +133,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.deepEqual(createdRow, { user_id: userId, mode: 'brainstorm', title: 'Ruang dummy', scene_canonical: false });
     assert.deepEqual((await db.query('SELECT character_id FROM brainstorm_room_members WHERE room_id=$1 ORDER BY created_at', [createdRoom])).rows.map(row => row.character_id), [ids[1], ids[0]]);
     await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [createdRoom]);
+    assert.deepEqual((await http('GET', null, auth, recoveryUrl)).json, { status: 'unavailable' });
     assert.equal((await http('POST', createBody, auth, createRoomUrl)).status, 410);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [createdRoom])).rows[0].n, 0);
     const createdScene = await http('POST', { requestId: randomUUID(), mode: 'scene', sceneCanonical: true, characterIds: [ids[0]] }, auth, createRoomUrl);
