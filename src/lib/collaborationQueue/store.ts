@@ -1,6 +1,7 @@
 import { buildRoomContinuitySummary } from "../continuitySummary";
 import { queuedUserPrompt } from "./userPrompt";
 import { createHash, randomUUID } from "node:crypto";
+import { selectMentionedTalents } from "../talentMentions";
 
 /** The caller supplies a dedicated transaction-capable client, never a shared pool query. */
 export interface QueueClient {
@@ -16,6 +17,8 @@ type Input = {
   id: string; roomId: string; userId: string; content: string;
   imageUrl: string | null; attachmentName: string | null; attachmentText: string | null;
   characterIds: string[];
+  /** Experimental API resolves mentions from current members while holding the room lock. */
+  resolveMentionsInTransaction?: boolean;
 };
 
 async function inTransaction<T>(client: QueueClient, run: () => Promise<T>): Promise<T> {
@@ -30,17 +33,18 @@ async function inTransaction<T>(client: QueueClient, run: () => Promise<T>): Pro
   }
 }
 
-/** The caller must already validate the content, attachments and mentioned member selection. */
+/** Caller validates content and attachments; selection can be resolved inside the room lock. */
 export async function createQueue(client: QueueClient, input: Input) {
-  if (input.characterIds.length > 5 || new Set(input.characterIds).size !== input.characterIds.length) {
+  if ((input.resolveMentionsInTransaction && input.characterIds.length) || input.characterIds.length > 5 || new Set(input.characterIds).size !== input.characterIds.length) {
     throw new Error("Invalid selected participants");
   }
   const fingerprint = createHash("sha256").update(JSON.stringify([
-    input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText, input.characterIds,
+    input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText,
+    input.resolveMentionsInTransaction ? "mentions-v1" : input.characterIds,
   ])).digest("hex");
   return inTransaction(client, async () => {
     // Serializes duplicate submissions and jobs within this room.
-    const room = await client.query("SELECT id FROM brainstorm_rooms WHERE id=$1 AND user_id=$2 AND mode IN ('brainstorm','scene') FOR UPDATE", [input.roomId, input.userId]);
+    const room = await client.query("SELECT id, mode FROM brainstorm_rooms WHERE id=$1 AND user_id=$2 AND mode IN ('brainstorm','scene') FOR UPDATE", [input.roomId, input.userId]);
     if (!room.rows.length) throw new Error("Room not found");
     const existing = await client.query("SELECT id, room_id, user_message_id, payload_hash FROM collaboration_jobs WHERE id=$1", [input.id]);
     if (existing.rows.length) {
@@ -52,18 +56,32 @@ export async function createQueue(client: QueueClient, input: Input) {
     if (writer.rows.length) throw new Error("Room has a legacy writer");
     const active = await client.query("SELECT id FROM collaboration_jobs WHERE room_id=$1 AND (status='active' OR continuity_finalized_at IS NULL)", [input.roomId]);
     if (active.rows.length) throw new Error("Room has an active queue");
-    const members = await client.query("SELECT character_id FROM brainstorm_room_members WHERE room_id=$1", [input.roomId]);
-    const allowed = new Set(members.rows.map((row) => row.character_id));
-    if (input.characterIds.some((id) => !allowed.has(id))) throw new Error("Invalid selected participants");
+    let selectedIds = input.characterIds;
+    let members: { rows: { character_id: string }[] };
+    if (input.resolveMentionsInTransaction) {
+      // Membership-changing writers must also take the room lock. Lock character
+      // rows to serialize renames and snapshot a consistent set of mention names.
+      const snapshot = await client.query(`SELECT m.character_id,c.name,c.user_id FROM brainstorm_room_members m
+        JOIN characters c ON c.id=m.character_id WHERE m.room_id=$1
+        ORDER BY m.created_at,m.id FOR SHARE OF c`, [input.roomId]);
+      if (snapshot.rows.length < (room.rows[0].mode === "scene" ? 1 : 2) || snapshot.rows.length > 5 ||
+          snapshot.rows.some((member) => member.user_id !== input.userId)) throw new Error("Invalid room members");
+      members = snapshot;
+      selectedIds = selectMentionedTalents(input.content, snapshot.rows.map((row) => ({ id: row.character_id as string, name: row.name as string }))).map((member) => member.id);
+    } else {
+      members = await client.query("SELECT character_id FROM brainstorm_room_members WHERE room_id=$1", [input.roomId]);
+      const allowed = new Set(members.rows.map((row) => row.character_id));
+      if (selectedIds.some((id) => !allowed.has(id))) throw new Error("Invalid selected participants");
+    }
     const messageId = randomUUID();
     await client.query(`INSERT INTO brainstorm_messages (id, room_id, role, content, image_url, attachment_name, attachment_text)
       VALUES ($1,$2,'user',$3,$4,$5,$6)`, [messageId, input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText]);
-    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status) VALUES($1,$2,$3,$4,$5)", [input.id, input.roomId, messageId, fingerprint, input.characterIds.length ? "active" : "completed"]);
+    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status) VALUES($1,$2,$3,$4,$5)", [input.id, input.roomId, messageId, fingerprint, selectedIds.length ? "active" : "completed"]);
     for (const member of members.rows) {
       await client.query("INSERT INTO collaboration_job_participants(job_id,character_id) VALUES($1,$2)", [input.id, member.character_id]);
     }
-    for (let i = 0; i < input.characterIds.length; i++) {
-      await client.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status) VALUES($1,$2,$3,'waiting')", [input.id, i, input.characterIds[i]]);
+    for (let i = 0; i < selectedIds.length; i++) {
+      await client.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status) VALUES($1,$2,$3,'waiting')", [input.id, i, selectedIds[i]]);
     }
     return { jobId: input.id, userMessageId: messageId, existing: false };
   });
