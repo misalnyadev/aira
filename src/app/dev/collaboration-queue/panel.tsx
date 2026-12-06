@@ -13,6 +13,7 @@ type Room = { id: string; title: string; mode?: "scene" | "brainstorm"; sceneCan
 type Message = { id: string; role: string; characterName?: string | null; content: string; imageUrl?: string | null; attachmentName?: string | null };
 const characterDeleteKey = "local-character-delete-pending";
 const roomMutationKey = "local-room-mutation-pending";
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const client = localQueueClient((url, options) => fetch(url, options));
 const labels: Record<LocalQueueStatus["turns"][number]["status"], string> = {
   waiting: "Menunggu", running: "Sedang diproses", succeeded: "Berhasil", failed: "Gagal", uncertain: "Hasil belum pasti", skipped: "Dilewati",
@@ -55,6 +56,7 @@ export function LocalQueuePanel() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [queue, setQueue] = useState<LocalQueueStatus | null>(null);
   const [lastJobId, setLastJobId] = useState("");
+  const [unsafeJobMarker, setUnsafeJobMarker] = useState(false);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const membershipBusyRef = useRef(false);
@@ -119,10 +121,10 @@ export function LocalQueuePanel() {
         if (fileInput.current) fileInput.current.value = "";
       }
       if (status && (!lastJobId || status.jobId === lastJobId)) setLastJobId(status.jobId);
-      const unresolvedId = legacyPending || Boolean(lastJobId && (!status || status.jobId !== lastJobId));
+      const unresolvedId = unsafeJobMarker || legacyPending || Boolean(lastJobId && (!status || status.jobId !== lastJobId));
       setNeedsCheck(unresolvedId);
       setNotice(unresolvedId
-        ? legacyPending ? "Hasil mode lama belum pasti. Periksa gate dan riwayat; jangan kirim ulang otomatis." : "ID terakhir belum terkonfirmasi. Jangan kirim ulang; periksa ID terakhir dan riwayat."
+        ? unsafeJobMarker ? "ID antrean tersimpan rusak atau penyimpanan tab tidak terbaca. Jangan kirim ulang; periksa riwayat secara manual." : legacyPending ? "Hasil mode lama belum pasti. Periksa gate dan riwayat; jangan kirim ulang otomatis." : "ID terakhir belum terkonfirmasi. Jangan kirim ulang; periksa ID terakhir dan riwayat."
         : status ? "Status dimuat; tidak ada giliran yang dijalankan otomatis." : "Tidak ada antrean aktif. Periksa riwayat sebelum mengirim pesan baru.");
     });
   }
@@ -181,7 +183,7 @@ export function LocalQueuePanel() {
       pendingDraft.current = jobId;
       try { window.sessionStorage.setItem(`local-queue-job:${roomId}`, jobId); }
       catch {
-        setLastJobId(""); pendingDraft.current = "";
+        setLastJobId(""); pendingDraft.current = ""; setUnsafeJobMarker(true); setNeedsCheck(true);
         setNotice("ID antrean tidak tersimpan. Pesan tidak dikirim; periksa penyimpanan tab.");
         return "ID antrean tidak tersimpan. Pesan tidak dikirim.";
       }
@@ -196,7 +198,8 @@ export function LocalQueuePanel() {
           try {
             const key = `local-queue-job:${roomId}`;
             if (window.sessionStorage.getItem(key) === jobId) window.sessionStorage.removeItem(key);
-          } catch { /* Inspection is still required before another send. */ }
+            else setUnsafeJobMarker(true);
+          } catch { setUnsafeJobMarker(true); }
         }
         throw error;
       }
@@ -343,7 +346,7 @@ export function LocalQueuePanel() {
       setLegacyPending(false);
       setChatDraftVersion((value) => value + 1);
       setQueue(status);
-      setNeedsCheck(Boolean(lastJobId && (!status || status.jobId !== lastJobId)));
+      setNeedsCheck(unsafeJobMarker || Boolean(lastJobId && (!status || status.jobId !== lastJobId)));
       setNotice("Penanda mode lama dihapus. Tidak ada permintaan yang dikirim ulang.");
     });
   }
@@ -405,8 +408,13 @@ export function LocalQueuePanel() {
       <label className="block">Ruangan
         <select className="ml-2 max-w-full rounded border p-2" value={roomId} disabled={busy} onChange={(event) => {
           const selected = event.target.value;
-          let remembered = "";
-          try { remembered = window.sessionStorage.getItem(`local-queue-job:${selected}`) ?? ""; } catch { /* No persistent browser state. */ }
+          let remembered = "", unsafeMarker = Boolean(selected);
+          try {
+            const stored = window.sessionStorage.getItem(`local-queue-job:${selected}`);
+            unsafeMarker = stored !== null && !uuid.test(stored);
+            if (stored !== null && !unsafeMarker) remembered = stored;
+          } catch { /* Fail closed: previous request identity is unavailable. */ }
+          setUnsafeJobMarker(unsafeMarker);
           let pending = true;
           try { pending = window.sessionStorage.getItem(`local-legacy-pending:${selected}`) !== null; } catch { /* Block until storage is available. */ }
           setLegacyPending(pending); setChatView(false); setDeleteCharacterId("");
