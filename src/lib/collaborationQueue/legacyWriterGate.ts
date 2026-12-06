@@ -57,6 +57,17 @@ export async function readLegacyWriter(client: QueueClient, roomId: string, user
   });
 }
 
+/** Outcome is scoped to an owned room and exact gate; absence is never proof of failure. */
+export async function readLegacyResolution(client: QueueClient, roomId: string, userId: string, gateId: string) {
+  return transaction(client, async () => {
+    await lockRoom(client, roomId, userId);
+    const active = await client.query("SELECT 1 FROM collaboration_legacy_writers WHERE room_id=$1 AND gate_id=$2", [roomId, gateId]);
+    if (active.rows.length) return "active" as const;
+    const result = await client.query("SELECT resolution FROM collaboration_legacy_resolutions WHERE room_id=$1 AND gate_id=$2", [roomId, gateId]);
+    return result.rows.length ? result.rows[0].resolution as "finalized" | "revoked" : "unknown" as const;
+  });
+}
+
 /**
  * Explicit owner recovery of the exact inspected gate, not an automatic timeout.
  * Revocation fences future writes, but does not cancel or prove the outcome of
@@ -67,6 +78,8 @@ export async function revokeLegacyWriter(client: QueueClient, roomId: string, us
   return transaction(client, async () => {
     await lockRoom(client, roomId, userId);
     const result = await client.query("DELETE FROM collaboration_legacy_writers WHERE room_id=$1 AND gate_id=$2 RETURNING room_id", [roomId, gateId]);
-    return result.rows.length === 1;
+    if (!result.rows.length) return false;
+    await client.query("INSERT INTO collaboration_legacy_resolutions(gate_id,room_id,resolution) VALUES($1,$2,'revoked')", [gateId, roomId]);
+    return true;
   });
 }

@@ -63,8 +63,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.match(await testPage.text(), /Uji lokal antrean kolaborasi/);
     // Trigger regular test DB initialization with an invalid test-only cookie.
     await http('GET', null, 'aisherly_session=invalid');
-    const count = await db.query("SELECT (SELECT count(*) FROM users)::int AS users, to_regclass('public.collaboration_jobs') AS jobs, to_regclass('public.collaboration_room_creation_requests') AS room_requests");
-    if (count.rows[0].users !== 0 || count.rows[0].jobs !== null || count.rows[0].room_requests !== null) throw new Error('Refusing to use a nonempty or previously prepared database');
+    const count = await db.query("SELECT (SELECT count(*) FROM users)::int AS users, to_regclass('public.collaboration_jobs') AS jobs, to_regclass('public.collaboration_room_creation_requests') AS room_requests, to_regclass('public.collaboration_legacy_resolutions') AS resolutions");
+    if (count.rows[0].users !== 0 || count.rows[0].jobs !== null || count.rows[0].room_requests !== null || count.rows[0].resolutions !== null) throw new Error('Refusing to use a nonempty or previously prepared database');
     await db.query(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
     schemaCreated = true;
     await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
@@ -211,6 +211,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('GET', null, `aisherly_session=${otherToken}`, gateUrl)).status, 404);
     assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, `aisherly_session=${otherToken}`, gateUrl)).status, 404);
     assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, auth, gateUrl, 'http://evil.example')).status, 403);
+    assert.equal((await http('GET', null, auth, `${gateUrl}?gateId=bad`)).status, 400);
+    assert.equal((await http('GET', null, auth, `${gateUrl}?gateId=${gateId}`)).json.resolution, 'active');
+    assert.equal((await http('GET', null, `aisherly_session=${otherToken}`, `${gateUrl}?gateId=${gateId}`)).status, 404);
+    assert.equal((await http('GET', null, auth, `${gateUrl}?gateId=${randomUUID()}`)).json.resolution, 'unknown');
     const gateStatus = await http('GET', null, auth, gateUrl);
     assert.equal(gateStatus.json.gate.gateId, gateId);
     assert.match(gateStatus.json.warning, /provider.*masih berjalan/i);
@@ -220,6 +224,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { gateId: randomUUID(), confirmProviderMayStillRun: true }, auth, gateUrl)).status, 409);
     assert.equal((await http('GET', null, auth, gateUrl)).json.gate.gateId, gateId);
     assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, auth, gateUrl)).json.revoked, true);
+    const receipt = await http('GET', null, auth, `${gateUrl}?gateId=${gateId}`);
+    assert.equal(receipt.json.resolution, 'revoked');
+    assert.match(receipt.json.warning, /provider.*masih berjalan/i);
+    assert.equal(JSON.stringify(receipt.json).includes(secret), false);
     assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, auth, gateUrl)).status, 409);
     assert.equal((await http('GET', null, auth, gateUrl)).json.gate, null);
     assert.equal(providerCalls, 0);
@@ -638,7 +646,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds]]);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
-      await db.query('DROP TABLE collaboration_room_creation_requests, collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_bubbles, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
+      await db.query('DROP TABLE collaboration_legacy_resolutions, collaboration_room_creation_requests, collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_bubbles, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
     }
     await db.end();
   }

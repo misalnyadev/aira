@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { createQueue, finalizeQueueContinuity } from '../src/lib/collaborationQueue/store.ts';
-import { acquireLegacyWriter, withLegacyWriter, releaseLegacyWriter, readLegacyWriter, revokeLegacyWriter } from '../src/lib/collaborationQueue/legacyWriterGate.ts';
+import { acquireLegacyWriter, withLegacyWriter, releaseLegacyWriter, readLegacyWriter, readLegacyResolution, revokeLegacyWriter } from '../src/lib/collaborationQueue/legacyWriterGate.ts';
 import { runLegacyWriterPrototype } from '../src/lib/collaborationQueue/legacyWriterPrototype.ts';
 
 const url = process.env.COLLABORATION_QUEUE_LOCAL_PG;
@@ -16,12 +16,12 @@ if (url) {
 
 test('prototype gate serializes legacy writers with queued creation across connections', { skip: !url, timeout: 30000 }, async () => {
   const pool = new pg.Pool({ connectionString: url, max: 4 });
-  const [admin, legacy, queued] = await Promise.all([pool.connect(), pool.connect(), pool.connect()]);
+  const [admin, legacy, queued, observer] = await Promise.all([pool.connect(), pool.connect(), pool.connect(), pool.connect()]);
   const schema = `queue_test_${randomUUID().replaceAll('-', '')}`;
   const userId = randomUUID(), roomId = randomUUID(), jobId = randomUUID();
   try {
     await admin.query(`CREATE SCHEMA "${schema}"`);
-    for (const client of [admin, legacy, queued]) await client.query(`SET search_path TO "${schema}"`);
+    for (const client of [admin, legacy, queued, observer]) await client.query(`SET search_path TO "${schema}"`);
     await admin.query(`CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL, scene_canonical boolean NOT NULL DEFAULT false, title text NOT NULL DEFAULT '', updated_at timestamptz NOT NULL DEFAULT now());
       CREATE TABLE brainstorm_room_members(room_id uuid NOT NULL, character_id uuid NOT NULL);
       CREATE TABLE characters(id uuid PRIMARY KEY, user_id uuid NOT NULL, name text NOT NULL, memory_enabled boolean NOT NULL);
@@ -252,6 +252,7 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal((await finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory)).value, 0);
     await assert.rejects(saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, disabledChar, [{ content: 'too late', emotion: null, createdAt: time }]), /already finalized/);
     assert.equal(await revokeLegacyWriter(queued, writeRoom, userId, writeGate.gateId, true), true);
+    assert.equal(await readLegacyResolution(queued, writeRoom, userId, writeGate.gateId), 'revoked');
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_participants WHERE room_id=$1', [writeRoom])).rows[0].n, 0);
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_bubbles WHERE room_id=$1', [writeRoom])).rows[0].n, 0);
     assert.equal((await saveFencedLegacyUser(legacy, writeRoom, userId, writeGate.token, { content: 'stale', imageUrl: null, attachmentName: null, attachmentText: null })).kind, 'stale');
@@ -266,6 +267,8 @@ test('prototype gate serializes legacy writers with queued creation across conne
     await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'atomic',true)", [atomicSpeaker, userId]);
     await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [atomicRoom, atomicSpeaker]);
     const atomicGate = await acquireLegacyWriter(legacy, atomicRoom, userId);
+    assert.equal(await readLegacyResolution(queued, atomicRoom, userId, atomicGate.gateId), 'active');
+    await assert.rejects(readLegacyResolution(queued, atomicRoom, randomUUID(), atomicGate.gateId), /Room not found/);
     const atomicSource = await saveFencedLegacyUser(legacy, atomicRoom, userId, atomicGate.token, { content: 'atomic user', imageUrl: null, attachmentName: null, attachmentText: null });
     await saveFencedLegacyReply(legacy, atomicRoom, userId, atomicGate.token, atomicSpeaker, [{ content: 'atomic reply', emotion: null, createdAt: time }]);
     const atomicMemory = { ...memoryInput, roomId: atomicRoom, sourceMessageId: atomicSource.value.id };
@@ -275,6 +278,8 @@ test('prototype gate serializes legacy writers with queued creation across conne
     await assert.rejects(finalizeAndReleaseFencedLegacy(legacy, atomicRoom, userId, atomicGate.token, atomicMemory), /release failure/);
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [atomicRoom])).rows[0].n, 0);
     assert.equal((await admin.query('SELECT continuity_finalized_at FROM collaboration_legacy_writers WHERE room_id=$1', [atomicRoom])).rows[0].continuity_finalized_at, null);
+    assert.equal(await readLegacyResolution(queued, atomicRoom, userId, atomicGate.gateId), 'active');
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_resolutions WHERE gate_id=$1', [atomicGate.gateId])).rows[0].n, 0);
     assert.equal((await admin.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [atomicRoom])).rows[0].updated_at.getTime(), atomicBefore.getTime());
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_bubbles WHERE room_id=$1', [atomicRoom])).rows[0].n, 1);
     await admin.query('DROP TRIGGER fail_atomic_release ON collaboration_legacy_writers');
@@ -282,21 +287,27 @@ test('prototype gate serializes legacy writers with queued creation across conne
     await admin.query(`CREATE FUNCTION wait_atomic_release() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.room_id='${atomicRoom}'::uuid THEN PERFORM pg_advisory_xact_lock(81234, 56790); END IF; RETURN OLD; END $$`);
     await admin.query('CREATE TRIGGER wait_atomic_release AFTER DELETE ON collaboration_legacy_writers FOR EACH ROW EXECUTE FUNCTION wait_atomic_release()');
     await admin.query('SELECT pg_advisory_lock(81234, 56790)');
-    let atomicFinalize, queueAfter;
+    let atomicFinalize, queueAfter, resolutionPending;
     try {
       atomicFinalize = finalizeAndReleaseFencedLegacy(legacy, atomicRoom, userId, atomicGate.token, atomicMemory);
       assert.equal(await waitBlocked(legacyPid), true);
       const queueInput = { id: randomUUID(), roomId: atomicRoom, userId, content: 'after', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] };
       queueAfter = createQueue(queued, queueInput);
       assert.equal(await waitBlocked(queuedPid), true);
+      const observerPid = (await observer.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      resolutionPending = readLegacyResolution(observer, atomicRoom, userId, atomicGate.gateId);
+      assert.equal(await waitBlocked(observerPid), true);
     } finally { await admin.query('SELECT pg_advisory_unlock(81234, 56790)'); }
     assert.equal((await atomicFinalize).kind, 'written');
+    assert.equal(await resolutionPending, 'finalized');
     assert.equal((await queueAfter).existing, false);
     await admin.query('DROP TRIGGER wait_atomic_release ON collaboration_legacy_writers');
     await admin.query('DROP FUNCTION wait_atomic_release()');
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [atomicRoom])).rows[0].n, 1);
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [atomicRoom])).rows[0].n, 0);
     assert.equal((await finalizeAndReleaseFencedLegacy(legacy, atomicRoom, userId, atomicGate.token, atomicMemory)).kind, 'stale');
+    assert.equal(await readLegacyResolution(legacy, atomicRoom, userId, atomicGate.gateId), 'finalized');
+    assert.equal(await readLegacyResolution(legacy, atomicRoom, userId, randomUUID()), 'unknown');
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [atomicRoom])).rows[0].n, 1);
 
     // The combined operation also releases a gate previously finalized by
@@ -310,6 +321,20 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal((await finalizeFencedLegacy(legacy, prefinalRoom, userId, prefinalGate.token, prefinalInput)).kind, 'written');
     assert.equal((await finalizeAndReleaseFencedLegacy(legacy, prefinalRoom, userId, prefinalGate.token, prefinalInput)).value, 0);
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [prefinalRoom])).rows[0].n, 0);
+
+    // A receipt failure rolls back an explicit revocation and preserves its gate.
+    const revokeRoom = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [revokeRoom, userId]);
+    const revokeGate = await acquireLegacyWriter(legacy, revokeRoom, userId);
+    await admin.query(`ALTER TABLE collaboration_legacy_resolutions ADD CONSTRAINT fail_revocation CHECK (gate_id <> '${revokeGate.gateId}'::uuid) NOT VALID`);
+    await assert.rejects(revokeLegacyWriter(queued, revokeRoom, userId, revokeGate.gateId, true));
+    assert.equal(await readLegacyResolution(legacy, revokeRoom, userId, revokeGate.gateId), 'active');
+    await admin.query('ALTER TABLE collaboration_legacy_resolutions DROP CONSTRAINT fail_revocation');
+    assert.equal(await revokeLegacyWriter(queued, revokeRoom, userId, revokeGate.gateId, true), true);
+    assert.equal(await readLegacyResolution(legacy, revokeRoom, userId, revokeGate.gateId), 'revoked');
+    assert.equal(await revokeLegacyWriter(queued, revokeRoom, userId, revokeGate.gateId, true), false);
+    await admin.query('DELETE FROM brainstorm_rooms WHERE id=$1', [revokeRoom]);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_resolutions WHERE gate_id=$1', [revokeGate.gateId])).rows[0].n, 0);
 
     // Snapshot failure rolls back the source message and gate linkage too.
     const failedRoom = randomUUID(), failedMember = randomUUID();
@@ -409,9 +434,9 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal((await withLegacyWriter(legacy, roomId, userId, newer.token, async () => { throw new Error('must not run'); })).kind, 'stale');
     assert.equal(await readLegacyWriter(queued, roomId, userId), null);
   } finally {
-    for (const client of [legacy, queued]) await client.query('ROLLBACK').catch(() => {});
+    for (const client of [legacy, queued, observer]) await client.query('ROLLBACK').catch(() => {});
     await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    for (const client of [admin, legacy, queued]) client.release();
+    for (const client of [admin, legacy, queued, observer]) client.release();
     await pool.end();
   }
 });
