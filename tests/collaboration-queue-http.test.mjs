@@ -26,6 +26,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   const userId = randomUUID(), otherUserId = randomUUID(), roomId = randomUUID(), otherRoomId = randomUUID(), providerId = randomUUID();
   const ids = [randomUUID(), randomUUID()];
   const extraIds = [randomUUID(), randomUUID(), randomUUID()];
+  const uiCharacterId = randomUUID();
   const token = randomBytes(32).toString('hex'), otherToken = randomBytes(32).toString('hex');
   const sessionHash = (s) => createHash('sha256').update(s).digest('hex');
   let heldResponse, markCalled, holdNext = false;
@@ -83,6 +84,16 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('GET', null, null)).status, 404);
     assert.equal((await http('GET', null, `aisherly_session=${otherToken}`)).status, 404);
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all test' }, auth, base, 'http://evil.example')).status, 403);
+
+    // Old membership-changing endpoints are disabled only in the isolated test mode.
+    assert.equal((await http('POST', { mode: 'scene', title: 'blocked', characterIds: ids }, auth, `${origin}/api/brainstorm`)).status, 409);
+    assert.equal((await http('DELETE', null, auth, `${origin}/api/characters/${ids[0]}`)).status, 409);
+    const charUrl = `${origin}/api/characters/${uiCharacterId}/local-idle-delete`;
+    assert.equal((await http('POST', { expectedUserId: userId, confirm: true }, null, charUrl)).status, 404);
+    assert.equal((await http('POST', { expectedUserId: userId, confirm: true }, auth, charUrl, 'http://evil.example')).status, 403);
+    assert.equal((await http('POST', { expectedUserId: userId }, auth, charUrl)).status, 400);
+    assert.equal((await http('POST', { expectedUserId: otherUserId, confirm: true }, auth, charUrl)).status, 409);
+    assert.equal((await http('POST', { expectedUserId: otherUserId, confirm: true }, `aisherly_session=${otherToken}`, charUrl)).status, 404);
 
     // The separate local creation adapter validates owner, origin, ordering and lock contention.
     const createRoomUrl = `${origin}/api/brainstorm/local-create`;
@@ -741,6 +752,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal(view.getByRole('textbox', { name: 'Pesan uji' }).disabled, true);
       assert.equal(modePosts, 1);
       assert.equal(providerCalls - beforePanel, 10);
+      await db.query("INSERT INTO characters(id,user_id,name) VALUES($1,$2,'Karakter hapus dummy')", [uiCharacterId, userId]);
+      for (const room of [roomId, otherRoomId]) await db.query('INSERT INTO brainstorm_room_members(id,room_id,character_id,created_at) VALUES($1,$2,$3,clock_timestamp())', [randomUUID(), room, uiCharacterId]);
+      fireEvent.click(view.getByRole('button', { name: 'Muat ruangan uji' }));
+      await waitFor(() => assert.equal(view.getByRole('button', { name: 'Muat ruangan uji' }).disabled, false));
       // Actual room controls use the guarded local mutation endpoint. A writer
       // appearing after inspection must still block the delete transaction.
       fireEvent.change(view.getByRole('combobox', { name: 'Ruangan' }), { target: { value: roomId } });
@@ -751,6 +766,19 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       const previousConfirm = globalThis.confirm;
       globalThis.confirm = () => true;
       try {
+        const otherGate = randomUUID();
+        await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [otherRoomId, otherGate, randomUUID()]);
+        fireEvent.change(view.getByRole('combobox', { name: 'Karakter dummy' }), { target: { value: uiCharacterId } });
+        fireEvent.click(view.getByRole('button', { name: 'Hapus karakter dummy' }));
+        await view.findAllByText(/Karakter atau ruang sedang dipakai/);
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_room_members WHERE character_id=$1', [uiCharacterId])).rows[0].n, 2);
+        assert.equal((await http('POST', { gateId: otherGate, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
+        fireEvent.click(view.getByRole('button', { name: 'Periksa antrean aktif' }));
+        await waitFor(() => assert.equal(view.getByRole('combobox', { name: 'Karakter dummy' }).disabled, false));
+        fireEvent.click(view.getByRole('button', { name: 'Hapus karakter dummy' }));
+        await view.findAllByText(/Karakter dummy dihapus dari database uji/);
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM characters WHERE id=$1', [uiCharacterId])).rows[0].n, 0);
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_room_members WHERE character_id=$1', [uiCharacterId])).rows[0].n, 0);
         const protectedGate = randomUUID();
         await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, protectedGate, randomUUID()]);
         const priorCount = (await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n;
@@ -784,7 +812,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     await new Promise((resolve) => mock.close(resolve));
     if (schemaCreated) {
       await db.query('DELETE FROM brainstorm_rooms WHERE id=$1 OR id=$2', [roomId, otherRoomId]);
-      await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds]]);
+      await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds, uiCharacterId]]);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
       await db.query('DROP TABLE collaboration_legacy_resolutions, collaboration_room_creation_requests, collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_bubbles, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
