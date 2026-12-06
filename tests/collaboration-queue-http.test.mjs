@@ -37,12 +37,12 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     let body = '';
     for await (const chunk of req) body += chunk;
     providerBodies.push(JSON.parse(body));
-    providerCalls++;
+    const callNumber = ++providerCalls;
     if (holdNext) {
       holdNext = false;
       await new Promise((resolve) => { heldResponse = resolve; markCalled(); });
     }
-    if (providerCalls === failProviderCall) {
+    if (callNumber === failProviderCall) {
       if (failProviderStatus === 'disconnect') { res.destroy(); return; }
       if (failProviderStatus === 'invalid-json') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{invalid'); return; }
       if (failProviderStatus === 'empty-json') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{}'); return; }
@@ -51,7 +51,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       return;
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    const content = providerCalls === replyOverrideCall ? replyOverrideText : `Jawaban contoh nomor ${providerCalls}.`;
+    const content = callNumber === replyOverrideCall ? replyOverrideText : `Jawaban contoh nomor ${callNumber}.`;
     res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   const base = `${origin}/api/brainstorm/${roomId}/queue`;
@@ -771,6 +771,37 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal((await fiveClient.resolve(otherRoomId, preflightJob, 0, 'skip', 1)).changed, true);
       assert.equal((await fiveClient.finalize(otherRoomId, preflightJob)).result.kind, 'finalized');
       failProviderCall = null; replyOverrideCall = null;
+    }
+    // The original provider call is still in flight when the owner explicitly
+    // permits a retry. The old worker may finish, but cannot save or rotate.
+    for (const outcome of ['success', 'quota']) {
+      const replacedJob = randomUUID();
+      assert.equal((await http('POST', { action: 'create', jobId: replacedJob, content: '@Sherly retry eksplisit' }, auth, fiveBase)).status, 200);
+      const beforeReplaced = providerCalls;
+      if (outcome === 'quota') { failProviderStatus = 429; failProviderCall = beforeReplaced + 1; }
+      const started = new Promise((resolve) => { markCalled = resolve; });
+      holdNext = true;
+      const older = fiveClient.step(otherRoomId, replacedJob, 0, 0);
+      let timer;
+      try { await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('mock provider not reached')), 20000); })]); }
+      finally { clearTimeout(timer); }
+      await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [replacedJob]);
+      const status = await fiveClient.status(otherRoomId, replacedJob);
+      assert.equal(status.turns[0].status, 'uncertain');
+      assert.equal(status.turns[0].uncertaintyVersion, 1);
+      assert.equal(providerCalls, beforeReplaced + 1);
+      assert.equal((await fiveClient.resolve(otherRoomId, replacedJob, 0, 'retry', 1)).changed, true);
+      assert.equal((await fiveClient.step(otherRoomId, replacedJob, 0, 1)).result.kind, 'succeeded');
+      assert.equal(providerCalls, beforeReplaced + 2);
+      heldResponse(); heldResponse = undefined;
+      assert.equal((await older).result.kind, 'stale', outcome);
+      assert.equal(providerCalls, beforeReplaced + 2, `${outcome}: old request must not rotate`);
+      const saved = await db.query(`SELECT m.content FROM collaboration_turn_messages l
+        JOIN brainstorm_messages m ON m.id=l.message_id WHERE l.job_id=$1`, [replacedJob]);
+      assert.deepEqual(saved.rows.map((row) => row.content), [`Jawaban contoh nomor ${beforeReplaced + 2}.`]);
+      assert.equal((await fiveClient.resolve(otherRoomId, replacedJob, 0, 'retry', 1)).changed, false);
+      assert.equal((await fiveClient.finalize(otherRoomId, replacedJob)).result.kind, 'finalized');
+      failProviderCall = null;
     }
     // A definite quota rejection preserves the existing backup-key policy.
     const quotaJob = randomUUID();
