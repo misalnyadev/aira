@@ -1,7 +1,7 @@
 import { queuedUserPrompt } from "./userPrompt";
 import { claimNextTurn, finishTurn, markTurnUncertain, readClaimContext, type QueueClient } from "./store";
 import { generateCollaborationTurn } from "../collaborationTurn";
-import { safeFailureCategory } from "../collaborationReplySafety";
+import { isAmbiguousGenerationFailure, safeFailureCategory } from "../collaborationReplySafety";
 import type { Character } from "../chatEngine";
 import type { ChatTurn } from "../ai/types";
 
@@ -68,14 +68,14 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
   try {
     turn = await generateCollaborationTurn({ userId, roomId: context.roomId, character, members: room.members,
       mode: room.mode, sceneCanonical: room.sceneCanonical, index: claim.ordinal, total: context.total,
-      promptText, image, history, profile: room.profile, autoFallback: room.autoFallback,
+      promptText, image, history, profile: room.profile, autoFallback: room.autoFallback, stopOnAmbiguousError: true,
       setStage: (next) => { stage.current = next; } }, deps.turnDeps);
   } catch (error) {
     const category = stage.current === "generation" ? safeFailureCategory(error) : "unknown";
     // A provider timeout, connection failure, server failure or unknown error
     // cannot establish whether the paid call produced a result. Pause instead
     // of presenting it as a definite failure or advancing automatically.
-    if (stage.current === "generation" && ["timeout", "network", "provider_server", "unknown"].includes(category)) {
+    if (stage.current === "generation" && isAmbiguousGenerationFailure(error)) {
       const saved = await deps.withClient((client) => markTurnUncertain(client, key));
       return { kind: saved ? "uncertain" as const : "stale" as const, ordinal: claim.ordinal };
     }

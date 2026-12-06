@@ -64,6 +64,11 @@ export function safeFailureCategory(error: unknown): SafeAiFailureCategory {
   return "unknown";
 }
 
+/** Conservative local queue policy: these errors do not prove a paid call failed. */
+export function isAmbiguousGenerationFailure(error: unknown): boolean {
+  return ["timeout", "network", "provider_server", "unknown"].includes(safeFailureCategory(error));
+}
+
 /** Preserve only the safe category when turning a provider failure into a user-facing error. */
 export function wrapDiagnosticFailure(message: string, error: unknown): AiProviderError {
   return new AiProviderError(message, { diagnosticCategory: safeFailureCategory(error) });

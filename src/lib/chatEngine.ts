@@ -1,5 +1,5 @@
 import { splitCollaborationReply } from "@/lib/collaborationRoom";
-import { wrapDiagnosticFailure } from "@/lib/collaborationReplySafety";
+import { isAmbiguousGenerationFailure, wrapDiagnosticFailure } from "@/lib/collaborationReplySafety";
 import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { apiProviders, characters, contactMessages, messages, users, type ProviderType } from "@/db/schema";
@@ -366,6 +366,7 @@ export async function generateBubbles({
   userProfile,
   memoryExtras,
   callMode,
+  stopOnAmbiguousError = false,
 }: {
   userId: string;
   character: Character;
@@ -376,6 +377,8 @@ export async function generateBubbles({
   userProfile: UserProfile | null;
   memoryExtras?: MemoryPromptContext;
   callMode?: "video" | "audio";
+  /** Local queue experiment only; do not rotate or fall back after an ambiguous call. */
+  stopOnAmbiguousError?: boolean;
 }): Promise<GenerateBubblesResult> {
   const sceneAnchor = buildSceneContinuityAnchor(history, userText);
   const interactionMode = callMode
@@ -491,6 +494,10 @@ export async function generateBubbles({
           keyRotated: kIdx > 0,
         };
       } catch (err) {
+        // Preserve the safe diagnostic while stopping before any new key/provider call.
+        if (stopOnAmbiguousError && isAmbiguousGenerationFailure(err)) {
+          throw wrapDiagnosticFailure(toUserFacingError(err), err);
+        }
         if (
           !triedModelHeal &&
           err instanceof AiProviderError &&
