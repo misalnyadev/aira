@@ -2,12 +2,12 @@
 
 import { useEffect, useRef, useState } from "react";
 
-const storageKey = "local-room-create-request";
+export const roomCreationStorageKey = "local-room-create-request";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Local dummy-data harness. Only account and request IDs are stored, never the payload. */
-export function RoomCreatePanel({ deletionPending = false, operationBusy = false, acquireMutation, releaseMutation }: {
-  deletionPending?: boolean; operationBusy?: boolean; acquireMutation?: () => boolean; releaseMutation?: () => void;
+export function RoomCreatePanel({ deletionPending = false, operationBusy = false, acquireMutation, releaseMutation, onCreationMarkerChange }: {
+  deletionPending?: boolean; operationBusy?: boolean; acquireMutation?: () => boolean; releaseMutation?: () => void; onCreationMarkerChange?: (pending: boolean) => void;
 }) {
   const [ready, setReady] = useState(false);
   const [requestId, setRequestId] = useState("");
@@ -25,7 +25,7 @@ export function RoomCreatePanel({ deletionPending = false, operationBusy = false
     let active = true;
     async function initialize() {
       try {
-        const saved = window.sessionStorage.getItem(storageKey);
+        const saved = window.sessionStorage.getItem(roomCreationStorageKey);
         let record: { requestId: string; userId: string } | null = null;
         if (saved) {
           try { record = JSON.parse(saved); } catch { /* Old unscoped IDs must not be assigned to an account. */ }
@@ -62,7 +62,8 @@ export function RoomCreatePanel({ deletionPending = false, operationBusy = false
     try {
       const id = crypto.randomUUID();
       // Persist before any network call; failures must not fall through to POST.
-      window.sessionStorage.setItem(storageKey, JSON.stringify({ requestId: id, userId }));
+      window.sessionStorage.setItem(roomCreationStorageKey, JSON.stringify({ requestId: id, userId }));
+      onCreationMarkerChange?.(true);
       setRequestId(id); setSavedUserId(userId);
       try {
         const response = await fetch("/api/brainstorm/local-create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: id, expectedUserId: userId, title, mode, characterIds }) });
@@ -99,7 +100,8 @@ export function RoomCreatePanel({ deletionPending = false, operationBusy = false
       if (!response.ok || typeof identity.userId !== "string" || identity.userId.toLowerCase() !== savedUserId) {
         setNotice("Akun berubah atau tidak dapat diperiksa. ID tetap tersimpan; masuk kembali ke akun asal."); return;
       }
-      window.sessionStorage.removeItem(storageKey);
+      window.sessionStorage.removeItem(roomCreationStorageKey);
+      onCreationMarkerChange?.(false);
       setRequestId(""); setSavedUserId(""); setConfirmForget(false);
       setNotice("ID dilupakan secara manual. Periksa daftar ruang sebelum membuat ruang baru.");
     } catch { setNotice("Akun atau penyimpanan tidak dapat diperiksa. ID tetap tersimpan."); }

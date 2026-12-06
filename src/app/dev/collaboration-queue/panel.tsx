@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { BrainstormRoomView } from "@/components/BrainstormRoomView";
 import type { BrainstormMessage } from "@/types/chat";
 import { LegacyGatePanel } from "./legacy-gate-panel";
-import { RoomCreatePanel } from "./room-create-panel";
+import { RoomCreatePanel, roomCreationStorageKey } from "./room-create-panel";
 import { compressImageFile } from "@/lib/compressImage";
 import { runLocalQueue } from "@/lib/collaborationQueue/localRunner";
 import { LocalQueueClientError, localQueueClient, type LocalQueueStatus } from "@/lib/collaborationQueue/localClient";
@@ -38,6 +38,16 @@ export function LocalQueuePanel() {
     try { setRoomMutationPending(Boolean(window.sessionStorage.getItem(roomMutationKey))); }
     catch { setRoomMutationPending(true); }
   }, []);
+  // A retained creation ID may represent an in-flight request, even after reload.
+  const [roomCreationPending, setRoomCreationPending] = useState(true);
+  useEffect(() => {
+    try { setRoomCreationPending(window.sessionStorage.getItem(roomCreationStorageKey) !== null); }
+    catch { setRoomCreationPending(true); }
+  }, []);
+  function creationMarkerPresent() {
+    try { return window.sessionStorage.getItem(roomCreationStorageKey) !== null; }
+    catch { return true; }
+  }
   const [message, setMessage] = useState("");
   const [attachment, setAttachment] = useState<File | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -57,6 +67,9 @@ export function LocalQueuePanel() {
     membershipBusyRef.current = false; setMembershipBusy(false);
   }
   function performMembershipMutation(fn: () => Promise<void>) {
+    if (roomCreationPending || creationMarkerPresent()) {
+      setNotice("ID pembuatan ruang masih tersimpan atau tidak terbaca. Periksa hasil dan selesaikan pemulihan sebelum menghapus."); return;
+    }
     if (busyRef.current || !acquireMembershipMutation()) {
       setNotice("Pembuatan atau penghapusan lain masih diproses. Tunggu sebelum melanjutkan."); return;
     }
@@ -387,7 +400,7 @@ export function LocalQueuePanel() {
     <main className="mx-auto max-w-3xl space-y-4 p-4 text-sm">
       <h1 className="text-xl font-semibold">Uji lokal antrean kolaborasi</h1>
       <p>Halaman ini hanya untuk database uji lokal. Belum terhubung ke tampilan chat production. Lampiran diproses melalui upload yang ada.</p>
-      <RoomCreatePanel deletionPending={deletionPending} operationBusy={membershipBusy} acquireMutation={acquireMembershipMutation} releaseMutation={releaseMembershipMutation} />
+      <RoomCreatePanel deletionPending={deletionPending} operationBusy={membershipBusy} acquireMutation={acquireMembershipMutation} releaseMutation={releaseMembershipMutation} onCreationMarkerChange={setRoomCreationPending} />
       <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={loadRooms} disabled={busy}>Muat ruangan uji</button>
       <label className="block">Ruangan
         <select className="ml-2 max-w-full rounded border p-2" value={roomId} disabled={busy} onChange={(event) => {
@@ -411,6 +424,7 @@ export function LocalQueuePanel() {
         {lastJobId && <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" disabled={busy} onClick={() => inspect(roomId, lastJobId)}>Periksa ID terakhir</button>}
       </div>
       <p role="status">{notice}</p>
+      {roomCreationPending && <p>ID pembuatan ruang masih tersimpan atau penyimpanan tidak terbaca. Penghapusan panel dijeda; periksa hasil dan selesaikan pemulihan ID terlebih dahulu.</p>}
       {deletionPending && <p>Penulisan chat, langkah antrean, dan penghapusan panel dijeda sampai penanda penghapusan diperiksa dan dilepas secara manual.</p>}
       {roomId && <LegacyGatePanel key={roomId} roomId={roomId} />}
       {roomMutationPending && <section className="space-y-2 rounded border p-3" aria-label="Pemulihan hapus ruang atau riwayat">
@@ -424,12 +438,12 @@ export function LocalQueuePanel() {
       {room && <section className="space-y-2 rounded border p-3" aria-label="Hapus karakter dummy lokal">
         <p>Hanya database uji. Menghapus karakter berdampak ke semua ruang dan data terkait; file media tidak dihapus.</p>
         <label className="block">Karakter dummy
-          <select className="ml-2 rounded border p-2" value={deleteCharacterId} disabled={busy || needsCheck || legacyPending || deletionPending || membershipBusy} onChange={(event) => setDeleteCharacterId(event.target.value)}>
+          <select className="ml-2 rounded border p-2" value={deleteCharacterId} disabled={busy || needsCheck || legacyPending || deletionPending || membershipBusy || roomCreationPending} onChange={(event) => setDeleteCharacterId(event.target.value)}>
             <option value="">Pilih karakter</option>
             {room.members.map((member) => <option key={member.characterId} value={member.characterId}>{member.name}</option>)}
           </select>
         </label>
-        <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={!deleteCharacterId || busy || needsCheck || legacyPending || deletionPending || membershipBusy} onClick={deleteDummyCharacter}>Hapus karakter dummy</button>
+        <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={!deleteCharacterId || busy || needsCheck || legacyPending || deletionPending || membershipBusy || roomCreationPending} onClick={deleteDummyCharacter}>Hapus karakter dummy</button>
       </section>}
       {roomId && legacyPending && <div className="space-y-2 rounded border p-3">
         <p>Hasil mode lama belum pasti. Periksa gate dan riwayat; provider mungkin masih berjalan.</p>
