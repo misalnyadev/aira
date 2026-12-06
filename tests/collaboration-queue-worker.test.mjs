@@ -399,3 +399,30 @@ test('model healing requires current owned claim and unchanged character and pro
     assert.equal(await healClaimedProviderModel(db, { ...input, providerModel: 'new', characterModel: null, deadModel: 'new', replacement: 'later' }), false);
   } finally { await db.close(); }
 });
+
+test('memory toggle changed after room snapshot can leave in-flight prompt using old setting', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    let currentMemoryEnabled = true;
+    const originalLoadRoom = deps.loadRoom;
+    deps.loadRoom = async (...args) => {
+      const room = await originalLoadRoom(...args);
+      return { ...room, members: room.members.map((member, index) => index === 0
+        ? { ...member, memoryEnabled: currentMemoryEnabled } : member) };
+    };
+    let memoryReads = 0;
+    deps.turnDeps.pickProviderCandidates = async () => {
+      // Simulate a committed toggle after the worker loaded its room snapshot.
+      currentMemoryEnabled = false;
+      return [{ id: 'provider' }];
+    };
+    deps.turnDeps.buildMemoryExtrasForTurn = async () => {
+      memoryReads++;
+      return { memorySummary: 'synthetic memory marker' };
+    };
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+    assert.equal(currentMemoryEnabled, false);
+    assert.equal(memoryReads, 1);
+    assert.equal(calls[0].memoryExtras.memorySummary, 'synthetic memory marker');
+  } finally { await db.close(); }
+});
