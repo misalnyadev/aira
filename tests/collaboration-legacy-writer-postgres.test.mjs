@@ -134,7 +134,7 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.deepEqual(runResult.failed, [speakers[1]]);
     assert.equal(contexts[0].promptText, '@all dummy');
     assert.equal(contexts[0].history.length, 2);
-    assert.match(contexts[0].history[0].content, /ref.txt.*rujukan/);
+    assert.equal(contexts[0].history[0].content, 'pesan lama' + `\n\nIsi file "ref.txt":\n<isi-file>\nrujukan\n</isi-file>`);
     assert.equal(contexts[0].history[1].content, '[Talent 0]: jawaban lama');
     assert.deepEqual(contexts[1].history, [...contexts[0].history, { role: 'user', content: '@all dummy' }, { role: 'assistant', content: `[Talent 0]: reply ${speakers[0]}` }]);
     assert.deepEqual(contexts[2].history, contexts[1].history);

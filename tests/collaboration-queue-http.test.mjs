@@ -648,6 +648,53 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(providerCalls, beforeUploadedImage + 1);
     assert.ok(JSON.stringify(providerBodies[beforeUploadedImage].messages).includes(`data:image/png;base64,${imageData}`));
     assert.equal((await fiveClient.finalize(otherRoomId, uploadedJob)).result.kind, 'finalized');
+
+    // Fenced legacy experiment now runs the real collaboration generator, with
+    // the same dummy HTTP provider and five actual local character records.
+    const legacyChatUrl = `${origin}/api/brainstorm/${otherRoomId}/local-legacy-chat`;
+    const legacyGateUrl = `${origin}/api/brainstorm/${otherRoomId}/legacy-writer`;
+    assert.equal((await http('POST', { content: '@all' }, null, legacyChatUrl)).status, 404);
+    assert.equal((await http('POST', { content: '@all' }, `aisherly_session=${otherToken}`, legacyChatUrl)).status, 404);
+    assert.equal((await http('POST', { content: '@all' }, auth, legacyChatUrl, 'http://evil.example')).status, 403);
+    assert.equal((await http('POST', { content: ' ' }, auth, legacyChatUrl)).status, 400);
+    const beforeLegacy = providerCalls;
+    const legacyResult = await http('POST', { content: '@all diskusi lokal', attachmentName: 'ref.txt', attachmentText: 'bahan dummy lokal' }, auth, legacyChatUrl);
+    assert.equal(legacyResult.status, 200);
+    assert.equal(legacyResult.json.result.kind, 'completed');
+    assert.deepEqual(legacyResult.json.result.replies.map(row => row.characterId), allIds);
+    assert.equal(providerCalls - beforeLegacy, 5);
+    for (let index = 1; index < 5; index++) {
+      const transcript = JSON.stringify(providerBodies[beforeLegacy + index].messages);
+      assert.ok(transcript.includes('bahan dummy lokal'));
+      for (let prior = 0; prior < index; prior++) assert.ok(transcript.includes(`Jawaban contoh nomor ${beforeLegacy + prior + 1}`));
+    }
+    assert.equal((await http('GET', null, auth, `${legacyGateUrl}?gateId=${legacyResult.json.result.gateId}`)).json.resolution, 'finalized');
+    const beforeNoMentionLegacy = providerCalls;
+    assert.equal((await http('POST', { content: 'catatan tanpa mention' }, auth, legacyChatUrl)).json.result.kind, 'completed');
+    assert.equal(providerCalls, beforeNoMentionLegacy);
+
+    // The provider may still run after explicit revocation; its late result is
+    // fenced and no further talent is called. Queue cannot start while gated.
+    holdNext = true;
+    let startLegacy;
+    const startedLegacy = new Promise(resolve => { startLegacy = resolve; });
+    markCalled = startLegacy;
+    const beforeLateLegacy = providerCalls;
+    const pendingLegacy = http('POST', { content: '@all terlambat' }, auth, legacyChatUrl);
+    let legacyTimer;
+    try { await Promise.race([startedLegacy, new Promise((_, reject) => { legacyTimer = setTimeout(() => reject(new Error('legacy mock provider not reached')), 20000); })]); }
+    finally { clearTimeout(legacyTimer); }
+    const activeLegacy = (await http('GET', null, auth, legacyGateUrl)).json.gate;
+    assert.ok(activeLegacy?.gateId);
+    assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all antrean pesaing' }, auth, fiveBase)).status, 409);
+    assert.equal((await http('POST', { gateId: activeLegacy.gateId, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
+    heldResponse(); heldResponse = null;
+    assert.equal((await pendingLegacy).status, 409);
+    assert.equal(providerCalls, beforeLateLegacy + 1);
+    assert.equal((await http('GET', null, auth, `${legacyGateUrl}?gateId=${activeLegacy.gateId}`)).json.resolution, 'revoked');
+    const lateReply = await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND content=$2', [otherRoomId, `Jawaban contoh nomor ${beforeLateLegacy + 1}.`]);
+    assert.equal(lateReply.rows[0].n, 0);
+
   } finally {
     if (uploadedFilePath) await unlink(uploadedFilePath).catch((error) => { if (error.code !== 'ENOENT') throw error; });
     if (heldResponse) heldResponse();

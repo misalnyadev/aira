@@ -13,7 +13,7 @@ type Message = Parameters<typeof saveFencedLegacyUserWithMentions>[4];
 type Bubble = Parameters<typeof saveFencedLegacyReply>[5][number];
 type Dependencies = {
   withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T>;
-  generate(characterId: string, prior: readonly { characterId: string; bubbles: readonly Bubble[] }[], context: { promptText: string; history: readonly ChatTurn[] }): Promise<
+  generate(characterId: string, prior: readonly { characterId: string; bubbles: readonly Bubble[] }[], context: { promptText: string; history: readonly ChatTurn[]; index: number; total: number }): Promise<
     { kind: "success"; bubbles: readonly Bubble[] } | { kind: "failed" }
   >;
 };
@@ -31,15 +31,15 @@ export async function runFencedLegacyLocal(input: {
   const history: ChatTurn[] = user.value.history.map((item) => {
     if (item.role === "user") {
       const text = item.content || (item.image_url && !item.attachment_text ? "(mengirim gambar tanpa teks)" : "");
-      const file = item.attachment_text ? `Isi file "${item.attachment_name || "lampiran"}":\\n<isi-file>\\n${item.attachment_text}\\n</isi-file>` : "";
-      return { role: "user", content: [text, file].filter(Boolean).join("\\n\\n") };
+      const file = item.attachment_text ? `Isi file "${item.attachment_name || "lampiran"}":\n<isi-file>\n${item.attachment_text}\n</isi-file>` : "";
+      return { role: "user", content: [text, file].filter(Boolean).join("\n\n") };
     }
     return { role: "assistant", content: `[${names.get(item.character_id) ?? "Karakter"}]: ${item.content}` };
   });
   let addedSource = false;
   const replies: { characterId: string; bubbles: readonly Bubble[] }[] = [];
   const failed: string[] = [];
-  for (const characterId of user.value.selected) {
+  for (const [index, characterId] of user.value.selected.entries()) {
     const checked = await deps.withClient((client) => withLegacyWriter(client, roomId, userId, gate.token, async () => {
       const result = await client.query(`SELECT 1 FROM collaboration_legacy_participants p
         JOIN brainstorm_room_members m ON m.room_id=p.room_id AND m.character_id=p.character_id
@@ -49,7 +49,7 @@ export async function runFencedLegacyLocal(input: {
     }));
     if (checked.kind === "stale") return { kind: "stale" as const };
     // Revocation can race after this check; it does not cancel a provider call.
-    const generated = await deps.generate(characterId, replies.map((reply) => ({ characterId: reply.characterId, bubbles: reply.bubbles.map((bubble) => ({ ...bubble, createdAt: new Date(bubble.createdAt) })) })), { promptText, history: history.map((item) => ({ ...item })) });
+    const generated = await deps.generate(characterId, replies.map((reply) => ({ characterId: reply.characterId, bubbles: reply.bubbles.map((bubble) => ({ ...bubble, createdAt: new Date(bubble.createdAt) })) })), { promptText, history: history.map((item) => ({ ...item })), index, total: user.value.selected.length });
     if (generated.kind === "failed") { failed.push(characterId); continue; }
     const saved = await deps.withClient((client) => saveFencedLegacyReply(client, roomId, userId, gate.token, characterId, generated.bubbles));
     if (saved.kind === "stale") return { kind: "stale" as const };
