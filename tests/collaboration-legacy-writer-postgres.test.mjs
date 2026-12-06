@@ -174,7 +174,7 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [continuityRoom])).rows[0].n, 1);
 
     // Actual message/continuity persistence functions use one dedicated connection.
-    const { saveFencedLegacyUser, saveFencedLegacyReply, finalizeFencedLegacy } = await import('../src/lib/collaborationQueue/legacyFencedWrites.ts');
+    const { saveFencedLegacyUser, saveFencedLegacyReply, finalizeFencedLegacy, finalizeAndReleaseFencedLegacy } = await import('../src/lib/collaborationQueue/legacyFencedWrites.ts');
     const writeRoom = randomUUID(), speaker = randomUUID(), foreignCharacter = randomUUID(), addedCharacter = randomUUID(), stranger = randomUUID();
     await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode,title) VALUES($1,$2,'scene','write test')", [writeRoom, userId]);
     await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'speaker',true),($3,$2,'disabled',false),($4,$5,'foreign',true),($6,$2,'added',true)", [speaker, userId, disabledChar, foreignCharacter, stranger, addedCharacter]);
@@ -258,6 +258,58 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal((await saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, speaker, [{ content: 'stale reply', emotion: null, createdAt: time }])).kind, 'stale');
     assert.equal((await finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory)).kind, 'stale');
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [writeRoom])).rows[0].n, 3);
+
+    // Finalize continuity and release the gate in one transaction. A queue
+    // contender waits for the same room lock, then starts only after commit.
+    const atomicRoom = randomUUID(), atomicSpeaker = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode,title) VALUES($1,$2,'scene','atomic test')", [atomicRoom, userId]);
+    await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'atomic',true)", [atomicSpeaker, userId]);
+    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [atomicRoom, atomicSpeaker]);
+    const atomicGate = await acquireLegacyWriter(legacy, atomicRoom, userId);
+    const atomicSource = await saveFencedLegacyUser(legacy, atomicRoom, userId, atomicGate.token, { content: 'atomic user', imageUrl: null, attachmentName: null, attachmentText: null });
+    await saveFencedLegacyReply(legacy, atomicRoom, userId, atomicGate.token, atomicSpeaker, [{ content: 'atomic reply', emotion: null, createdAt: time }]);
+    const atomicMemory = { ...memoryInput, roomId: atomicRoom, sourceMessageId: atomicSource.value.id };
+    const atomicBefore = (await admin.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [atomicRoom])).rows[0].updated_at;
+    await admin.query(`CREATE FUNCTION fail_atomic_release() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.room_id='${atomicRoom}'::uuid THEN RAISE EXCEPTION 'release failure'; END IF; RETURN OLD; END $$`);
+    await admin.query('CREATE TRIGGER fail_atomic_release AFTER DELETE ON collaboration_legacy_writers FOR EACH ROW EXECUTE FUNCTION fail_atomic_release()');
+    await assert.rejects(finalizeAndReleaseFencedLegacy(legacy, atomicRoom, userId, atomicGate.token, atomicMemory), /release failure/);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [atomicRoom])).rows[0].n, 0);
+    assert.equal((await admin.query('SELECT continuity_finalized_at FROM collaboration_legacy_writers WHERE room_id=$1', [atomicRoom])).rows[0].continuity_finalized_at, null);
+    assert.equal((await admin.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [atomicRoom])).rows[0].updated_at.getTime(), atomicBefore.getTime());
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_bubbles WHERE room_id=$1', [atomicRoom])).rows[0].n, 1);
+    await admin.query('DROP TRIGGER fail_atomic_release ON collaboration_legacy_writers');
+    await admin.query('DROP FUNCTION fail_atomic_release()');
+    await admin.query(`CREATE FUNCTION wait_atomic_release() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.room_id='${atomicRoom}'::uuid THEN PERFORM pg_advisory_xact_lock(81234, 56790); END IF; RETURN OLD; END $$`);
+    await admin.query('CREATE TRIGGER wait_atomic_release AFTER DELETE ON collaboration_legacy_writers FOR EACH ROW EXECUTE FUNCTION wait_atomic_release()');
+    await admin.query('SELECT pg_advisory_lock(81234, 56790)');
+    let atomicFinalize, queueAfter;
+    try {
+      atomicFinalize = finalizeAndReleaseFencedLegacy(legacy, atomicRoom, userId, atomicGate.token, atomicMemory);
+      assert.equal(await waitBlocked(legacyPid), true);
+      const queueInput = { id: randomUUID(), roomId: atomicRoom, userId, content: 'after', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] };
+      queueAfter = createQueue(queued, queueInput);
+      assert.equal(await waitBlocked(queuedPid), true);
+    } finally { await admin.query('SELECT pg_advisory_unlock(81234, 56790)'); }
+    assert.equal((await atomicFinalize).kind, 'written');
+    assert.equal((await queueAfter).existing, false);
+    await admin.query('DROP TRIGGER wait_atomic_release ON collaboration_legacy_writers');
+    await admin.query('DROP FUNCTION wait_atomic_release()');
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [atomicRoom])).rows[0].n, 1);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [atomicRoom])).rows[0].n, 0);
+    assert.equal((await finalizeAndReleaseFencedLegacy(legacy, atomicRoom, userId, atomicGate.token, atomicMemory)).kind, 'stale');
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [atomicRoom])).rows[0].n, 1);
+
+    // The combined operation also releases a gate previously finalized by
+    // the older prototype, without writing continuity twice.
+    const prefinalRoom = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [prefinalRoom, userId]);
+    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [prefinalRoom, atomicSpeaker]);
+    const prefinalGate = await acquireLegacyWriter(legacy, prefinalRoom, userId);
+    const prefinalSource = await saveFencedLegacyUser(legacy, prefinalRoom, userId, prefinalGate.token, { content: 'no reply', imageUrl: null, attachmentName: null, attachmentText: null });
+    const prefinalInput = { ...memoryInput, roomId: prefinalRoom, sourceMessageId: prefinalSource.value.id };
+    assert.equal((await finalizeFencedLegacy(legacy, prefinalRoom, userId, prefinalGate.token, prefinalInput)).kind, 'written');
+    assert.equal((await finalizeAndReleaseFencedLegacy(legacy, prefinalRoom, userId, prefinalGate.token, prefinalInput)).value, 0);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [prefinalRoom])).rows[0].n, 0);
 
     // Snapshot failure rolls back the source message and gate linkage too.
     const failedRoom = randomUUID(), failedMember = randomUUID();

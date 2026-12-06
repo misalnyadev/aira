@@ -57,8 +57,20 @@ export async function saveFencedLegacyReply(client: PoolClient, roomId: string, 
   });
 }
 
-/** Uses the existing continuity behavior and updates the room in one fenced transaction. */
-export async function finalizeFencedLegacy(client: PoolClient, roomId: string, userId: string, token: string, input: Parameters<typeof recordRoomTurnContinuityMemories>[0]) {
+/** Existing experimental finalization retains the gate for explicit release. */
+export function finalizeFencedLegacy(client: PoolClient, roomId: string, userId: string, token: string, input: Parameters<typeof recordRoomTurnContinuityMemories>[0]) {
+  return finalizeLegacy(client, roomId, userId, token, input, false);
+}
+
+/**
+ * Experimental atomic finalization and gate release. Caller must guarantee all
+ * provider work has stopped. This cannot cancel an already running provider.
+ */
+export function finalizeAndReleaseFencedLegacy(client: PoolClient, roomId: string, userId: string, token: string, input: Parameters<typeof recordRoomTurnContinuityMemories>[0]) {
+  return finalizeLegacy(client, roomId, userId, token, input, true);
+}
+
+async function finalizeLegacy(client: PoolClient, roomId: string, userId: string, token: string, input: Parameters<typeof recordRoomTurnContinuityMemories>[0], release: boolean) {
   if (input.roomId !== roomId || input.userId !== userId) throw new Error("Invalid continuity scope");
   return fence(client, roomId, userId, token, async (db) => {
     const source = await client.query(`SELECT m.content,m.image_url,m.attachment_name,m.attachment_text,m.created_at,r.mode,r.scene_canonical,r.title,g.continuity_finalized_at FROM brainstorm_messages m JOIN brainstorm_rooms r ON r.id=m.room_id
@@ -66,7 +78,12 @@ export async function finalizeFencedLegacy(client: PoolClient, roomId: string, u
       WHERE m.id=$1 AND m.room_id=$2 AND m.role='user' AND r.user_id=$3 AND r.mode=$4`,
       [input.sourceMessageId, roomId, userId, input.sourceMode]);
     if (!source.rows.length) throw new Error("Invalid continuity source");
-    if (source.rows[0].continuity_finalized_at) return 0;
+    const releaseGate = async () => {
+      if (!release) return;
+      const deleted = await client.query("DELETE FROM collaboration_legacy_writers WHERE room_id=$1 AND token=$2 RETURNING room_id", [roomId, token]);
+      if (deleted.rows.length !== 1) throw new Error("Legacy gate changed");
+    };
+    if (source.rows[0].continuity_finalized_at) { await releaseGate(); return 0; }
     // Use the persisted original participant set, never the caller-supplied
     // list. Only currently owned characters with memory enabled receive it.
     const current = await client.query(`SELECT c.id,c.memory_enabled FROM collaboration_legacy_participants p
@@ -87,6 +104,7 @@ export async function finalizeFencedLegacy(client: PoolClient, roomId: string, u
     }, db);
     await db.update(brainstormRooms).set({ updatedAt: new Date() }).where(eq(brainstormRooms.id, roomId));
     await client.query("UPDATE collaboration_legacy_writers SET continuity_finalized_at=clock_timestamp() WHERE room_id=$1", [roomId]);
+    await releaseGate();
     return count;
   });
 }
