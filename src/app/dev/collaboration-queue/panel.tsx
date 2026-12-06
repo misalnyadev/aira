@@ -12,6 +12,7 @@ import { LocalQueueClientError, localQueueClient, type LocalQueueStatus } from "
 type Room = { id: string; title: string; mode?: "scene" | "brainstorm"; sceneCanonical?: boolean; members: { characterId: string; name: string; avatarUrl?: string | null; shortBio?: string }[] };
 type Message = { id: string; role: string; characterName?: string | null; content: string; imageUrl?: string | null; attachmentName?: string | null };
 const characterDeleteKey = "local-character-delete-pending";
+const roomMutationKey = "local-room-mutation-pending";
 const client = localQueueClient((url, options) => fetch(url, options));
 const labels: Record<LocalQueueStatus["turns"][number]["status"], string> = {
   waiting: "Menunggu", running: "Sedang diproses", succeeded: "Berhasil", failed: "Gagal", uncertain: "Hasil belum pasti", skipped: "Dilewati",
@@ -31,6 +32,11 @@ export function LocalQueuePanel() {
   useEffect(() => {
     try { setCharacterDeletePending(Boolean(window.sessionStorage.getItem(characterDeleteKey))); }
     catch { setCharacterDeletePending(true); }
+  }, []);
+  const [roomMutationPending, setRoomMutationPending] = useState(true);
+  useEffect(() => {
+    try { setRoomMutationPending(Boolean(window.sessionStorage.getItem(roomMutationKey))); }
+    catch { setRoomMutationPending(true); }
   }, []);
   const [message, setMessage] = useState("");
   const [attachment, setAttachment] = useState<File | null>(null);
@@ -229,15 +235,21 @@ export function LocalQueuePanel() {
   }
   function mutateRoom(action: "clear_history" | "delete_room") {
     if (!roomId || busyRef.current) return;
-    if (needsCheck || legacyPending) { setNotice("Periksa status dan selesaikan pemulihan sebelum menghapus."); return; }
+    if (needsCheck || legacyPending || roomMutationPending) { setNotice("Periksa status dan selesaikan pemulihan sebelum menghapus."); return; }
     if (action === "clear_history" && !window.confirm("Hapus semua riwayat ruang uji ini?")) return;
     void perform(async () => {
+      const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
+      const identity = await identityResponse.json().catch(() => null);
+      if (!identityResponse.ok || typeof identity?.userId !== "string") throw new Error("identity unavailable");
+      window.sessionStorage.setItem(roomMutationKey, JSON.stringify({ userId: identity.userId, roomId, action }));
+      setRoomMutationPending(true);
       const response = await fetch(`/api/brainstorm/${encodeURIComponent(roomId)}/idle-mutations`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, confirm: true }),
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, confirm: true, expectedUserId: identity.userId }),
       });
       if (response.status === 409) {
+        window.sessionStorage.removeItem(roomMutationKey); setRoomMutationPending(false);
         setNeedsCheck(true);
-        setNotice("Ruang sedang dipakai. Periksa antrean, gate dan riwayat sebelum menghapus."); return;
+        setNotice("Ruang sedang dipakai atau akun berubah. Periksa antrean, gate dan riwayat sebelum menghapus."); return;
       }
       const data = await response.json().catch(() => null);
       if (!response.ok || data?.completed !== true) throw new Error("mutation outcome uncertain");
@@ -245,6 +257,7 @@ export function LocalQueuePanel() {
       // their stale ID, but block future sends if tab storage cannot be updated.
       try { window.sessionStorage.removeItem(`local-queue-job:${roomId}`); }
       catch { setNeedsCheck(true); setNotice("Operasi selesai, tetapi penyimpanan tab gagal diperbarui. Periksa status sebelum melanjutkan."); return; }
+      window.sessionStorage.removeItem(roomMutationKey); setRoomMutationPending(false);
       setLastJobId(""); pendingDraft.current = ""; setQueue(null); setMessage(""); setAttachment(null);
       setMessages([]); setChatDraftVersion((value) => value + 1);
       if (fileInput.current) fileInput.current.value = "";
@@ -254,6 +267,27 @@ export function LocalQueuePanel() {
       } else {
         setNeedsCheck(false); setNotice("Riwayat ruang uji dibersihkan.");
       }
+    });
+  }
+  function clearRoomMutationPending() {
+    if (!roomMutationPending) return;
+    void perform(async () => {
+      const saved = JSON.parse(window.sessionStorage.getItem(roomMutationKey) || "null");
+      const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
+      const identity = await identityResponse.json().catch(() => null);
+      if (!identityResponse.ok || typeof saved?.userId !== "string" || typeof saved?.roomId !== "string" || !["clear_history", "delete_room"].includes(saved?.action) || identity?.userId !== saved.userId) {
+        setNotice("Penanda ruang tidak terbaca atau akun berubah. Masuk kembali ke akun asal dan periksa data secara manual."); return;
+      }
+      const response = await fetch("/api/brainstorm", { cache: "no-store" });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !Array.isArray(data?.rooms)) throw new Error("rooms unavailable");
+      setRooms(data.rooms);
+      if (!window.confirm(`Periksa ruang ${saved.roomId} dan riwayatnya secara manual. Permintaan ${saved.action === "clear_history" ? "hapus riwayat" : "hapus ruang"} sebelumnya mungkin masih berjalan; daftar ruang tidak membuktikan hasilnya. Hapus penanda tanpa mengirim ulang?`)) return;
+      // A completed deletion may have cascaded the stored job. Do not discard it
+      // automatically after an ambiguous result; require normal job inspection.
+      window.sessionStorage.removeItem(roomMutationKey);
+      setRoomMutationPending(false); setNeedsCheck(true);
+      setNotice("Penanda hapus ruang atau riwayat dihapus. Tidak ada permintaan yang dikirim ulang; periksa status dan riwayat.");
     });
   }
   function clearLegacyPending() {
@@ -361,6 +395,10 @@ export function LocalQueuePanel() {
       </div>
       <p role="status">{notice}</p>
       {roomId && <LegacyGatePanel key={roomId} roomId={roomId} />}
+      {roomMutationPending && <section className="space-y-2 rounded border p-3" aria-label="Pemulihan hapus ruang atau riwayat">
+        <p>Hasil hapus ruang atau riwayat belum pasti atau penyimpanan tab tidak dapat dibaca. Periksa akun dan data terkait; permintaan sebelumnya mungkin masih berjalan.</p>
+        <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy} onClick={clearRoomMutationPending}>Periksa dan hapus penanda ruang</button>
+      </section>}
       {characterDeletePending && <section className="space-y-2 rounded border p-3" aria-label="Pemulihan hapus karakter dummy">
         <p>Hasil hapus karakter belum pasti atau penyimpanan tab tidak dapat dibaca. Periksa akun, karakter dan semua ruang terkait; permintaan sebelumnya mungkin masih berjalan.</p>
         <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy} onClick={clearCharacterDeletePending}>Periksa dan hapus penanda karakter</button>

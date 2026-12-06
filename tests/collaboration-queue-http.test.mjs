@@ -217,6 +217,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { action: 'clear_history', confirm: true }, `aisherly_session=${otherToken}`, mutationUrl)).status, 404);
     assert.equal((await http('POST', { action: 'delete_room', confirm: true }, auth, mutationUrl, 'http://evil.example')).status, 403);
     assert.equal((await http('POST', { action: 'clear_history' }, auth, mutationUrl)).status, 400);
+    assert.equal((await http('POST', { action: 'clear_history', confirm: true, expectedUserId: otherUserId }, auth, mutationUrl)).status, 409);
     assert.equal((await http('POST', { action: 'unexpected', confirm: true }, auth, mutationUrl)).status, 400);
     assert.equal((await http('GET', null, null, gateUrl)).status, 404);
     assert.equal((await http('GET', null, `aisherly_session=${otherToken}`, gateUrl)).status, 404);
