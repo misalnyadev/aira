@@ -131,7 +131,7 @@ test('failed database save leaves a claim for explicit recovery, without retryin
   try {
     let requests = 0;
     const withClient = deps.withClient;
-    deps.withClient = async (fn) => { requests++; if (requests === 3) throw new Error('injected save failure'); return withClient(fn); };
+    deps.withClient = async (fn) => { requests++; if (requests === 4) throw new Error('injected save failure'); return withClient(fn); };
     await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), /save failure/);
     assert.equal(calls.length, 1);
     assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'running');
@@ -214,4 +214,46 @@ test('Gemini dummy empty or malformed success pauses the local queue without ano
       } finally { await db.close(); }
     }
   } finally { globalThis.fetch = originalFetch; }
+});
+
+
+test('expired claim during context preparation never starts the generator', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    deps.turnDeps.buildTeamMemoryContext = async () => {
+      await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+      return '';
+    };
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'stale');
+    assert.equal(calls.length, 0);
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
+    assert.equal(calls.length, 0);
+  } finally { await db.close(); }
+});
+
+test('identity correction does not start a second generator after losing the claim', async () => {
+  const { db, id, userId, deps } = await setup();
+  try {
+    let calls = 0;
+    deps.turnDeps.generateBubbles = async () => {
+      calls++;
+      await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+      return { bubbles: ['[Arka]: wrong identity'], fallbackUsed: false, keyRotated: false };
+    };
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'stale');
+    assert.equal(calls, 1);
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
+    assert.equal((await db.query("SELECT count(*)::int AS count FROM brainstorm_messages WHERE role='assistant'")).rows[0].count, 0);
+  } finally { await db.close(); }
+});
+
+test('preflight database failure does not start the generator', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    let requests = 0;
+    const withClient = deps.withClient;
+    deps.withClient = async (fn) => { requests++; if (requests === 3) throw new Error('preflight failed'); return withClient(fn); };
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'uncertain');
+    assert.equal(calls.length, 0);
+  } finally { await db.close(); }
 });

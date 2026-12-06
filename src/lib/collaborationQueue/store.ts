@@ -191,6 +191,16 @@ export async function resolveUncertainTurn(client: QueueClient, jobId: string, u
   });
 }
 
+/** Best-effort preflight only: the lease may still change after this query. */
+export async function isClaimActive(client: QueueClient, input: { jobId: string; userId: string; ordinal: number; claimId: string }) {
+  const result = await client.query(`SELECT 1 FROM collaboration_turns t
+    JOIN collaboration_jobs j ON j.id=t.job_id JOIN brainstorm_rooms r ON r.id=j.room_id
+    WHERE t.job_id=$1 AND t.ordinal=$2 AND t.claim_id=$3 AND t.status='running'
+      AND t.lease_until > clock_timestamp() AND j.status='active' AND r.user_id=$4`,
+    [input.jobId, input.ordinal, input.claimId, input.userId]);
+  return result.rows.length > 0;
+}
+
 /**
  * Load a claimed turn's source and ordered context. This is a preparation
  * primitive, not an API: callers still validate the room, member and media.

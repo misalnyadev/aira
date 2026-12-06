@@ -1,5 +1,5 @@
 import { queuedUserPrompt } from "./userPrompt";
-import { claimNextTurn, finishTurn, markTurnUncertain, readClaimContext, type QueueClient } from "./store";
+import { claimNextTurn, finishTurn, isClaimActive, markTurnUncertain, readClaimContext, type QueueClient } from "./store";
 import { generateCollaborationTurn } from "../collaborationTurn";
 import { isAmbiguousGenerationFailure, safeFailureCategory } from "../collaborationReplySafety";
 import type { Character } from "../chatEngine";
@@ -23,6 +23,8 @@ type Dependencies = {
   loadImage(imageUrl: string, userId: string): Promise<TurnInput["image"]>;
   turnDeps: TurnDeps;
 };
+
+class StaleClaimError extends Error {}
 
 /** One explicit request processes at most one talent; never schedules a retry. */
 export async function processQueuedTurn(jobId: string, userId: string, deps: Dependencies, expected: { ordinal: number; uncertaintyVersion: number }) {
@@ -69,8 +71,16 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
     turn = await generateCollaborationTurn({ userId, roomId: context.roomId, character, members: room.members,
       mode: room.mode, sceneCanonical: room.sceneCanonical, index: claim.ordinal, total: context.total,
       promptText, image, history, profile: room.profile, autoFallback: room.autoFallback, stopOnAmbiguousError: true,
-      setStage: (next) => { stage.current = next; } }, deps.turnDeps);
+      setStage: (next) => { stage.current = next; } }, {
+        ...deps.turnDeps,
+        generateBubbles: async (input) => {
+          // Preflight each identity attempt; this is not atomic with the provider call.
+          if (!await deps.withClient((client) => isClaimActive(client, key))) throw new StaleClaimError();
+          return deps.turnDeps.generateBubbles(input);
+        },
+      });
   } catch (error) {
+    if (error instanceof StaleClaimError) return { kind: "stale" as const, ordinal: claim.ordinal };
     const category = stage.current === "generation" ? safeFailureCategory(error) : "unknown";
     // A timeout, connection/server failure, empty response or unknown error
     // cannot establish whether the paid call produced a result. Pause instead
