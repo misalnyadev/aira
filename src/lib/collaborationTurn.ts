@@ -27,6 +27,7 @@ type TurnInput = {
   history: ChatTurn[];
   profile: GeneratorInput["userProfile"];
   autoFallback: boolean;
+  stopOnAmbiguousError?: boolean;
   setStage: (stage: "provider-selection" | "context" | "generation" | "save") => void;
 };
 
@@ -60,6 +61,7 @@ export async function generateCollaborationTurn(input: TurnInput, deps: Dependen
     attempts++;
     return deps.generateBubbles({
       userId, character, candidates, userText: promptText, image: input.image,
+      stopOnAmbiguousError: input.stopOnAmbiguousError,
       history: collaborationTranscript(input.history), userProfile: input.profile,
       memoryExtras: attempts === 1 ? extras : {
         ...extras,

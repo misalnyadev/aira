@@ -43,6 +43,7 @@ test('worker uses committed earlier replies and generates at most one turn per c
     assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
     assert.equal(calls.length, 1);
     assert.match(calls[0].userText, /file reference/);
+    assert.equal(calls[0].stopOnAmbiguousError, true);
     assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
     assert.equal(calls.length, 2);
     assert.match(calls[1].history[0].content, /Sherly/);

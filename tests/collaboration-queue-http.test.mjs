@@ -30,7 +30,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   const token = randomBytes(32).toString('hex'), otherToken = randomBytes(32).toString('hex');
   const sessionHash = (s) => createHash('sha256').update(s).digest('hex');
   let heldResponse, markCalled, holdNext = false;
-  let providerCalls = 0, failProviderCall = null;
+  let providerCalls = 0, failProviderCall = null, failProviderStatus = 400;
   const providerBodies = [];
   const mock = createServer(async (req, res) => {
     let body = '';
@@ -42,7 +42,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await new Promise((resolve) => { heldResponse = resolve; markCalled(); });
     }
     if (providerCalls === failProviderCall) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(failProviderStatus, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'mock failure' }));
       return;
     }
@@ -645,6 +645,36 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.ok(JSON.stringify(providerBodies[beforeFailure + 3].messages).includes(`Jawaban contoh nomor ${beforeFailure + 2}`));
     assert.ok(!JSON.stringify(providerBodies[beforeFailure + 3].messages).includes(`Jawaban contoh nomor ${beforeFailure + 3}`));
     assert.equal((await fiveClient.finalize(otherRoomId, failureJob)).result.kind, 'finalized');
+
+    // A server error must not rotate to a backup key or provider in the queue.
+    const backupProviderId = randomUUID();
+    await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
+    await db.query("INSERT INTO api_providers(id,user_id,type,label,model,base_url,api_key,is_default) VALUES($1,$2,'custom','backup-mock','mock-model',$3,'dummy-other',false)", [backupProviderId, userId, mockUrl]);
+    const ambiguousJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: ambiguousJob, content: '@Sherly uji error' }, auth, fiveBase)).status, 200);
+    const beforeAmbiguous = providerCalls;
+    failProviderStatus = 503; failProviderCall = beforeAmbiguous + 1;
+    const ambiguous = await fiveClient.step(otherRoomId, ambiguousJob, 0, 0);
+    assert.equal(ambiguous.result.kind, 'uncertain');
+    assert.equal(providerCalls, beforeAmbiguous + 1);
+    const ambiguousStatus = await fiveClient.status(otherRoomId, ambiguousJob);
+    assert.equal(ambiguousStatus.turns[0].status, 'uncertain');
+    assert.equal(ambiguousStatus.turns[0].uncertaintyVersion, 1);
+    assert.equal((await fiveClient.step(otherRoomId, ambiguousJob, 0, 1)).result.kind, 'uncertain');
+    assert.equal(providerCalls, beforeAmbiguous + 1);
+    assert.equal((await fiveClient.resolve(otherRoomId, ambiguousJob, 0, 'skip', 1)).changed, true);
+    assert.equal((await fiveClient.finalize(otherRoomId, ambiguousJob)).result.kind, 'finalized');
+    // A definite quota rejection preserves the existing backup-key policy.
+    const quotaJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: quotaJob, content: '@Sherly uji kuota' }, auth, fiveBase)).status, 200);
+    const beforeQuota = providerCalls;
+    failProviderStatus = 429; failProviderCall = beforeQuota + 1;
+    assert.equal((await fiveClient.step(otherRoomId, quotaJob, 0, 0)).result.kind, 'succeeded');
+    assert.equal(providerCalls, beforeQuota + 2);
+    assert.equal((await fiveClient.finalize(otherRoomId, quotaJob)).result.kind, 'finalized');
+    failProviderCall = null; failProviderStatus = 400;
+    await db.query('DELETE FROM api_providers WHERE id=$1', [backupProviderId]);
+    await db.query("UPDATE api_providers SET api_key='',backup_keys='[]' WHERE id=$1", [providerId]);
 
     // Upload a synthetic image via the same endpoint used by the local panel.
     const imageForm = new FormData();
