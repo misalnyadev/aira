@@ -693,13 +693,39 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       JOIN collaboration_jobs j ON j.user_message_id=m.source_message_id WHERE j.id=$1 AND m.character_id=$2`, [toggleJob, ids[0]])).rows[0].n, 0);
     await db.query("UPDATE characters SET memory_enabled=true,memory_summary='' WHERE id=$1", [ids[0]]);
 
+    // A response that needs identity correction causes a second request after
+    // the toggle is disabled; both calls currently reuse the original prompt.
+    const correctionToggleJob = randomUUID(), beforeCorrectionToggle = providerCalls;
+    await db.query("UPDATE characters SET memory_summary='SYNTHETIC_CORRECTION_TOGGLE_MARKER' WHERE id=$1", [ids[0]]);
+    assert.equal((await http('POST', { action: 'create', jobId: correctionToggleJob, content: '@Sherly uji toggle koreksi' }, auth, fiveBase)).status, 200);
+    replyOverrideCall = beforeCorrectionToggle + 1; replyOverrideText = '[Arka]: jawaban salah';
+    const correctionStarted = new Promise((resolve) => { markCalled = resolve; });
+    holdNext = true;
+    const correctionWorker = fiveClient.step(otherRoomId, correctionToggleJob, 0, 0);
+    let correctionTimer;
+    try { await Promise.race([correctionStarted, new Promise((_, reject) => { correctionTimer = setTimeout(() => reject(new Error('mock correction request not reached')), 20000); })]); }
+    finally { clearTimeout(correctionTimer); }
+    assert.equal((await http('PATCH', { memoryEnabled: false }, auth, `${origin}/api/characters/${ids[0]}`)).status, 200);
+    assert.equal((await db.query('SELECT memory_enabled FROM characters WHERE id=$1', [ids[0]])).rows[0].memory_enabled, false);
+    heldResponse(); heldResponse = undefined;
+    assert.equal((await correctionWorker).result.kind, 'succeeded');
+    assert.equal(providerCalls, beforeCorrectionToggle + 2);
+    for (const body of providerBodies.slice(beforeCorrectionToggle, beforeCorrectionToggle + 2)) {
+      assert.match(JSON.stringify(body.messages), /SYNTHETIC_CORRECTION_TOGGLE_MARKER/);
+    }
+    assert.equal((await fiveClient.finalize(otherRoomId, correctionToggleJob)).result.kind, 'finalized');
+    assert.equal((await db.query(`SELECT count(*)::int AS n FROM character_continuity_memories m
+      JOIN collaboration_jobs j ON j.user_message_id=m.source_message_id WHERE j.id=$1 AND m.character_id=$2`, [correctionToggleJob, ids[0]])).rows[0].n, 0);
+    replyOverrideCall = null;
+    await db.query("UPDATE characters SET memory_enabled=true,memory_summary='' WHERE id=$1", [ids[0]]);
+
     // A message without a mention is saved without starting any talent.
     const noMentionJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: noMentionJob, content: 'catatan tanpa mention' }, auth, fiveBase)).status, 200);
     const noMention = await fiveClient.status(otherRoomId, noMentionJob);
     assert.equal(noMention.status, 'completed');
     assert.deepEqual(noMention.turns, []);
-    assert.equal(providerCalls, beforeToggle + 1);
+    assert.equal(providerCalls, beforeCorrectionToggle + 2);
     assert.equal((await fiveClient.finalize(otherRoomId, noMentionJob)).result.kind, 'finalized');
 
     // A definite provider failure for the third talent does not block the remaining turns.
