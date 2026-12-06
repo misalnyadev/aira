@@ -12,7 +12,7 @@ test('local gate panel requires explicit inspection and confirmation, never retr
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   const { render, screen, fireEvent, waitFor, cleanup } = await import('@testing-library/react');
   const { LegacyGatePanel } = await import('../src/app/dev/collaboration-queue/legacy-gate-panel.tsx');
-  let gate = { gateId: 'gate-1', createdAt: '2026-01-01T00:00:00.000Z' }, mode = 'lost';
+  let gate = { gateId: 'gate-1', createdAt: '2026-01-01T00:00:00.000Z' }, mode = 'lost', resolution = 'revoked';
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     calls.push({ url, init });
@@ -23,6 +23,7 @@ test('local gate panel requires explicit inspection and confirmation, never retr
       if (mode === 'stale') return Response.json({}, { status: 409 });
       gate = null; return Response.json({ revoked: true });
     }
+    if (url.includes('?gateId=')) return Response.json({ resolution });
     return Response.json({ gate });
   };
   const click = (name) => fireEvent.click(screen.getByRole('button', { name }));
@@ -39,24 +40,35 @@ test('local gate panel requires explicit inspection and confirmation, never retr
     await screen.findByText(/Hasil pencabutan belum pasti/);
     assert.equal(calls.length, 2);
     assert.equal(screen.queryByRole('button', { name: 'Cabut gate yang diperiksa' }), null);
+    click('Periksa hasil gate terakhir');
+    await screen.findByText(/Pencabutan gate terakhir tercatat/);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].url, '/api/brainstorm/room%2F1/legacy-writer?gateId=gate-1');
+    resolution = 'unknown'; click('Periksa hasil gate terakhir');
+    await screen.findByText(/Tidak adanya catatan bukan bukti kegagalan/);
+    resolution = 'finalized'; click('Periksa hasil gate terakhir');
+    await screen.findByText(/tidak menjamin semua talent berhasil/);
+    resolution = 'active'; click('Periksa hasil gate terakhir');
+    await screen.findByText(/Gate terakhir masih aktif/);
     click('Periksa gate penulis lama');
     await screen.findByText(/Tidak ada gate saat pemeriksaan/);
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 7);
     gate = { gateId: 'gate-1', createdAt: '2026-01-01T00:00:00.000Z' }; mode = 'stale';
     await inspect(); confirm(); click('Cabut gate yang diperiksa');
     await screen.findByText(/Gate sudah berubah/);
-    assert.equal(calls.length, 5);
+    assert.equal(calls.length, 9);
     assert.equal(screen.queryByRole('checkbox'), null);
     await inspect(); confirm();
     view.rerender(React.createElement(LegacyGatePanel, { roomId: 'room-2', key: 'room-2' }));
     assert.equal(screen.queryByRole('checkbox'), null);
     assert.equal(screen.queryByText(/Gate dibuat:/), null);
-    assert.equal(calls.length, 6);
+    assert.equal(screen.queryByRole('button', { name: 'Periksa hasil gate terakhir' }), null);
+    assert.equal(calls.length, 10);
     mode = 'success'; await inspect(); confirm(); click('Cabut gate yang diperiksa');
     await screen.findByText(/Gate dicabut/);
     await waitFor(() => assert.equal(screen.queryByRole('checkbox'), null));
-    assert.equal(calls.length, 8);
-    assert.equal(calls[7].url, '/api/brainstorm/room-2/legacy-writer');
+    assert.equal(calls.length, 12);
+    assert.equal(calls[11].url, '/api/brainstorm/room-2/legacy-writer');
   } finally {
     cleanup(); dom.window.close(); globalThis.fetch = originalFetch;
     delete globalThis.window; delete globalThis.document; delete globalThis.IS_REACT_ACT_ENVIRONMENT;

@@ -302,6 +302,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await screen.findByText(/Hasil pencabutan belum pasti/);
       assert.equal(postCount, 1);
       assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [roomId])).rows[0].n, 0);
+      clickGate('Periksa hasil gate terakhir');
+      await screen.findByText(/Pencabutan gate terakhir tercatat/);
+      assert.equal(postCount, 1);
+      assert.match(screen.getByRole('status').textContent, /Provider mungkin masih berjalan/);
       clickGate('Periksa gate penulis lama');
       await screen.findByText(/Tidak ada gate saat pemeriksaan/);
       assert.equal(postCount, 1);

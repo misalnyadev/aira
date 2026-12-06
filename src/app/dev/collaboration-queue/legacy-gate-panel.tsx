@@ -8,6 +8,7 @@ const warning = "Panggilan provider mungkin masih berjalan atau sudah dikenakan 
 /** Manual local test only. Inspect again after any ambiguous or stale result. */
 export function LegacyGatePanel({ roomId }: { roomId: string }) {
   const [gate, setGate] = useState<Gate | null>(null);
+  const [lastGateId, setLastGateId] = useState("");
   const [checked, setChecked] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -24,8 +25,24 @@ export function LegacyGatePanel({ roomId }: { roomId: string }) {
       const data = await response.json();
       if (data.gate !== null && (typeof data.gate?.gateId !== "string" || typeof data.gate?.createdAt !== "string")) throw new Error("invalid status");
       setGate(data.gate); setChecked(true);
+      if (data.gate) setLastGateId(data.gate.gateId);
       setNotice(data.gate ? "Gate ditemukan. Periksa riwayat sebelum memutuskan." : "Tidak ada gate saat pemeriksaan. Tidak ada panggilan provider yang dijalankan.");
     } catch { setNotice("Status gate belum dapat dibaca. Periksa lagi sebelum mengambil keputusan."); }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+  async function inspectResolution() {
+    if (busyRef.current || !lastGateId) return;
+    busyRef.current = true; setBusy(true); setChecked(false); setGate(null); setConfirmed(false);
+    try {
+      const response = await fetch(`${url}?gateId=${encodeURIComponent(lastGateId)}`, { cache: "no-store" });
+      if (!response.ok) throw new Error("status failed");
+      const data = await response.json();
+      if (data.resolution === "active") setNotice("Gate terakhir masih aktif. Periksa gate dan riwayat sebelum mengambil keputusan.");
+      else if (data.resolution === "finalized") setNotice("Finalisasi gate terakhir tercatat. Ini tidak menjamin semua talent berhasil; periksa riwayat.");
+      else if (data.resolution === "revoked") setNotice("Pencabutan gate terakhir tercatat. Provider mungkin masih berjalan; periksa riwayat.");
+      else if (data.resolution === "unknown") setNotice("Hasil gate terakhir belum diketahui. Tidak adanya catatan bukan bukti kegagalan; periksa riwayat.");
+      else throw new Error("invalid status");
+    } catch { setNotice("Hasil gate terakhir belum dapat dibaca. Periksa lagi sebelum mengambil keputusan."); }
     finally { busyRef.current = false; setBusy(false); }
   }
   async function revoke() {
@@ -46,6 +63,8 @@ export function LegacyGatePanel({ roomId }: { roomId: string }) {
     <h2 className="font-semibold">Gate penulis lama (uji lokal)</h2>
     <p>{warning}</p>
     <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy} onClick={() => void inspect()}>Periksa gate penulis lama</button>
+    {lastGateId && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy} onClick={() => void inspectResolution()}>Periksa hasil gate terakhir</button>}
+    {lastGateId && <p>ID gate terakhir hanya diingat selama panel ini terbuka; setelah reload periksa riwayat secara manual.</p>}
     <p role="status">{notice}</p>
     {checked && gate && <div className="space-y-2">
       <p>Gate dibuat: {gate.createdAt}</p>
