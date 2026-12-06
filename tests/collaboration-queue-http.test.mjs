@@ -741,6 +741,33 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal(view.getByRole('textbox', { name: 'Pesan uji' }).disabled, true);
       assert.equal(modePosts, 1);
       assert.equal(providerCalls - beforePanel, 10);
+      // Actual room controls use the guarded local mutation endpoint. A writer
+      // appearing after inspection must still block the delete transaction.
+      fireEvent.change(view.getByRole('combobox', { name: 'Ruangan' }), { target: { value: roomId } });
+      fireEvent.click(view.getByRole('button', { name: 'Periksa antrean aktif' }));
+      await waitFor(() => assert.equal(view.getByRole('button', { name: 'Buka tampilan chat uji' }).disabled, false));
+      fireEvent.click(view.getByRole('button', { name: 'Buka tampilan chat uji' }));
+      modesDom.window.confirm = () => true;
+      const previousConfirm = globalThis.confirm;
+      globalThis.confirm = () => true;
+      try {
+        const protectedGate = randomUUID();
+        await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, protectedGate, randomUUID()]);
+        const priorCount = (await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n;
+        assert.ok(priorCount > 0);
+        fireEvent.click(view.getByRole('button', { name: 'Bersihkan' }));
+        await view.findAllByText(/Ruang sedang dipakai/);
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, priorCount);
+        assert.equal((await http('POST', { gateId: protectedGate, confirmProviderMayStillRun: true }, auth, `${origin}/api/brainstorm/${roomId}/legacy-writer`)).json.revoked, true);
+        fireEvent.click(view.getByRole('button', { name: 'Periksa antrean aktif' }));
+        await waitFor(() => assert.equal(view.getByRole('textbox', { name: 'Tulis pesan' }).disabled, false));
+        fireEvent.click(view.getByRole('button', { name: 'Bersihkan' }));
+        await view.findAllByText(/Riwayat ruang uji dibersihkan/);
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
+        fireEvent.click(view.getByRole('button', { name: 'Hapus meja' }));
+        await view.findByText(/Ruang uji dihapus/);
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [roomId])).rows[0].n, 0);
+      } finally { globalThis.confirm = previousConfirm; }
     } finally {
       await (await import('@testing-library/react')).act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
       cleanup();
