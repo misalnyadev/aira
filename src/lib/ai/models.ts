@@ -1,6 +1,7 @@
 import type { ProviderType } from "@/db/schema";
 import { PROVIDER_META, RECOMMENDED_MODELS } from "./providerDefaults";
 import { AiProviderError } from "./types";
+import { checkProviderPreflight } from "./providerPreflight";
 
 export type ModelOption = { id: string; label?: string };
 
@@ -240,12 +241,15 @@ export async function listProviderModels(
   type: ProviderType,
   keys: string[],
   baseUrl?: string | null,
-  timeoutMs = 8_000
+  timeoutMs = 8_000,
+  beforeProviderRequest?: () => Promise<boolean>
 ): Promise<ListedModelsResult> {
   const attempts = keys.length ? keys : [""];
   let lastError: unknown = null;
 
   for (let i = 0; i < attempts.length; i++) {
+    // Outside the retry catch so a lost claim or failed check cannot rotate keys.
+    await checkProviderPreflight(beforeProviderRequest);
     try {
       const models =
         type === "gemini"

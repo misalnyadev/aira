@@ -319,12 +319,14 @@ async function healDeadModelForCandidate({
   deadModel,
   keys,
   healProviderModel,
+  beforeProviderRequest,
 }: {
   userId: string;
   character: CharacterModelContext;
   candidate: Provider;
   deadModel: string;
   keys: string[];
+  beforeProviderRequest?: () => Promise<boolean>;
   healProviderModel?: (input: { candidate: Provider; character: CharacterModelContext; deadModel: string; replacement: string }) => Promise<boolean>;
 }): Promise<string | null> {
   try {
@@ -332,7 +334,8 @@ async function healDeadModelForCandidate({
       candidate.type as ProviderType,
       keys,
       candidate.baseUrl,
-      4_500
+      4_500,
+      beforeProviderRequest
     );
     const replacement = pickBestAvailableModel(models, candidate.type as ProviderType, null);
     if (!replacement || replacement === deadModel) return null;
@@ -357,7 +360,8 @@ async function healDeadModelForCandidate({
     }
 
     return replacement;
-  } catch {
+  } catch (error) {
+    if (error instanceof ProviderPreflightError) throw error;
     return null;
   }
 }
@@ -541,6 +545,7 @@ export async function generateBubbles({
             deadModel: activeModel,
             keys: attempts.slice(kIdx),
             healProviderModel,
+            beforeProviderRequest,
           });
           if (healed) {
             if (promotionExpectedModel === activeModel) promotionExpectedModel = healed;
