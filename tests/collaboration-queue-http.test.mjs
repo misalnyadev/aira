@@ -662,13 +662,44 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await fiveClient.status(otherRoomId, fiveJob)).continuityFinalized, false);
     assert.equal((await fiveClient.finalize(otherRoomId, fiveJob)).result.kind, 'finalized');
 
+    // Characterize a real settings API update after loadRoom has taken its
+    // snapshot, while the worker is blocked on provider selection.
+    const toggleJob = randomUUID(), beforeToggle = providerCalls;
+    await db.query("UPDATE characters SET memory_enabled=true,memory_summary='SYNTHETIC_TOGGLE_RACE_MARKER' WHERE id=$1", [ids[0]]);
+    assert.equal((await http('POST', { action: 'create', jobId: toggleJob, content: '@Sherly uji toggle' }, auth, fiveBase)).status, 200);
+    const lockPid = (await db.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    await db.query('BEGIN');
+    let toggleWorker;
+    try {
+      await db.query('LOCK TABLE api_providers IN ACCESS EXCLUSIVE MODE');
+      toggleWorker = fiveClient.step(otherRoomId, toggleJob, 0, 0);
+      let blocked = false;
+      for (let attempt = 0; attempt < 400; attempt++) {
+        const waiting = await db.query(`SELECT 1 FROM pg_locks
+          WHERE relation='api_providers'::regclass AND NOT granted AND $1 = ANY(pg_blocking_pids(pid))`, [lockPid]);
+        if (waiting.rows.length) { blocked = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(blocked, true, 'worker must wait for provider selection after loading the room');
+      const toggleResponse = await http('PATCH', { memoryEnabled: false }, auth, `${origin}/api/characters/${ids[0]}`);
+      assert.equal(toggleResponse.status, 200);
+      assert.equal((await db.query('SELECT memory_enabled FROM characters WHERE id=$1', [ids[0]])).rows[0].memory_enabled, false);
+    } finally { await db.query('COMMIT'); }
+    assert.equal((await toggleWorker).result.kind, 'succeeded');
+    assert.equal(providerCalls, beforeToggle + 1);
+    assert.match(JSON.stringify(providerBodies[beforeToggle].messages), /SYNTHETIC_TOGGLE_RACE_MARKER/);
+    assert.equal((await fiveClient.finalize(otherRoomId, toggleJob)).result.kind, 'finalized');
+    assert.equal((await db.query(`SELECT count(*)::int AS n FROM character_continuity_memories m
+      JOIN collaboration_jobs j ON j.user_message_id=m.source_message_id WHERE j.id=$1 AND m.character_id=$2`, [toggleJob, ids[0]])).rows[0].n, 0);
+    await db.query("UPDATE characters SET memory_enabled=true,memory_summary='' WHERE id=$1", [ids[0]]);
+
     // A message without a mention is saved without starting any talent.
     const noMentionJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: noMentionJob, content: 'catatan tanpa mention' }, auth, fiveBase)).status, 200);
     const noMention = await fiveClient.status(otherRoomId, noMentionJob);
     assert.equal(noMention.status, 'completed');
     assert.deepEqual(noMention.turns, []);
-    assert.equal(providerCalls - beforeFive, 5);
+    assert.equal(providerCalls, beforeToggle + 1);
     assert.equal((await fiveClient.finalize(otherRoomId, noMentionJob)).result.kind, 'finalized');
 
     // A definite provider failure for the third talent does not block the remaining turns.
