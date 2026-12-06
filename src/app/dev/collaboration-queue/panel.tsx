@@ -30,12 +30,12 @@ export function LocalQueuePanel() {
   // Fail closed until session storage has been checked, including after reload.
   const [characterDeletePending, setCharacterDeletePending] = useState(true);
   useEffect(() => {
-    try { setCharacterDeletePending(Boolean(window.sessionStorage.getItem(characterDeleteKey))); }
+    try { setCharacterDeletePending(window.sessionStorage.getItem(characterDeleteKey) !== null); }
     catch { setCharacterDeletePending(true); }
   }, []);
   const [roomMutationPending, setRoomMutationPending] = useState(true);
   useEffect(() => {
-    try { setRoomMutationPending(Boolean(window.sessionStorage.getItem(roomMutationKey))); }
+    try { setRoomMutationPending(window.sessionStorage.getItem(roomMutationKey) !== null); }
     catch { setRoomMutationPending(true); }
   }, []);
   // A retained creation ID may represent an in-flight request, even after reload.
@@ -408,7 +408,7 @@ export function LocalQueuePanel() {
           let remembered = "";
           try { remembered = window.sessionStorage.getItem(`local-queue-job:${selected}`) ?? ""; } catch { /* No persistent browser state. */ }
           let pending = true;
-          try { pending = Boolean(window.sessionStorage.getItem(`local-legacy-pending:${selected}`)); } catch { /* Block until storage is available. */ }
+          try { pending = window.sessionStorage.getItem(`local-legacy-pending:${selected}`) !== null; } catch { /* Block until storage is available. */ }
           setLegacyPending(pending); setChatView(false); setDeleteCharacterId("");
           setRoomId(selected); setQueue(null); setLastJobId(remembered); setMessages([]); setNeedsCheck(true);
           setMessage(""); setAttachment(null); pendingDraft.current = "";

@@ -27,7 +27,7 @@ export function RoomCreatePanel({ deletionPending = false, operationBusy = false
       try {
         const saved = window.sessionStorage.getItem(roomCreationStorageKey);
         let record: { requestId: string; userId: string } | null = null;
-        if (saved) {
+        if (saved !== null) {
           try { record = JSON.parse(saved); } catch { /* Old unscoped IDs must not be assigned to an account. */ }
           if (!record || !uuid.test(record.requestId) || !uuid.test(record.userId)) {
             if (active) setNotice("ID lama tidak memiliki akun yang pasti. Jangan membuat ruang; periksa penyimpanan tab uji.");
