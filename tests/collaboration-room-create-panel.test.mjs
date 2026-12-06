@@ -48,7 +48,10 @@ test('local room recovery keeps IDs scoped to account and never reposts after a 
     view = render(React.createElement(RoomCreatePanel)); await screen.findByText(/Ada permintaan sebelumnya/);
     // Session can also change after initial identity check; the server rejects GET.
     currentUser = other; click('Periksa hasil ruang'); await screen.findByText(/Akun berubah/);
-    currentUser = user; click('Periksa hasil ruang'); await screen.findByText(/Hasil belum diketahui/);
+    currentUser = user; view.rerender(React.createElement(RoomCreatePanel, { deletionPending: true }));
+    assert.equal(screen.getByRole('button', { name: 'Buat ruang dummy' }).disabled, true);
+    assert.equal(screen.getByRole('button', { name: 'Periksa hasil ruang' }).disabled, false);
+    click('Periksa hasil ruang'); await screen.findByText(/Hasil belum diketahui/);
     status = 'created'; click('Periksa hasil ruang'); await screen.findByText(new RegExp(`Ruang terkonfirmasi: ${roomId}`));
     assert.equal(calls.filter(c => c.options.method === 'POST').length, 1);
     fireEvent.click(screen.getByRole('checkbox'));

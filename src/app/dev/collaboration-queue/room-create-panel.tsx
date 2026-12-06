@@ -6,7 +6,7 @@ const storageKey = "local-room-create-request";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Local dummy-data harness. Only account and request IDs are stored, never the payload. */
-export function RoomCreatePanel() {
+export function RoomCreatePanel({ deletionPending = false }: { deletionPending?: boolean }) {
   const [ready, setReady] = useState(false);
   const [requestId, setRequestId] = useState("");
   const [userId, setUserId] = useState("");
@@ -50,7 +50,7 @@ export function RoomCreatePanel() {
   }, []);
 
   async function create() {
-    if (!ready || requestId || lock.current) return;
+    if (!ready || requestId || lock.current || deletionPending) return;
     const characterIds = members.split(/[\s,]+/).map(id => id.toLowerCase()).filter(Boolean);
     if (characterIds.length < (mode === "scene" ? 1 : 2) || characterIds.length > 5 || characterIds.some(id => !uuid.test(id)) || new Set(characterIds).size !== characterIds.length) {
       setNotice("Masukkan UUID unik: 1–5 untuk Adegan atau 2–5 untuk Brainstorm."); return;
@@ -106,10 +106,11 @@ export function RoomCreatePanel() {
   return <section className="space-y-2 rounded border p-3" aria-label="Pembuatan ruang uji">
     <h2 className="font-semibold">Buat ruang uji lokal</h2>
     <p>Hanya ID akun dan permintaan disimpan di tab ini, bukan judul atau pilihan anggota. Tidak ada pengiriman ulang otomatis.</p>
-    <label className="block">Mode <select value={mode} disabled={!ready || busy || Boolean(requestId)} onChange={e => setMode(e.target.value as "scene" | "brainstorm")}><option value="scene">Adegan</option><option value="brainstorm">Brainstorm</option></select></label>
-    <label className="block">Judul uji <input className="rounded border p-1" value={title} disabled={!ready || busy || Boolean(requestId)} onChange={e => setTitle(e.target.value)} /></label>
-    <label className="block">UUID anggota uji (sesuai urutan) <textarea className="block w-full rounded border p-1" value={members} disabled={!ready || busy || Boolean(requestId)} onChange={e => setMembers(e.target.value)} /></label>
-    <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" onClick={create} disabled={!ready || busy || Boolean(requestId)}>Buat ruang dummy</button>
+    {deletionPending && <p>Pembuatan ruang dijeda selama pemulihan penghapusan. Pemeriksaan ID yang sudah ada tetap tersedia.</p>}
+    <label className="block">Mode <select value={mode} disabled={!ready || busy || Boolean(requestId) || deletionPending} onChange={e => setMode(e.target.value as "scene" | "brainstorm")}><option value="scene">Adegan</option><option value="brainstorm">Brainstorm</option></select></label>
+    <label className="block">Judul uji <input className="rounded border p-1" value={title} disabled={!ready || busy || Boolean(requestId) || deletionPending} onChange={e => setTitle(e.target.value)} /></label>
+    <label className="block">UUID anggota uji (sesuai urutan) <textarea className="block w-full rounded border p-1" value={members} disabled={!ready || busy || Boolean(requestId) || deletionPending} onChange={e => setMembers(e.target.value)} /></label>
+    <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" onClick={create} disabled={!ready || busy || Boolean(requestId) || deletionPending}>Buat ruang dummy</button>
     {requestId && <div className="space-y-2">
       <p>ID permintaan: {requestId}</p>
       <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || savedUserId !== userId} onClick={inspect}>Periksa hasil ruang</button>
