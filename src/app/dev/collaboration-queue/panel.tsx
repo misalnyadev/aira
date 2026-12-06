@@ -51,6 +51,8 @@ export function LocalQueuePanel() {
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const [notice, setNotice] = useState("Masuk ke akun uji, lalu muat daftar ruangan. Jangan gunakan data asli.");
   const [needsCheck, setNeedsCheck] = useState(false);
+  // A missing deletion response can affect more than the currently selected room.
+  const deletionPending = roomMutationPending || characterDeletePending;
   const room = rooms.find((item) => item.id === roomId);
   const next = queue?.turns.find((turn) => !["succeeded", "failed", "skipped"].includes(turn.status));
   const name = (id: string) => room?.members.find((member) => member.characterId === id)?.name ?? "Talent";
@@ -98,7 +100,7 @@ export function LocalQueuePanel() {
   }
   async function sendDraft(draft: string, attachment: File | null): Promise<string | null> {
     const text = draft.trim();
-    if (!roomId || (!text && !attachment) || (queue && !queue.continuityFinalized) || needsCheck || busyRef.current) return "Periksa status sebelum mengirim.";
+    if (!roomId || (!text && !attachment) || (queue && !queue.continuityFinalized) || needsCheck || deletionPending || busyRef.current) return "Periksa status dan pemulihan penghapusan sebelum mengirim.";
     busyRef.current = true; setBusy(true);
     try {
       let payload: { imageUrl?: string; attachmentName?: string; attachmentText?: string } = {};
@@ -185,7 +187,7 @@ export function LocalQueuePanel() {
     } finally { busyRef.current = false; setBusy(false); }
   }
   function deleteDummyCharacter() {
-    if (!roomId || !deleteCharacterId || busyRef.current || needsCheck || legacyPending || characterDeletePending) return;
+    if (!roomId || !deleteCharacterId || busyRef.current || needsCheck || legacyPending || deletionPending) return;
     if (!window.confirm("Hapus karakter dummy dari database uji? Keanggotaan dan data terkait dapat ikut terhapus di semua ruang. File media tidak dihapus.")) return;
     void perform(async () => {
       const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
@@ -235,7 +237,7 @@ export function LocalQueuePanel() {
   }
   function mutateRoom(action: "clear_history" | "delete_room") {
     if (!roomId || busyRef.current) return;
-    if (needsCheck || legacyPending || roomMutationPending) { setNotice("Periksa status dan selesaikan pemulihan sebelum menghapus."); return; }
+    if (needsCheck || legacyPending || deletionPending) { setNotice("Periksa status dan selesaikan pemulihan sebelum menghapus."); return; }
     if (action === "clear_history" && !window.confirm("Hapus semua riwayat ruang uji ini?")) return;
     void perform(async () => {
       const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
@@ -318,7 +320,7 @@ export function LocalQueuePanel() {
     });
   }
   function step() {
-    if (!roomId || !queue || next?.status !== "waiting") return;
+    if (!roomId || !queue || next?.status !== "waiting" || needsCheck || deletionPending) return;
     void perform(async () => {
       const result = await client.step(roomId, queue.jobId, next.ordinal, next.uncertaintyVersion);
       const status = await client.status(roomId, queue.jobId);
@@ -331,7 +333,7 @@ export function LocalQueuePanel() {
     });
   }
   function runWaiting() {
-    if (!roomId || !queue || next?.status !== "waiting" || needsCheck) return;
+    if (!roomId || !queue || next?.status !== "waiting" || needsCheck || deletionPending) return;
     void perform(async () => {
       const result = await runLocalQueue(client, roomId, queue.jobId, {
         shouldContinue: () => mountedRef.current,
@@ -346,7 +348,7 @@ export function LocalQueuePanel() {
     });
   }
   function finalize() {
-    if (!roomId || !queue || queue.status !== "completed" || queue.continuityFinalized) return;
+    if (!roomId || !queue || queue.status !== "completed" || queue.continuityFinalized || needsCheck || deletionPending) return;
     void perform(async () => {
       const result = await client.finalize(roomId, queue.jobId);
       const status = await client.status(roomId, queue.jobId);
@@ -356,7 +358,7 @@ export function LocalQueuePanel() {
     });
   }
   function resolve(choice: "retry" | "skip") {
-    if (!roomId || !queue || next?.status !== "uncertain") return;
+    if (!roomId || !queue || next?.status !== "uncertain" || needsCheck || deletionPending) return;
     void perform(async () => {
       const result = await client.resolve(roomId, queue.jobId, next.ordinal, choice, next.uncertaintyVersion);
       const status = await client.status(roomId, queue.jobId);
@@ -394,6 +396,7 @@ export function LocalQueuePanel() {
         {lastJobId && <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" disabled={busy} onClick={() => inspect(roomId, lastJobId)}>Periksa ID terakhir</button>}
       </div>
       <p role="status">{notice}</p>
+      {deletionPending && <p>Penulisan chat, langkah antrean, dan penghapusan panel dijeda sampai penanda penghapusan diperiksa dan dilepas secara manual.</p>}
       {roomId && <LegacyGatePanel key={roomId} roomId={roomId} />}
       {roomMutationPending && <section className="space-y-2 rounded border p-3" aria-label="Pemulihan hapus ruang atau riwayat">
         <p>Hasil hapus ruang atau riwayat belum pasti atau penyimpanan tab tidak dapat dibaca. Periksa akun dan data terkait; permintaan sebelumnya mungkin masih berjalan.</p>
@@ -406,12 +409,12 @@ export function LocalQueuePanel() {
       {room && <section className="space-y-2 rounded border p-3" aria-label="Hapus karakter dummy lokal">
         <p>Hanya database uji. Menghapus karakter berdampak ke semua ruang dan data terkait; file media tidak dihapus.</p>
         <label className="block">Karakter dummy
-          <select className="ml-2 rounded border p-2" value={deleteCharacterId} disabled={busy || needsCheck || legacyPending || characterDeletePending} onChange={(event) => setDeleteCharacterId(event.target.value)}>
+          <select className="ml-2 rounded border p-2" value={deleteCharacterId} disabled={busy || needsCheck || legacyPending || deletionPending} onChange={(event) => setDeleteCharacterId(event.target.value)}>
             <option value="">Pilih karakter</option>
             {room.members.map((member) => <option key={member.characterId} value={member.characterId}>{member.name}</option>)}
           </select>
         </label>
-        <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={!deleteCharacterId || busy || needsCheck || legacyPending || characterDeletePending} onClick={deleteDummyCharacter}>Hapus karakter dummy</button>
+        <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={!deleteCharacterId || busy || needsCheck || legacyPending || deletionPending} onClick={deleteDummyCharacter}>Hapus karakter dummy</button>
       </section>}
       {roomId && legacyPending && <div className="space-y-2 rounded border p-3">
         <p>Hasil mode lama belum pasti. Periksa gate dan riwayat; provider mungkin masih berjalan.</p>
@@ -422,17 +425,17 @@ export function LocalQueuePanel() {
         <ol className="list-inside list-decimal">
           {queue.turns.map((turn) => <li key={turn.ordinal}>{name(turn.characterId)}: {labels[turn.status]}{turn.failureReason ? ` (${turn.failureReason})` : ""}</li>)}
         </ol>
-        {queue.status === "completed" && !queue.continuityFinalized && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={finalize}>Selesaikan kesinambungan</button>}
+        {queue.status === "completed" && !queue.continuityFinalized && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={finalize}>Selesaikan kesinambungan</button>}
         {next?.status === "waiting" && <div className="flex flex-wrap gap-2">
-          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={step}>Jalankan satu giliran</button>
-          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={runWaiting}>Jalankan hingga berhenti</button>
+          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={step}>Jalankan satu giliran</button>
+          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={runWaiting}>Jalankan hingga berhenti</button>
         </div>}
         {next?.status === "running" && <p>Giliran masih berjalan. Periksa status lagi tanpa mengirim ulang.</p>}
         {next?.status === "uncertain" && <div className="space-y-2">
           <p>Hasil belum pasti. Mencoba ulang dapat memanggil provider dan memakai kuota lagi.</p>
           <div className="flex gap-2">
-            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={() => resolve("retry")}>Izinkan coba lagi</button>
-            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck} onClick={() => resolve("skip")}>Lewati giliran</button>
+            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={() => resolve("retry")}>Izinkan coba lagi</button>
+            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={() => resolve("skip")}>Lewati giliran</button>
           </div>
         </div>}
       </section>}
@@ -442,7 +445,7 @@ export function LocalQueuePanel() {
         {messages.map((item) => <p key={item.id}><strong>{item.role === "user" ? "Pengguna" : item.characterName || "Talent"}:</strong> {item.content}{item.attachmentName ? ` (Lampiran: ${item.attachmentName})` : ""}{item.imageUrl ? " (Lampiran gambar)" : ""}</p>)}
       </section>}
       <label className="block">Mode uji
-        <select className="ml-2 rounded border p-2" value={mode} disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} onChange={(event) => setMode(event.target.value === "legacy" ? "legacy" : "queue")}>
+        <select className="ml-2 rounded border p-2" value={mode} disabled={!roomId || busy || needsCheck || deletionPending || Boolean(queue && !queue.continuityFinalized)} onChange={(event) => setMode(event.target.value === "legacy" ? "legacy" : "queue")}>
           <option value="queue">Antrean</option>
           <option value="legacy">Mode lama berpagar</option>
         </select>
@@ -453,7 +456,7 @@ export function LocalQueuePanel() {
           sceneCanonical={room.sceneCanonical === true}
           members={room.members.map((member) => ({ ...member, avatarUrl: member.avatarUrl ?? null, shortBio: member.shortBio ?? "" }))}
           messages={messages.map((item) => ({ ...item, roomId, role: item.role === "user" ? "user" : "assistant", characterId: "characterId" in item && typeof item.characterId === "string" ? item.characterId : null, imageUrl: item.imageUrl ?? null, createdAt: "createdAt" in item && typeof item.createdAt === "string" ? item.createdAt : "" })) as BrainstormMessage[]}
-          notice={notice} hasOlder={false} onLoadOlder={() => {}} isTyping={busy || needsCheck || Boolean(queue && !queue.continuityFinalized)}
+          notice={notice} hasOlder={false} onLoadOlder={() => {}} isTyping={busy || needsCheck || deletionPending || Boolean(queue && !queue.continuityFinalized)}
           typingLabel={busy ? "Memproses uji lokal" : "Periksa status di atas"} characters={[]}
           onBack={() => setChatView(false)} onClear={() => mutateRoom("clear_history")}
           onDeleteRoom={() => mutateRoom("delete_room")} onSend={sendDraft}
@@ -461,13 +464,13 @@ export function LocalQueuePanel() {
       </div>}
       {!chatView && <>
       <label className="block">Pesan uji
-        <textarea className="mt-1 block w-full rounded border p-2" value={message} onChange={(event) => setMessage(event.target.value)} disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} />
+        <textarea className="mt-1 block w-full rounded border p-2" value={message} onChange={(event) => setMessage(event.target.value)} disabled={!roomId || busy || needsCheck || deletionPending || Boolean(queue && !queue.continuityFinalized)} />
       </label>
       <label className="block">Lampiran uji (gambar, PDF, TXT, MD, CSV, JSON)
-        <input ref={fileInput} className="mt-1 block" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json" disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} onChange={(event) => setAttachment(event.target.files?.[0] ?? null)} />
+        <input ref={fileInput} className="mt-1 block" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json" disabled={!roomId || busy || needsCheck || deletionPending || Boolean(queue && !queue.continuityFinalized)} onChange={(event) => setAttachment(event.target.files?.[0] ?? null)} />
       </label>
       {attachment && <p>File dipilih: {attachment.name}</p>}
-      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={() => void sendDraft(message, attachment)} disabled={!roomId || (!message.trim() && !attachment) || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)}>Simpan pesan uji</button>
+      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={() => void sendDraft(message, attachment)} disabled={!roomId || (!message.trim() && !attachment) || busy || needsCheck || deletionPending || Boolean(queue && !queue.continuityFinalized)}>Simpan pesan uji</button>
       </>}
     </main>
   );
