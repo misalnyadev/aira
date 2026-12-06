@@ -1,3 +1,4 @@
+import { selectMentionedTalents } from "@/lib/talentMentions";
 import { eq } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { PoolClient } from "pg";
@@ -21,17 +22,29 @@ type Reply = { content: string; emotion: string | null; createdAt: Date };
 
 /** Input must already be validated, including attachment ownership. */
 export async function saveFencedLegacyUser(client: PoolClient, roomId: string, userId: string, token: string, message: UserMessage) {
-  return fence(client, roomId, userId, token, async (db) => {
-    const gate = await client.query("SELECT source_message_id FROM collaboration_legacy_writers WHERE room_id=$1", [roomId]);
-    if (gate.rows[0]?.source_message_id) throw new Error("Legacy source already saved");
-    const members = await client.query(`SELECT m.character_id,c.user_id FROM brainstorm_room_members m
-      JOIN characters c ON c.id=m.character_id WHERE m.room_id=$1 ORDER BY m.character_id FOR SHARE OF m,c`, [roomId]);
-    if (!members.rows.length || members.rows.length > 5 || members.rows.some((member) => member.user_id !== userId)) throw new Error("Invalid room members");
-    const [row] = await db.insert(brainstormMessages).values({ roomId, role: "user", ...message }).returning();
-    await client.query("UPDATE collaboration_legacy_writers SET source_message_id=$2 WHERE room_id=$1", [roomId, row.id]);
-    for (const member of members.rows) await client.query("INSERT INTO collaboration_legacy_participants(room_id,character_id) VALUES($1,$2)", [roomId, member.character_id]);
-    return row;
-  });
+  return fence(client, roomId, userId, token, async (db) => (await saveSource(client, db, roomId, userId, message, false)).message);
+}
+
+/** Resolve mention selection in the same fenced transaction as the source and participant snapshot. */
+export async function saveFencedLegacyUserWithMentions(client: PoolClient, roomId: string, userId: string, token: string, message: UserMessage, mode: "scene" | "brainstorm") {
+  return fence(client, roomId, userId, token, (db) => saveSource(client, db, roomId, userId, message, true, mode));
+}
+
+async function saveSource(client: PoolClient, db: NodePgDatabase, roomId: string, userId: string, message: UserMessage, resolve: boolean, mode?: "scene" | "brainstorm") {
+  const gate = await client.query("SELECT source_message_id FROM collaboration_legacy_writers WHERE room_id=$1", [roomId]);
+  if (gate.rows[0]?.source_message_id) throw new Error("Legacy source already saved");
+  if (resolve) {
+    const room = await client.query("SELECT mode FROM brainstorm_rooms WHERE id=$1 AND user_id=$2", [roomId, userId]);
+    if (room.rows[0]?.mode !== mode) throw new Error("Invalid room mode");
+  }
+  const members = await client.query(`SELECT m.character_id,c.user_id,c.name FROM brainstorm_room_members m
+    JOIN characters c ON c.id=m.character_id WHERE m.room_id=$1 ORDER BY m.created_at,m.id FOR SHARE OF m,c`, [roomId]);
+  if (members.rows.length < (resolve && mode === "brainstorm" ? 2 : 1) || members.rows.length > 5 || members.rows.some((member) => member.user_id !== userId)) throw new Error("Invalid room members");
+  const selected = resolve ? selectMentionedTalents(message.content, members.rows.map((member) => ({ id: member.character_id as string, name: member.name as string }))).map((member) => member.id) : [];
+  const [row] = await db.insert(brainstormMessages).values({ roomId, role: "user", ...message }).returning();
+  await client.query("UPDATE collaboration_legacy_writers SET source_message_id=$2 WHERE room_id=$1", [roomId, row.id]);
+  for (const member of members.rows) await client.query("INSERT INTO collaboration_legacy_participants(room_id,character_id) VALUES($1,$2)", [roomId, member.character_id]);
+  return { message: row, selected };
 }
 
 /** Save a complete talent turn atomically; publish only after this returns written. */
