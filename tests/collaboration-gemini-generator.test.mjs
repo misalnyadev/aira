@@ -116,3 +116,50 @@ test('default generator behavior still rotates and falls back after Gemini 503',
     assert.deepEqual(calls.map((call) => call.key), ['primary-dummy', 'backup-dummy', undefined]);
   } finally { globalThis.fetch = savedFetch; db.execute = savedExecute; await pool.end(); }
 });
+
+test('queue preflight gates every model discovery request after a 404', async () => {
+  const savedFetch = globalThis.fetch, savedExecute = db.execute;
+  db.execute = async () => ({ rows: [] });
+  try {
+    for (const [allowed, checkError] of [[1, false], [2, false], [2, true]]) {
+      const calls = [];
+      let checks = 0, heals = 0;
+      globalThis.fetch = async (url) => {
+        calls.push(String(url));
+        return new Response('dummy', { status: calls.length === 1 ? 404 : 429 });
+      };
+      await assert.rejects(generateBubbles({ ...input, stopOnAmbiguousError: true,
+        beforeProviderRequest: async () => {
+          checks++;
+          if (checks <= allowed) return true;
+          if (checkError) throw new Error('private database error');
+          return false;
+        },
+        healProviderModel: async () => { heals++; return true; },
+      }), (error) => error.constructor.name === 'ProviderPreflightError' &&
+        error.claimLost === !checkError && !error.message.includes('private'));
+      assert.equal(checks, allowed + 1);
+      assert.equal(calls.length, allowed);
+      assert.match(calls[0], /generateContent/);
+      if (allowed === 2) assert.match(calls[1], /models\?pageSize/);
+      assert.equal(heals, 0);
+    }
+  } finally { globalThis.fetch = savedFetch; db.execute = savedExecute; }
+});
+
+test('model discovery keeps default key rotation without queue preflight', async () => {
+  const { listProviderModels } = await import('../src/lib/ai/models.ts');
+  const savedFetch = globalThis.fetch;
+  try {
+    for (const type of ['gemini', 'custom']) {
+      let calls = 0;
+      globalThis.fetch = async () => ++calls === 1
+        ? new Response('dummy', { status: 429 })
+        : Response.json(type === 'gemini' ? { models: [{ name: 'models/new-chat' }] } : { data: [{ id: 'new-chat' }] });
+      const result = await listProviderModels(type, ['dummy-primary', 'dummy-backup'], 'https://dummy.invalid/v1');
+      assert.equal(calls, 2);
+      assert.equal(result.usedKeyIndex, 1);
+      assert.equal(result.models[0].id, 'new-chat');
+    }
+  } finally { globalThis.fetch = savedFetch; }
+});
