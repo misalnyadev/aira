@@ -257,3 +257,66 @@ test('preflight database failure does not start the generator', async () => {
     assert.equal(calls.length, 0);
   } finally { await db.close(); }
 });
+
+test('recovered claim fences an older worker still preparing context', async () => {
+  const { db, id, userId, deps } = await setup();
+  let releaseOld;
+  const waitOld = new Promise((resolve) => { releaseOld = resolve; });
+  let signalReady;
+  const oldReady = new Promise((resolve) => { signalReady = resolve; });
+  try {
+    let oldCalls = 0, newCalls = 0;
+    const oldDeps = { ...deps, turnDeps: { ...deps.turnDeps,
+      buildTeamMemoryContext: async () => { signalReady(); await waitOld; return ''; },
+      generateBubbles: async () => { oldCalls++; return { bubbles: ['old'], fallbackUsed: false, keyRotated: false }; },
+    } };
+    const newDeps = { ...deps, turnDeps: { ...deps.turnDeps,
+      generateBubbles: async () => { newCalls++; return { bubbles: ['new'], fallbackUsed: false, keyRotated: false }; },
+    } };
+    const oldWorker = processQueuedTurn(id, userId, oldDeps, { ordinal: 0, uncertaintyVersion: 0 });
+    await oldReady;
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+    assert.equal((await processQueuedTurn(id, userId, newDeps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
+    assert.equal(newCalls, 0);
+    assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'retry', 1), true);
+    assert.equal((await processQueuedTurn(id, userId, newDeps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'succeeded');
+    releaseOld();
+    assert.equal((await oldWorker).kind, 'stale');
+    assert.equal(oldCalls, 0);
+    assert.equal(newCalls, 1);
+    assert.deepEqual((await db.query("SELECT content FROM brainstorm_messages WHERE role='assistant'")).rows.map((row) => row.content), ['new']);
+  } finally { releaseOld(); await db.close(); }
+});
+
+test('lease can change after preflight: stale worker may call but cannot save its reply', async () => {
+  const { db, id, userId, deps } = await setup();
+  let releaseOld;
+  const waitOld = new Promise((resolve) => { releaseOld = resolve; });
+  let signalChecked;
+  const oldChecked = new Promise((resolve) => { signalChecked = resolve; });
+  try {
+    let oldCalls = 0, newCalls = 0, clientUses = 0;
+    const oldDeps = { ...deps,
+      withClient: async (fn) => {
+        const result = await deps.withClient(fn);
+        if (++clientUses === 3) { signalChecked(); await waitOld; }
+        return result;
+      },
+      turnDeps: { ...deps.turnDeps, generateBubbles: async () => { oldCalls++; return { bubbles: ['old'], fallbackUsed: false, keyRotated: false }; } },
+    };
+    const newDeps = { ...deps, turnDeps: { ...deps.turnDeps,
+      generateBubbles: async () => { newCalls++; return { bubbles: ['new'], fallbackUsed: false, keyRotated: false }; },
+    } };
+    const oldWorker = processQueuedTurn(id, userId, oldDeps, { ordinal: 0, uncertaintyVersion: 0 });
+    await oldChecked;
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+    assert.equal((await processQueuedTurn(id, userId, newDeps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
+    assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'retry', 1), true);
+    assert.equal((await processQueuedTurn(id, userId, newDeps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'succeeded');
+    releaseOld();
+    assert.equal((await oldWorker).kind, 'stale');
+    assert.equal(oldCalls, 1);
+    assert.equal(newCalls, 1);
+    assert.deepEqual((await db.query("SELECT content FROM brainstorm_messages WHERE role='assistant'")).rows.map((row) => row.content), ['new']);
+  } finally { releaseOld(); await db.close(); }
+});
