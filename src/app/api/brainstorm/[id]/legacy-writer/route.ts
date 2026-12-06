@@ -4,7 +4,7 @@ import { db, pool } from "@/db";
 import { brainstormRooms } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
 import { localQueueApiEnabled, localQueueSameOrigin } from "@/lib/collaborationQueue/localGate";
-import { readLegacyWriter, revokeLegacyWriter } from "@/lib/collaborationQueue/legacyWriterGate";
+import { readLegacyWriter, readLegacyResolution, revokeLegacyWriter } from "@/lib/collaborationQueue/legacyWriterGate";
 import type { QueueClient } from "@/lib/collaborationQueue/store";
 
 export const dynamic = "force-dynamic";
@@ -26,12 +26,18 @@ async function withClient<T>(fn: (client: QueueClient) => Promise<T>) {
   finally { client.release(); }
 }
 
-export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> }) {
+export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   if (!localQueueApiEnabled(process.env)) return disabled();
   const { id } = await ctx.params;
   const user = await authorized(id);
   if (!user) return disabled();
+  const requested = new URL(req.url).searchParams.getAll("gateId");
+  if (requested.length > 1 || (requested.length === 1 && !uuid.test(requested[0]))) return reply({ error: "ID gate tidak valid." }, 400);
   try {
+    if (requested.length) {
+      const resolution = await withClient((client) => readLegacyResolution(client, id, user.id, requested[0]));
+      return reply({ resolution, warning });
+    }
     const gate = await withClient((client) => readLegacyWriter(client, id, user.id));
     return reply({ gate, warning });
   } catch { return reply({ error: "Status gate belum dapat dibaca." }, 500); }

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { QueueClient } from "./store";
 
 const marker = "collaboration_queue_local_schema";
-const objects = ["collaboration_room_creation_requests", "collaboration_jobs", "collaboration_jobs_one_active_room", "collaboration_legacy_writers", "collaboration_legacy_participants", "collaboration_legacy_bubbles", "collaboration_job_participants", "collaboration_turns", "collaboration_turn_messages"];
+const objects = ["collaboration_room_creation_requests", "collaboration_jobs", "collaboration_jobs_one_active_room", "collaboration_legacy_writers", "collaboration_legacy_resolutions", "collaboration_legacy_participants", "collaboration_legacy_bubbles", "collaboration_job_participants", "collaboration_turns", "collaboration_turn_messages"];
 
 /**
  * Test-only installer for an isolated, randomly named schema. It is not wired

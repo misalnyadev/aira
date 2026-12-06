@@ -27,6 +27,14 @@ CREATE TABLE collaboration_legacy_writers (
   continuity_finalized_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+-- Local-only resolution receipt. It records how a gate was closed, not
+-- provider outcome. Deleting the room removes the receipt.
+CREATE TABLE collaboration_legacy_resolutions (
+  gate_id uuid PRIMARY KEY,
+  room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
+  resolution text NOT NULL CHECK (resolution IN ('finalized', 'revoked')),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
 -- Experimental original participant snapshot, tied to the live writer gate.
 CREATE TABLE collaboration_legacy_participants (
   room_id uuid NOT NULL REFERENCES collaboration_legacy_writers(room_id) ON DELETE CASCADE,
