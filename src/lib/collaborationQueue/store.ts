@@ -144,6 +144,9 @@ export async function finishTurn(client: QueueClient, input: {
   if (failureReason && !FAILURE_REASONS.includes(failureReason)) throw new Error("Invalid failure reason");
   return inTransaction(client, async () => {
     const job = await lockJob(client, input.jobId, input.userId);
+    // Lock before evaluating the lease: UPDATE can otherwise wait on the row
+    // after checking its predicate and complete after the lease has expired.
+    await client.query('SELECT ordinal FROM collaboration_turns WHERE job_id=$1 AND ordinal=$2 FOR UPDATE', [input.jobId, input.ordinal]);
     const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL,failure_reason=$5
       WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running' AND lease_until > clock_timestamp() RETURNING character_id`,
       [input.jobId, input.ordinal, input.claimId, input.outcome.kind === "success" ? "succeeded" : "failed", failureReason]);
@@ -170,6 +173,8 @@ export async function finishTurn(client: QueueClient, input: {
 export async function markTurnUncertain(client: QueueClient, input: { jobId: string; userId: string; ordinal: number; claimId: string }) {
   return inTransaction(client, async () => {
     await lockJob(client, input.jobId, input.userId);
+    // Evaluate expiry only after any wait for the turn row lock.
+    await client.query('SELECT ordinal FROM collaboration_turns WHERE job_id=$1 AND ordinal=$2 FOR UPDATE', [input.jobId, input.ordinal]);
     const result = await client.query(`UPDATE collaboration_turns SET status='uncertain',claim_id=NULL,lease_until=NULL,
       uncertainty_version=uncertainty_version+1 WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running'
       AND lease_until > clock_timestamp() RETURNING ordinal`, [input.jobId, input.ordinal, input.claimId]);
