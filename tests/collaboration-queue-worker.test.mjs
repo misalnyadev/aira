@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { createQueue, claimNextTurn, resolveUncertainTurn, markTurnUncertain, promoteClaimedProviderKey } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, resolveUncertainTurn, markTurnUncertain, promoteClaimedProviderKey, healClaimedProviderModel } from '../src/lib/collaborationQueue/store.ts';
 import { processQueuedTurn } from '../src/lib/collaborationQueue/worker.ts';
 import { AiProviderError } from '../src/lib/ai/types.ts';
 import { generateGeminiReply } from '../src/lib/ai/gemini.ts';
@@ -363,5 +363,34 @@ test('key promotion requires current owned claim and unchanged provider keys', a
     assert.deepEqual((await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0], { api_key: 'key2', backup_keys: '["key1"]' });
     await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
     assert.equal(await promoteClaimedProviderKey(db, { ...promotion, expectedKey: 'key2', expectedBackups: '["key1"]', newKey: 'key1', newBackups: '["key2"]' }), false);
+  } finally { await db.close(); }
+});
+
+
+test('model healing requires current owned claim and unchanged character and provider settings', async () => {
+  const { db, id, userId, deps } = await setup();
+  try {
+    await db.exec(`CREATE TABLE api_providers(id uuid PRIMARY KEY,user_id uuid,type text,base_url text,api_key text,backup_keys text,model text,updated_at timestamptz);
+      CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid,provider_id uuid,model text,updated_at timestamptz);`);
+    const providerId = randomUUID(), characterId = (await deps.loadRoom(userId, (await db.query('SELECT room_id FROM collaboration_jobs WHERE id=$1', [id])).rows[0].room_id)).members[0].id;
+    await db.query("INSERT INTO api_providers VALUES($1,$2,'custom','http://dummy','key','[]','dead',now())", [providerId, userId]);
+    await db.query("INSERT INTO characters VALUES($1,$2,$3,'dead',now())", [characterId, userId, providerId]);
+    const claim = await claimNextTurn(db, id, userId, 120, { ordinal: 0, uncertaintyVersion: 0 });
+    const input = { jobId: id, userId, ordinal: 0, claimId: claim.claimId, providerId, providerType: 'custom', providerBaseUrl: 'http://dummy',
+      providerKey: 'key', providerBackups: '[]', providerModel: 'dead', characterId, characterProviderId: providerId, characterModel: 'dead', deadModel: 'dead', replacement: 'new' };
+    assert.equal(await healClaimedProviderModel(db, { ...input, claimId: randomUUID() }), false);
+    await assert.rejects(healClaimedProviderModel(db, { ...input, userId: randomUUID() }), /Queue not found/);
+    await db.query("UPDATE api_providers SET base_url='http://edited' WHERE id=$1", [providerId]);
+    assert.equal(await healClaimedProviderModel(db, input), false);
+    await db.query("UPDATE api_providers SET base_url='http://dummy' WHERE id=$1", [providerId]);
+    await db.query("UPDATE characters SET model='edited' WHERE id=$1", [characterId]);
+    assert.equal(await healClaimedProviderModel(db, input), false);
+    assert.equal((await db.query('SELECT model FROM api_providers WHERE id=$1', [providerId])).rows[0].model, 'dead');
+    await db.query("UPDATE characters SET model='dead' WHERE id=$1", [characterId]);
+    assert.equal(await healClaimedProviderModel(db, input), true);
+    assert.equal((await db.query('SELECT model FROM api_providers WHERE id=$1', [providerId])).rows[0].model, 'new');
+    assert.equal((await db.query('SELECT model FROM characters WHERE id=$1', [characterId])).rows[0].model, null);
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+    assert.equal(await healClaimedProviderModel(db, { ...input, providerModel: 'new', characterModel: null, deadModel: 'new', replacement: 'later' }), false);
   } finally { await db.close(); }
 });
