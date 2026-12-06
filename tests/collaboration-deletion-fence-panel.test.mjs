@@ -31,6 +31,9 @@ test('pending deletion fences chat and queue controls across rooms until manual 
       dom.window.sessionStorage.setItem(key, JSON.stringify(marker));
       queue = { jobId: 'job', roomId: 'other-room', status: 'active', continuityFinalized: false, turns: [{ ordinal: 0, characterId: 'one', status: 'waiting', uncertaintyVersion: 0 }] };
       const view = render(React.createElement(LocalQueuePanel));
+      await screen.findByText(/Pembuatan ruang dijeda/);
+      assert.equal(screen.getByRole('button', { name: 'Buat ruang dummy' }).disabled, true);
+      click('Buat ruang dummy'); assert.equal(posts, 0);
       click('Muat ruangan uji'); await screen.findByRole('option', { name: 'Ruang lain' });
       fireEvent.change(screen.getByRole('combobox', { name: 'Ruangan' }), { target: { value: 'other-room' } });
       const waitingQueue = queue; queue = null;
@@ -60,6 +63,7 @@ test('pending deletion fences chat and queue controls across rooms until manual 
       click('Bersihkan'); assert.equal(posts, 0);
       click(recovery);
       await waitFor(() => assert.equal(dom.window.sessionStorage.getItem(key), null));
+      await waitFor(() => assert.equal(screen.getByRole('button', { name: 'Buat ruang dummy' }).disabled, false));
       queue = { jobId: 'job', roomId: 'other-room', status: 'completed', continuityFinalized: true, turns: [] };
       click('Periksa antrean aktif');
       await waitFor(() => assert.equal(screen.getByRole('textbox', { name: 'Tulis pesan' }).disabled, false));
