@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
-import { createQueue, claimNextTurn, finishTurn, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, finishTurn, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity, promoteClaimedProviderKey, healClaimedProviderModel } from '../src/lib/collaborationQueue/store.ts';
 
 // Explicit opt-in: only an isolated local PostgreSQL server, never DATABASE_URL.
 const url = process.env.COLLABORATION_QUEUE_LOCAL_PG;
@@ -108,5 +108,61 @@ test('PostgreSQL: concurrent submissions, claims and stale completions', { skip:
     await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     admin.release();
     await pool.end();
+  }
+});
+
+
+test('PostgreSQL: provider writes recheck lease after waiting on a settings row', { skip: !url, timeout: 30000 }, async () => {
+  const pool = new pg.Pool({ connectionString: url, max: 5 });
+  const schema = `queue_test_${randomUUID().replaceAll('-', '')}`;
+  const admin = await pool.connect();
+  const clients = [];
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    await admin.query(`SET search_path TO "${schema}"`);
+    await admin.query(`CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL);
+      CREATE TABLE brainstorm_room_members(room_id uuid NOT NULL REFERENCES brainstorm_rooms(id), character_id uuid NOT NULL);
+      CREATE TABLE brainstorm_messages(id uuid PRIMARY KEY,room_id uuid NOT NULL REFERENCES brainstorm_rooms(id) ON DELETE CASCADE,
+        role text NOT NULL,character_id uuid,content text,image_url text,attachment_name text,attachment_text text,emotion text,created_at timestamptz NOT NULL DEFAULT now());
+      CREATE TABLE api_providers(id uuid PRIMARY KEY,user_id uuid,type text,base_url text,api_key text,backup_keys text,model text,updated_at timestamptz);
+      CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid,provider_id uuid,model text,updated_at timestamptz);`);
+    await admin.query(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
+    for (let i = 0; i < 2; i++) { const client = await pool.connect(); clients.push(client); await client.query(`SET search_path TO "${schema}"`); }
+    const [worker, locker] = clients;
+    const userId = randomUUID(), roomId = randomUUID(), characterId = randomUUID(), providerId = randomUUID(), jobId = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms VALUES($1,$2,'scene')", [roomId,userId]);
+    await admin.query('INSERT INTO brainstorm_room_members VALUES($1,$2)', [roomId,characterId]);
+    await admin.query("INSERT INTO api_providers VALUES($1,$2,'custom','http://dummy','primary','[\"backup\"]','old',now())", [providerId,userId]);
+    await admin.query("INSERT INTO characters VALUES($1,$2,$3,'old',now())", [characterId,userId,providerId]);
+    await createQueue(admin, { id: jobId, userId, roomId, characterIds: [characterId], content: '@x', imageUrl: null, attachmentName: null, attachmentText: null });
+    const claim = await claimNextTurn(admin, jobId, userId, 120, { ordinal: 0, uncertaintyVersion: 0 });
+    const key = { jobId,userId,ordinal: 0,claimId: claim.claimId };
+    const promotion = { ...key,providerId,expectedKey:'primary',expectedBackups:'["backup"]',newKey:'backup',newBackups:'["primary"]' };
+    const healing = { ...key,providerId,providerType:'custom',providerBaseUrl:'http://dummy',providerKey:'primary',providerBackups:'["backup"]',providerModel:'old',
+      characterId,characterProviderId:providerId,characterModel:'old',deadModel:'old',replacement:'new' };
+    for (const [label, table, rowId, run] of [['key promotion', 'api_providers', providerId, () => promoteClaimedProviderKey(worker,promotion)], ['model healing provider', 'api_providers', providerId, () => healClaimedProviderModel(worker,healing)], ['model healing character', 'characters', characterId, () => healClaimedProviderModel(worker,healing)]]) {
+      await admin.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()+interval '2 seconds' WHERE job_id=$1 AND ordinal=0", [jobId]);
+      await locker.query('BEGIN');
+      await locker.query(`SELECT id FROM ${table} WHERE id=$1 FOR UPDATE`, [rowId]);
+      const pid = (await worker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const pending = run();
+      let blocked = false;
+      for (let i = 0; i < 100; i++) {
+        if ((await admin.query('SELECT cardinality(pg_blocking_pids($1)) AS n', [pid])).rows[0].n > 0) { blocked = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(blocked, true, `${label} must wait on settings row`);
+      await admin.query('SELECT pg_sleep(2.1)');
+      await locker.query('COMMIT');
+      assert.equal(await pending, false, `${label} must not write after lease expires`);
+      const p = (await admin.query('SELECT api_key,backup_keys,model FROM api_providers WHERE id=$1', [providerId])).rows[0];
+      assert.deepEqual(p, { api_key:'primary',backup_keys:'["backup"]',model:'old' });
+      assert.equal((await admin.query('SELECT model FROM characters WHERE id=$1', [characterId])).rows[0].model, 'old');
+    }
+  } finally {
+    if (clients[1]) await clients[1].query('ROLLBACK').catch(() => {});
+    for (const client of clients) client.release();
+    await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    admin.release(); await pool.end();
   }
 });
