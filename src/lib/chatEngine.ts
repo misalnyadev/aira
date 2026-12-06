@@ -372,6 +372,7 @@ export async function generateBubbles({
   callMode,
   stopOnAmbiguousError = false,
   beforeProviderRequest,
+  promoteProviderKey,
 }: {
   userId: string;
   character: Character;
@@ -386,6 +387,8 @@ export async function generateBubbles({
   stopOnAmbiguousError?: boolean;
   /** Optional preflight for the local queue, not a provider-side lock. */
   beforeProviderRequest?: () => Promise<boolean>;
+  /** Local queue can fence provider-setting updates; absent in live chat. */
+  promoteProviderKey?: (input: { providerId: string; expectedKey: string; expectedBackups: string | null; newKey: string; newBackups: string }) => Promise<boolean>;
 }): Promise<GenerateBubblesResult> {
   const sceneAnchor = buildSceneContinuityAnchor(history, userText);
   const interactionMode = callMode
@@ -478,15 +481,21 @@ export async function generateBubbles({
 
         const promoted = promoteKeyAtIndex(candidate.apiKey, backups, kIdx);
         if (promoted) {
-          await db
-            .update(apiProviders)
-            .set({
-              apiKey: promoted.apiKey,
-              backupKeys: JSON.stringify(promoted.backupKeys),
-              updatedAt: new Date(),
-            })
-            .where(and(eq(apiProviders.id, candidate.id), eq(apiProviders.userId, userId)))
-            .catch(() => undefined);
+          if (promoteProviderKey) {
+            await promoteProviderKey({ providerId: candidate.id, expectedKey: candidate.apiKey,
+              expectedBackups: candidate.backupKeys, newKey: promoted.apiKey,
+              newBackups: JSON.stringify(promoted.backupKeys) }).catch(() => false);
+          } else {
+            await db
+              .update(apiProviders)
+              .set({
+                apiKey: promoted.apiKey,
+                backupKeys: JSON.stringify(promoted.backupKeys),
+                updatedAt: new Date(),
+              })
+              .where(and(eq(apiProviders.id, candidate.id), eq(apiProviders.userId, userId)))
+              .catch(() => undefined);
+          }
         }
 
         const finalBubbles =

@@ -1,6 +1,6 @@
 import { ProviderPreflightError } from "../ai/providerPreflight";
 import { queuedUserPrompt } from "./userPrompt";
-import { claimNextTurn, finishTurn, isClaimActive, markTurnUncertain, readClaimContext, type QueueClient } from "./store";
+import { claimNextTurn, finishTurn, isClaimActive, markTurnUncertain, promoteClaimedProviderKey, readClaimContext, type QueueClient } from "./store";
 import { generateCollaborationTurn } from "../collaborationTurn";
 import { isAmbiguousGenerationFailure, safeFailureCategory } from "../collaborationReplySafety";
 import type { Character } from "../chatEngine";
@@ -79,6 +79,7 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
           if (!await deps.withClient((client) => isClaimActive(client, key))) throw new StaleClaimError();
           return deps.turnDeps.generateBubbles({ ...input,
             beforeProviderRequest: () => deps.withClient((client) => isClaimActive(client, key)),
+            promoteProviderKey: (promotion) => deps.withClient((client) => promoteClaimedProviderKey(client, { ...key, ...promotion })),
           });
         },
       });

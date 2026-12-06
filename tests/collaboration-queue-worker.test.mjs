@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { createQueue, resolveUncertainTurn, markTurnUncertain } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, resolveUncertainTurn, markTurnUncertain, promoteClaimedProviderKey } from '../src/lib/collaborationQueue/store.ts';
 import { processQueuedTurn } from '../src/lib/collaborationQueue/worker.ts';
 import { AiProviderError } from '../src/lib/ai/types.ts';
 import { generateGeminiReply } from '../src/lib/ai/gemini.ts';
@@ -339,5 +339,29 @@ test('worker provider preflight fences claim lost during generator execution', a
     assert.equal(actualRequests, 1);
     assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
     assert.equal((await db.query("SELECT count(*)::int AS count FROM brainstorm_messages WHERE role='assistant'")).rows[0].count, 0);
+  } finally { await db.close(); }
+});
+
+
+test('key promotion requires current owned claim and unchanged provider keys', async () => {
+  const { db, id, userId } = await setup();
+  try {
+    await db.exec('CREATE TABLE api_providers(id uuid PRIMARY KEY, user_id uuid NOT NULL, api_key text NOT NULL, backup_keys text NOT NULL, updated_at timestamptz)');
+    const providerId = randomUUID();
+    await db.query("INSERT INTO api_providers(id,user_id,api_key,backup_keys) VALUES($1,$2,'key1','[\"key2\"]')", [providerId, userId]);
+    const claim = await claimNextTurn(db, id, userId, 120, { ordinal: 0, uncertaintyVersion: 0 });
+    assert.equal(claim.kind, 'claimed');
+    const promotion = { jobId: id, userId, ordinal: 0, claimId: claim.claimId, providerId,
+      expectedKey: 'key1', expectedBackups: '["key2"]', newKey: 'key2', newBackups: '["key1"]' };
+    assert.equal(await promoteClaimedProviderKey(db, { ...promotion, claimId: randomUUID() }), false);
+    await assert.rejects(promoteClaimedProviderKey(db, { ...promotion, userId: randomUUID() }), /Queue not found/);
+    assert.equal(await promoteClaimedProviderKey(db, { ...promotion, expectedBackups: '[]' }), false);
+    await db.query("UPDATE api_providers SET api_key='edited' WHERE id=$1", [providerId]);
+    assert.equal(await promoteClaimedProviderKey(db, promotion), false);
+    await db.query("UPDATE api_providers SET api_key='key1' WHERE id=$1", [providerId]);
+    assert.equal(await promoteClaimedProviderKey(db, promotion), true);
+    assert.deepEqual((await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0], { api_key: 'key2', backup_keys: '["key1"]' });
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+    assert.equal(await promoteClaimedProviderKey(db, { ...promotion, expectedKey: 'key2', expectedBackups: '["key1"]', newKey: 'key1', newBackups: '["key2"]' }), false);
   } finally { await db.close(); }
 });

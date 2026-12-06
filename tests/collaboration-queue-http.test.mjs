@@ -803,9 +803,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal((await fiveClient.finalize(otherRoomId, replacedJob)).result.kind, 'finalized');
       failProviderCall = null;
     }
-    // Diagnostic of an outstanding safety gap, not a desired invariant: a
-    // stale successful backup response is fenced from bubbles but can still
-    // promote the old backup in shared provider settings. All keys are dummy.
+    // A stale successful backup response cannot promote provider settings,
+    // even after a newer explicit retry succeeds. All keys are dummy.
     const stalePromotionJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: stalePromotionJob, content: '@Sherly uji promosi key' }, auth, fiveBase)).status, 200);
     const beforePromotion = providerCalls;
@@ -827,12 +826,32 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await stalePromotionWorker).result.kind, 'stale');
     assert.equal(providerCalls, beforePromotion + 3);
     const staleKeyState = (await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0];
-    assert.equal(staleKeyState.api_key, 'dummy-backup');
-    assert.deepEqual(JSON.parse(staleKeyState.backup_keys), ['dummy-primary']);
+    assert.equal(staleKeyState.api_key, 'dummy-primary');
+    assert.deepEqual(JSON.parse(staleKeyState.backup_keys), ['dummy-backup']);
     const promotedReplies = await db.query(`SELECT m.content FROM collaboration_turn_messages l
       JOIN brainstorm_messages m ON m.id=l.message_id WHERE l.job_id=$1`, [stalePromotionJob]);
     assert.deepEqual(promotedReplies.rows.map((row) => row.content), [`Jawaban contoh nomor ${beforePromotion + 3}.`]);
     assert.equal((await fiveClient.finalize(otherRoomId, stalePromotionJob)).result.kind, 'finalized');
+    failProviderCall = null;
+    await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
+    // Settings edited during the backup call are not overwritten by an old snapshot.
+    const editedPromotionJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: editedPromotionJob, content: '@Sherly uji perubahan key' }, auth, fiveBase)).status, 200);
+    const beforeEdit = providerCalls;
+    failProviderStatus = 429; failProviderCall = beforeEdit + 1; holdCall = beforeEdit + 2;
+    const editStarted = new Promise((resolve) => { markCalled = resolve; });
+    const editingWorker = fiveClient.step(otherRoomId, editedPromotionJob, 0, 0);
+    let editTimer;
+    try { await Promise.race([editStarted, new Promise((_, reject) => { editTimer = setTimeout(() => reject(new Error('mock backup not reached')), 20000); })]); }
+    finally { clearTimeout(editTimer); }
+    await db.query("UPDATE api_providers SET api_key='dummy-edited',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-new-backup'])]);
+    heldResponse(); heldResponse = undefined;
+    assert.equal((await editingWorker).result.kind, 'succeeded');
+    assert.equal(providerCalls, beforeEdit + 2);
+    const editedKeys = (await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0];
+    assert.equal(editedKeys.api_key, 'dummy-edited');
+    assert.deepEqual(JSON.parse(editedKeys.backup_keys), ['dummy-new-backup']);
+    assert.equal((await fiveClient.finalize(otherRoomId, editedPromotionJob)).result.kind, 'finalized');
     failProviderCall = null;
     await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
     // A definite quota rejection preserves the existing backup-key policy.
@@ -842,6 +861,9 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     failProviderStatus = 429; failProviderCall = beforeQuota + 1;
     assert.equal((await fiveClient.step(otherRoomId, quotaJob, 0, 0)).result.kind, 'succeeded');
     assert.equal(providerCalls, beforeQuota + 2);
+    const activeKeyState = (await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0];
+    assert.equal(activeKeyState.api_key, 'dummy-backup');
+    assert.deepEqual(JSON.parse(activeKeyState.backup_keys), ['dummy-primary']);
     assert.equal((await fiveClient.finalize(otherRoomId, quotaJob)).result.kind, 'finalized');
     failProviderCall = null; failProviderStatus = 400;
     await db.query('DELETE FROM api_providers WHERE id=$1', [backupProviderId]);
