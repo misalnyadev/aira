@@ -31,7 +31,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   const sessionHash = (s) => createHash('sha256').update(s).digest('hex');
   let heldResponse, markCalled, holdNext = false, holdCall = null;
   let providerCalls = 0, failProviderCall = null, failProviderStatus = 400;
-  let replyOverrideCall = null, replyOverrideText = '';
+  let replyOverrideCall = null, replyOverrideText = '', secondQuotaCall = null;
   let holdModelList = false, releaseModelList, modelListStarted;
   const providerBodies = [];
   const mock = createServer(async (req, res) => {
@@ -52,6 +52,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       holdNext = false; holdCall = null;
       await new Promise((resolve) => { heldResponse = resolve; markCalled(); });
     }
+    if (callNumber === secondQuotaCall) { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end('{}'); return; }
     if (callNumber === failProviderCall) {
       if (failProviderStatus === 'disconnect') { res.destroy(); return; }
       if (failProviderStatus === 'invalid-json') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{invalid'); return; }
@@ -844,34 +845,40 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await fiveClient.finalize(otherRoomId, stalePromotionJob)).result.kind, 'finalized');
     failProviderCall = null;
     await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
-    // Settings edited during the backup call are not overwritten by an old snapshot.
-    const editedPromotionJob = randomUUID();
-    assert.equal((await http('POST', { action: 'create', jobId: editedPromotionJob, content: '@Sherly uji perubahan key' }, auth, fiveBase)).status, 200);
-    const beforeEdit = providerCalls;
-    failProviderStatus = 429; failProviderCall = beforeEdit + 1; holdCall = beforeEdit + 2;
-    const editStarted = new Promise((resolve) => { markCalled = resolve; });
-    const editingWorker = fiveClient.step(otherRoomId, editedPromotionJob, 0, 0);
-    let editTimer;
-    try { await Promise.race([editStarted, new Promise((_, reject) => { editTimer = setTimeout(() => reject(new Error('mock backup not reached')), 20000); })]); }
-    finally { clearTimeout(editTimer); }
-    await db.query("UPDATE api_providers SET api_key='dummy-edited',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-new-backup'])]);
-    heldResponse(); heldResponse = undefined;
-    assert.equal((await editingWorker).result.kind, 'succeeded');
-    assert.equal(providerCalls, beforeEdit + 2);
-    const editedKeys = (await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0];
-    assert.equal(editedKeys.api_key, 'dummy-edited');
-    assert.deepEqual(JSON.parse(editedKeys.backup_keys), ['dummy-new-backup']);
-    assert.equal((await fiveClient.finalize(otherRoomId, editedPromotionJob)).result.kind, 'finalized');
-    failProviderCall = null;
-    await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
+    // Edits to key, type, endpoint or model during a backup call prevent stale promotion.
+    for (const mode of ['key', 'type', 'endpoint', 'model']) {
+      const editedPromotionJob = randomUUID();
+      assert.equal((await http('POST', { action: 'create', jobId: editedPromotionJob, content: '@Sherly uji perubahan provider' }, auth, fiveBase)).status, 200);
+      const beforeEdit = providerCalls;
+      failProviderStatus = 429; failProviderCall = beforeEdit + 1; holdCall = beforeEdit + 2;
+      const editStarted = new Promise((resolve) => { markCalled = resolve; });
+      const editingWorker = fiveClient.step(otherRoomId, editedPromotionJob, 0, 0);
+      let editTimer;
+      try { await Promise.race([editStarted, new Promise((_, reject) => { editTimer = setTimeout(() => reject(new Error('mock backup not reached')), 20000); })]); }
+      finally { clearTimeout(editTimer); }
+      if (mode === 'key') await db.query("UPDATE api_providers SET api_key='dummy-edited',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-new-backup'])]);
+      if (mode === 'type') await db.query("UPDATE api_providers SET type='groq' WHERE id=$1", [providerId]);
+      if (mode === 'endpoint') await db.query("UPDATE api_providers SET base_url='https://edited.invalid/v1' WHERE id=$1", [providerId]);
+      if (mode === 'model') await db.query("UPDATE api_providers SET model='edited-model' WHERE id=$1", [providerId]);
+      heldResponse(); heldResponse = undefined;
+      assert.equal((await editingWorker).result.kind, 'succeeded');
+      assert.equal(providerCalls, beforeEdit + 2);
+      const provider = (await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0];
+      assert.equal(provider.api_key, mode === 'key' ? 'dummy-edited' : 'dummy-primary');
+      assert.deepEqual(JSON.parse(provider.backup_keys), mode === 'key' ? ['dummy-new-backup'] : ['dummy-backup']);
+      assert.equal((await fiveClient.finalize(otherRoomId, editedPromotionJob)).result.kind, 'finalized');
+      failProviderCall = null;
+      await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2,type='custom',base_url=$3,model='mock-model' WHERE id=$1", [providerId, JSON.stringify(['dummy-backup']), mockUrl]);
+    }
     // Fence 404 model-healing writes when the claim expires or settings change
     // while model discovery is in flight; preserve normal healing when active.
-    for (const mode of ['stale', 'edited', 'active']) {
+    for (const mode of ['stale', 'edited', 'active', 'active-rotated']) {
       await db.query("UPDATE api_providers SET model='old-mock-model' WHERE id=$1", [providerId]);
       await db.query("UPDATE characters SET model='old-mock-model' WHERE id=$1", [ids[0]]);
       const healJob = randomUUID(), beforeHeal = providerCalls;
       assert.equal((await http('POST', { action: 'create', jobId: healJob, content: '@Sherly uji model' }, auth, fiveBase)).status, 200);
       failProviderStatus = 404; failProviderCall = beforeHeal + 1;
+      if (mode === 'active-rotated') secondQuotaCall = beforeHeal + 2;
       holdModelList = true;
       const started = new Promise((resolve) => { modelListStarted = resolve; });
       const worker = fiveClient.step(otherRoomId, healJob, 0, 0);
@@ -897,10 +904,12 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       } else {
         assert.equal(providerModel, 'new-mock-model'); assert.equal(characterModel, null);
         assert.equal(result.result.kind, 'succeeded');
-        assert.equal(providerCalls, beforeHeal + 2);
+        assert.equal(providerCalls, beforeHeal + (mode === 'active-rotated' ? 3 : 2));
+        if (mode === 'active-rotated') assert.equal((await db.query('SELECT api_key FROM api_providers WHERE id=$1', [providerId])).rows[0].api_key, 'dummy-backup');
       }
       assert.equal((await fiveClient.finalize(otherRoomId, healJob)).result.kind, 'finalized');
-      failProviderCall = null;
+      failProviderCall = null; secondQuotaCall = null;
+      await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
     }
     await db.query("UPDATE api_providers SET model='mock-model' WHERE id=$1", [providerId]);
     await db.query('UPDATE characters SET model=NULL WHERE id=$1', [ids[0]]);

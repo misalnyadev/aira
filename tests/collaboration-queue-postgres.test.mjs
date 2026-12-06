@@ -137,7 +137,7 @@ test('PostgreSQL: fenced writes recheck lease after waiting on row locks', { ski
     await createQueue(admin, { id: jobId, userId, roomId, characterIds: [characterId], content: '@x', imageUrl: null, attachmentName: null, attachmentText: null });
     const claim = await claimNextTurn(admin, jobId, userId, 120, { ordinal: 0, uncertaintyVersion: 0 });
     const key = { jobId,userId,ordinal: 0,claimId: claim.claimId };
-    const promotion = { ...key,providerId,expectedKey:'primary',expectedBackups:'["backup"]',newKey:'backup',newBackups:'["primary"]' };
+    const promotion = { ...key,providerId,expectedKey:'primary',expectedBackups:'["backup"]',expectedType:'custom',expectedBaseUrl:'http://dummy',expectedModel:'old',newKey:'backup',newBackups:'["primary"]' };
     const healing = { ...key,providerId,providerType:'custom',providerBaseUrl:'http://dummy',providerKey:'primary',providerBackups:'["backup"]',providerModel:'old',
       characterId,characterProviderId:providerId,characterModel:'old',deadModel:'old',replacement:'new' };
     for (const [label, table, rowId, run] of [['key promotion', 'api_providers', providerId, () => promoteClaimedProviderKey(worker,promotion)], ['model healing provider', 'api_providers', providerId, () => healClaimedProviderModel(worker,healing)], ['model healing character', 'characters', characterId, () => healClaimedProviderModel(worker,healing)]]) {

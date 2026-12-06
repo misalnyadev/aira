@@ -200,6 +200,7 @@ export async function resolveUncertainTurn(client: QueueClient, jobId: string, u
 export async function promoteClaimedProviderKey(client: QueueClient, input: {
   jobId: string; userId: string; ordinal: number; claimId: string;
   providerId: string; expectedKey: string; expectedBackups: string | null;
+  expectedType: string; expectedBaseUrl: string | null; expectedModel: string | null;
   newKey: string; newBackups: string;
 }) {
   return inTransaction(client, async () => {
@@ -210,13 +211,14 @@ export async function promoteClaimedProviderKey(client: QueueClient, input: {
     // after the wait; the job lock serializes claim recovery.
     const provider = await client.query('SELECT id FROM api_providers WHERE id=$1 AND user_id=$2 FOR UPDATE', [input.providerId, input.userId]);
     if (!provider.rows.length) return false;
-    // Compare-and-set also avoids overwriting an edit to the key configuration.
+    // Reject stale key promotion after edits to the provider connection or model.
     const result = await client.query(`UPDATE api_providers SET api_key=$7,backup_keys=$8,updated_at=clock_timestamp()
       WHERE id=$5 AND user_id=$4 AND api_key=$6 AND backup_keys IS NOT DISTINCT FROM $9
+        AND type=$10 AND base_url IS NOT DISTINCT FROM $11 AND model IS NOT DISTINCT FROM $12
         AND EXISTS (SELECT 1 FROM collaboration_turns t WHERE t.job_id=$1 AND t.ordinal=$2
           AND t.claim_id=$3 AND t.status='running' AND t.lease_until > clock_timestamp()) RETURNING id`,
       [input.jobId, input.ordinal, input.claimId, input.userId, input.providerId, input.expectedKey,
-        input.newKey, input.newBackups, input.expectedBackups]);
+        input.newKey, input.newBackups, input.expectedBackups, input.expectedType, input.expectedBaseUrl, input.expectedModel]);
     return result.rows.length > 0;
   });
 }
