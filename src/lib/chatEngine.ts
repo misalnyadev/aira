@@ -1,5 +1,5 @@
 import { splitCollaborationReply } from "@/lib/collaborationRoom";
-import { isAmbiguousGenerationFailure, wrapDiagnosticFailure } from "@/lib/collaborationReplySafety";
+import { isAmbiguousGenerationFailure, wrapAmbiguousGenerationFailure, wrapDiagnosticFailure } from "@/lib/collaborationReplySafety";
 import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { apiProviders, characters, contactMessages, messages, users, type ProviderType } from "@/db/schema";
@@ -496,7 +496,7 @@ export async function generateBubbles({
       } catch (err) {
         // Preserve the safe diagnostic while stopping before any new key/provider call.
         if (stopOnAmbiguousError && isAmbiguousGenerationFailure(err)) {
-          throw wrapDiagnosticFailure(toUserFacingError(err), err);
+          throw wrapAmbiguousGenerationFailure(err);
         }
         if (
           !triedModelHeal &&

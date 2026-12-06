@@ -66,7 +66,16 @@ export function safeFailureCategory(error: unknown): SafeAiFailureCategory {
 
 /** Conservative local queue policy: these errors do not prove a paid call failed. */
 export function isAmbiguousGenerationFailure(error: unknown): boolean {
+  // 409/425 are retried by the shared provider pool but are not proof that
+  // a generation was never processed. This policy is local-queue only.
+  if (error instanceof AiProviderError && (error.status === 409 || error.status === 425)) return true;
   return ["timeout", "network", "provider_server", "unknown"].includes(safeFailureCategory(error));
+}
+
+/** Preserve ambiguity even when generic provider categories hide the original status. */
+export function wrapAmbiguousGenerationFailure(error: unknown): AiProviderError {
+  const category = safeFailureCategory(error);
+  return new AiProviderError("Hasil panggilan provider belum pasti.", { diagnosticCategory: category === "provider_other" ? "unknown" : category });
 }
 
 /** Preserve only the safe category when turning a provider failure into a user-facing error. */
