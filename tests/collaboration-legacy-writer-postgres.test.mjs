@@ -106,6 +106,57 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal(providerCalls, 1);
     assert.deepEqual((await admin.query('SELECT content FROM brainstorm_messages WHERE room_id=$1', [simulatedRoom])).rows.map(row => row.content), ['prototype user']);
 
+    // The concrete local runner uses the fenced persistence helpers end-to-end.
+    process.env.DATABASE_URL = url;
+    const { runFencedLegacyLocal } = await import('../src/lib/collaborationQueue/legacyFencedRunner.ts');
+    const runnerRoom = randomUUID(), speakers = [randomUUID(), randomUUID(), randomUUID()];
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [runnerRoom, userId]);
+    for (const [i, id] of speakers.entries()) {
+      await admin.query('INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,$3,$4)', [id, userId, `Talent ${i}`, i !== 2]);
+      await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [runnerRoom, id]);
+    }
+    const runnerInput = { roomId: runnerRoom, userId, mode: 'scene', message: { content: '@all dummy', imageUrl: null, attachmentName: null, attachmentText: null }, characterIds: speakers };
+    const runnerCalls = [];
+    const runnerDeps = { withClient: fn => fn(legacy), generate: async (characterId, prior) => {
+      runnerCalls.push(characterId);
+      assert.deepEqual(prior.map(reply => reply.characterId), runnerCalls.slice(0, -1).filter(id => id !== speakers[1]));
+      if (characterId === speakers[1]) return { kind: 'failed' };
+      return { kind: 'success', bubbles: [{ content: `reply ${characterId}`, emotion: null, createdAt: new Date() }] };
+    } };
+    await assert.rejects(runFencedLegacyLocal({ ...runnerInput, characterIds: [speakers[0], speakers[0]] }, runnerDeps), /Invalid selected turns/);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [runnerRoom])).rows[0].n, 0);
+    const runResult = await runFencedLegacyLocal(runnerInput, runnerDeps);
+    assert.equal(runResult.kind, 'completed');
+    assert.deepEqual(runnerCalls, speakers);
+    assert.deepEqual(runResult.failed, [speakers[1]]);
+    assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [runnerRoom])).rows[0].n, 2);
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [runnerRoom])).rows[0].n, 2);
+    assert.equal(await readLegacyResolution(queued, runnerRoom, userId, runResult.gateId), 'finalized');
+
+    // An uncertain provider outcome leaves the gate and never retries or finalizes.
+    let uncertainCalls = 0;
+    await assert.rejects(runFencedLegacyLocal(runnerInput, { ...runnerDeps, generate: async () => { uncertainCalls++; throw new Error('uncertain'); } }), /uncertain/);
+    assert.equal(uncertainCalls, 1);
+    assert.ok(await readLegacyWriter(queued, runnerRoom, userId));
+    await assert.rejects(createQueue(queued, { id: randomUUID(), roomId: runnerRoom, userId, content: 'blocked', imageUrl: null, attachmentName: null, attachmentText: null, characterIds: [] }), /legacy writer/);
+
+    // Revocation while provider is in flight fences its reply and later turns.
+    const lateRoom = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [lateRoom, userId]);
+    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [lateRoom, speakers[0]]);
+    let resumeLate, startedLate, lateCalls = 0;
+    const lateStarted = new Promise(resolve => { startedLate = resolve; });
+    const lateContinue = new Promise(resolve => { resumeLate = resolve; });
+    const lateRun = runFencedLegacyLocal({ ...runnerInput, roomId: lateRoom, characterIds: [speakers[0]] }, { withClient: fn => fn(legacy), generate: async () => { lateCalls++; startedLate(); await lateContinue; return { kind: 'success', bubbles: [{ content: 'too late', emotion: null, createdAt: new Date() }] }; } });
+    try {
+      await lateStarted;
+      const active = await readLegacyWriter(queued, lateRoom, userId);
+      assert.equal(await revokeLegacyWriter(queued, lateRoom, userId, active.gateId, true), true);
+    } finally { resumeLate(); }
+    assert.equal((await lateRun).kind, 'stale');
+    assert.equal(lateCalls, 1);
+    assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [lateRoom])).rows[0].n, 0);
+
     // A thrown provider error is ambiguous: no automatic retry or gate release.
     const errorRoom = randomUUID();
     await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [errorRoom, userId]);
