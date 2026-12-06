@@ -37,7 +37,7 @@ test('room chat local deletion asks confirmation and handles busy or lost respon
     click('Hapus meja'); assert.equal(posts.length, 0);
     confirmed = true; click('Bersihkan');
     await screen.findAllByText(/Ruang sedang dipakai/);
-    assert.deepEqual(posts, [{ action: 'clear_history', confirm: true }]);
+    assert.deepEqual(posts, [{ action: 'clear_history', confirm: true, expectedUserId: '11111111-1111-4111-8111-111111111111' }]);
     assert.ok(screen.getByText('riwayat'));
     click('Bersihkan'); assert.equal(posts.length, 1);
     click('Periksa antrean aktif');
@@ -46,6 +46,14 @@ test('room chat local deletion asks confirmation and handles busy or lost respon
     await screen.findAllByText(/Riwayat ruang uji dibersihkan/);
     assert.equal(screen.queryByText('riwayat'), null);
     assert.equal(posts.length, 2);
+    const storagePrototype = Object.getPrototypeOf(dom.window.sessionStorage), originalSetItem = storagePrototype.setItem;
+    storagePrototype.setItem = () => { throw new Error('storage unavailable'); };
+    try {
+      click('Bersihkan'); await screen.findAllByText(/Koneksi atau permintaan gagal/);
+      assert.equal(posts.length, 2, 'storage failure must prevent POST');
+    } finally { storagePrototype.setItem = originalSetItem; }
+    click('Periksa antrean aktif');
+    await waitFor(() => assert.equal(screen.getByRole('textbox', { name: 'Tulis pesan' }).disabled, false));
     mutation = 'lost'; click('Hapus meja');
     await screen.findAllByText(/Koneksi atau permintaan gagal/);
     assert.equal(posts.length, 3);

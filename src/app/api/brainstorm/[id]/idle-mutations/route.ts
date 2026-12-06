@@ -23,6 +23,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (!body || (body.action !== "clear_history" && body.action !== "delete_room") || body.confirm !== true) {
     return reply({ error: "Aksi dan konfirmasi diperlukan." }, 400);
   }
+  if (body.expectedUserId !== undefined) {
+    if (typeof body.expectedUserId !== "string" || !uuid.test(body.expectedUserId)) return reply({ error: "Akun tidak valid." }, 400);
+    if (body.expectedUserId.toLowerCase() !== user.id.toLowerCase()) return reply({ error: "Akun berubah." }, 409);
+  }
   try {
     const raw = await pool.connect();
     try {
