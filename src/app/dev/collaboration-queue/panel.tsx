@@ -170,6 +170,35 @@ export function LocalQueuePanel() {
       setNotice(error); setNeedsCheck(true); return error;
     } finally { busyRef.current = false; setBusy(false); }
   }
+  function mutateRoom(action: "clear_history" | "delete_room") {
+    if (!roomId || busyRef.current) return;
+    if (needsCheck || legacyPending) { setNotice("Periksa status dan selesaikan pemulihan sebelum menghapus."); return; }
+    if (action === "clear_history" && !window.confirm("Hapus semua riwayat ruang uji ini?")) return;
+    void perform(async () => {
+      const response = await fetch(`/api/brainstorm/${encodeURIComponent(roomId)}/idle-mutations`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, confirm: true }),
+      });
+      if (response.status === 409) {
+        setNeedsCheck(true);
+        setNotice("Ruang sedang dipakai. Periksa antrean, gate dan riwayat sebelum menghapus."); return;
+      }
+      const data = await response.json().catch(() => null);
+      if (!response.ok || data?.completed !== true) throw new Error("mutation outcome uncertain");
+      // Completed jobs can be removed by history/room cascade. Do not retain
+      // their stale ID, but block future sends if tab storage cannot be updated.
+      try { window.sessionStorage.removeItem(`local-queue-job:${roomId}`); }
+      catch { setNeedsCheck(true); setNotice("Operasi selesai, tetapi penyimpanan tab gagal diperbarui. Periksa status sebelum melanjutkan."); return; }
+      setLastJobId(""); pendingDraft.current = ""; setQueue(null); setMessage(""); setAttachment(null);
+      setMessages([]); setChatDraftVersion((value) => value + 1);
+      if (fileInput.current) fileInput.current.value = "";
+      if (action === "delete_room") {
+        setRooms((items) => items.filter((item) => item.id !== roomId)); setRoomId(""); setChatView(false); setNeedsCheck(false);
+        setNotice("Ruang uji dihapus.");
+      } else {
+        setNeedsCheck(false); setNotice("Riwayat ruang uji dibersihkan.");
+      }
+    });
+  }
   function clearLegacyPending() {
     if (!roomId || !legacyPending) return;
     void perform(async () => {
@@ -317,8 +346,8 @@ export function LocalQueuePanel() {
           messages={messages.map((item) => ({ ...item, roomId, role: item.role === "user" ? "user" : "assistant", characterId: "characterId" in item && typeof item.characterId === "string" ? item.characterId : null, imageUrl: item.imageUrl ?? null, createdAt: "createdAt" in item && typeof item.createdAt === "string" ? item.createdAt : "" })) as BrainstormMessage[]}
           notice={notice} hasOlder={false} onLoadOlder={() => {}} isTyping={busy || needsCheck || Boolean(queue && !queue.continuityFinalized)}
           typingLabel={busy ? "Memproses uji lokal" : "Periksa status di atas"} characters={[]}
-          onBack={() => setChatView(false)} onClear={() => setNotice("Hapus riwayat tidak tersedia di tampilan uji ini.")}
-          onDeleteRoom={() => setNotice("Hapus ruang tidak tersedia di tampilan uji ini.")} onSend={sendDraft}
+          onBack={() => setChatView(false)} onClear={() => mutateRoom("clear_history")}
+          onDeleteRoom={() => mutateRoom("delete_room")} onSend={sendDraft}
           onImageClick={() => {}} onCopy={() => {}} onSpeak={() => {}} onStopSpeaking={() => {}} canSpeak={false} />
       </div>}
       {!chatView && <>
