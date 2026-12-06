@@ -31,7 +31,11 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const { id } = await ctx.params;
   const user = await authorized(id);
   if (!user) return disabled();
-  const requested = new URL(req.url).searchParams.getAll("gateId");
+  const params = new URL(req.url).searchParams;
+  const expected = params.getAll("expectedUserId");
+  if (expected.length > 1 || (expected.length && !uuid.test(expected[0]))) return reply({ error: "ID akun tidak valid." }, 400);
+  if (expected.length && expected[0].toLowerCase() !== user.id.toLowerCase()) return reply({ error: "Akun berubah." }, 409);
+  const requested = params.getAll("gateId");
   if (requested.length > 1 || (requested.length === 1 && !uuid.test(requested[0]))) return reply({ error: "ID gate tidak valid." }, 400);
   try {
     if (requested.length) {
@@ -39,7 +43,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       return reply({ resolution, warning });
     }
     const gate = await withClient((client) => readLegacyWriter(client, id, user.id));
-    return reply({ gate, warning });
+    return reply({ gate, userId: user.id, warning });
   } catch { return reply({ error: "Status gate belum dapat dibaca." }, 500); }
 }
 
@@ -51,6 +55,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (!user) return disabled();
   const body = await req.json().catch(() => null);
   if (!body || typeof body.gateId !== "string" || !uuid.test(body.gateId) || body.confirmProviderMayStillRun !== true) return reply({ error: "ID gate dan konfirmasi risiko diperlukan." }, 400);
+  if (body.expectedUserId !== undefined && (typeof body.expectedUserId !== "string" || !uuid.test(body.expectedUserId))) return reply({ error: "ID akun tidak valid." }, 400);
+  if (body.expectedUserId !== undefined && body.expectedUserId.toLowerCase() !== user.id.toLowerCase()) return reply({ error: "Akun berubah." }, 409);
   try {
     const revoked = await withClient((client) => revokeLegacyWriter(client, id, user.id, body.gateId, true));
     return revoked ? reply({ revoked: true, warning }) : reply({ error: "Gate sudah berubah atau tidak ada. Periksa status kembali." }, 409);
