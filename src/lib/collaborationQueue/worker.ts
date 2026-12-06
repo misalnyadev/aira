@@ -1,6 +1,6 @@
 import { ProviderPreflightError } from "../ai/providerPreflight";
 import { queuedUserPrompt } from "./userPrompt";
-import { claimNextTurn, finishTurn, isClaimActive, markTurnUncertain, promoteClaimedProviderKey, readClaimContext, type QueueClient } from "./store";
+import { claimNextTurn, finishTurn, healClaimedProviderModel, isClaimActive, markTurnUncertain, promoteClaimedProviderKey, readClaimContext, type QueueClient } from "./store";
 import { generateCollaborationTurn } from "../collaborationTurn";
 import { isAmbiguousGenerationFailure, safeFailureCategory } from "../collaborationReplySafety";
 import type { Character } from "../chatEngine";
@@ -80,6 +80,12 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
           return deps.turnDeps.generateBubbles({ ...input,
             beforeProviderRequest: () => deps.withClient((client) => isClaimActive(client, key)),
             promoteProviderKey: (promotion) => deps.withClient((client) => promoteClaimedProviderKey(client, { ...key, ...promotion })),
+            healProviderModel: ({ candidate, character, deadModel, replacement }) => deps.withClient((client) => healClaimedProviderModel(client, {
+              ...key, providerId: candidate.id, providerType: candidate.type, providerBaseUrl: candidate.baseUrl,
+              providerKey: candidate.apiKey, providerBackups: candidate.backupKeys, providerModel: candidate.model,
+              characterId: character.id, characterProviderId: character.providerId, characterModel: character.model,
+              deadModel, replacement,
+            })),
           });
         },
       });

@@ -318,12 +318,14 @@ async function healDeadModelForCandidate({
   candidate,
   deadModel,
   keys,
+  healProviderModel,
 }: {
   userId: string;
   character: CharacterModelContext;
   candidate: Provider;
   deadModel: string;
   keys: string[];
+  healProviderModel?: (input: { candidate: Provider; character: CharacterModelContext; deadModel: string; replacement: string }) => Promise<boolean>;
 }): Promise<string | null> {
   try {
     const { models } = await listProviderModels(
@@ -335,19 +337,23 @@ async function healDeadModelForCandidate({
     const replacement = pickBestAvailableModel(models, candidate.type as ProviderType, null);
     if (!replacement || replacement === deadModel) return null;
 
-    if (candidate.model === deadModel) {
-      await db
-        .update(apiProviders)
-        .set({ model: replacement, updatedAt: new Date() })
-        .where(and(eq(apiProviders.id, candidate.id), eq(apiProviders.userId, userId)))
-        .catch(() => undefined);
-    }
-    if (character.model?.trim() === deadModel) {
-      await db
-        .update(characters)
-        .set({ model: null, updatedAt: new Date() })
-        .where(and(eq(characters.id, character.id), eq(characters.userId, userId)))
-        .catch(() => undefined);
+    if (healProviderModel) {
+      if (!await healProviderModel({ candidate, character, deadModel, replacement })) return null;
+    } else {
+      if (candidate.model === deadModel) {
+        await db
+          .update(apiProviders)
+          .set({ model: replacement, updatedAt: new Date() })
+          .where(and(eq(apiProviders.id, candidate.id), eq(apiProviders.userId, userId)))
+          .catch(() => undefined);
+      }
+      if (character.model?.trim() === deadModel) {
+        await db
+          .update(characters)
+          .set({ model: null, updatedAt: new Date() })
+          .where(and(eq(characters.id, character.id), eq(characters.userId, userId)))
+          .catch(() => undefined);
+      }
     }
 
     return replacement;
@@ -373,6 +379,7 @@ export async function generateBubbles({
   stopOnAmbiguousError = false,
   beforeProviderRequest,
   promoteProviderKey,
+  healProviderModel,
 }: {
   userId: string;
   character: Character;
@@ -389,6 +396,8 @@ export async function generateBubbles({
   beforeProviderRequest?: () => Promise<boolean>;
   /** Local queue can fence provider-setting updates; absent in live chat. */
   promoteProviderKey?: (input: { providerId: string; expectedKey: string; expectedBackups: string | null; newKey: string; newBackups: string }) => Promise<boolean>;
+  /** Optional queue-only fence for model healing writes. */
+  healProviderModel?: (input: { candidate: Provider; character: CharacterModelContext; deadModel: string; replacement: string }) => Promise<boolean>;
 }): Promise<GenerateBubblesResult> {
   const sceneAnchor = buildSceneContinuityAnchor(history, userText);
   const interactionMode = callMode
@@ -529,6 +538,7 @@ export async function generateBubbles({
             candidate,
             deadModel: activeModel,
             keys: attempts.slice(kIdx),
+            healProviderModel,
           });
           if (healed) {
             activeModel = resolveCandidateModel(

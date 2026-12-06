@@ -212,6 +212,43 @@ export async function promoteClaimedProviderKey(client: QueueClient, input: {
   });
 }
 
+/** Fence queue-only 404 healing writes against claim recovery and settings edits. */
+export async function healClaimedProviderModel(client: QueueClient, input: {
+  jobId: string; userId: string; ordinal: number; claimId: string;
+  providerId: string; providerType: string; providerBaseUrl: string | null;
+  providerKey: string; providerBackups: string | null; providerModel: string | null;
+  characterId: string; characterProviderId: string | null; characterModel: string | null;
+  deadModel: string; replacement: string;
+}) {
+  return inTransaction(client, async () => {
+    const job = await lockJob(client, input.jobId, input.userId);
+    if (job.status !== "active") return false;
+    const claim = await client.query(`SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND ordinal=$2
+      AND claim_id=$3 AND character_id=$4 AND status='running' AND lease_until > clock_timestamp() FOR UPDATE`,
+      [input.jobId, input.ordinal, input.claimId, input.characterId]);
+    if (!claim.rows.length) return false;
+    const provider = await client.query(`SELECT type,base_url,api_key,backup_keys,model FROM api_providers
+      WHERE id=$1 AND user_id=$2 FOR UPDATE`, [input.providerId, input.userId]);
+    const character = await client.query(`SELECT provider_id,model FROM characters
+      WHERE id=$1 AND user_id=$2 FOR UPDATE`, [input.characterId, input.userId]);
+    const p = provider.rows[0], c = character.rows[0];
+    if (!p || !c || p.type !== input.providerType || p.base_url !== input.providerBaseUrl ||
+        p.api_key !== input.providerKey || p.backup_keys !== input.providerBackups || p.model !== input.providerModel ||
+        c.provider_id !== input.characterProviderId || c.model !== input.characterModel) return false;
+    // Recheck after any row-lock waits; never write if the lease expired meanwhile.
+    const stillActive = await client.query(`SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND ordinal=$2
+      AND claim_id=$3 AND status='running' AND lease_until > clock_timestamp()`, [input.jobId, input.ordinal, input.claimId]);
+    if (!stillActive.rows.length) return false;
+    if (input.providerModel === input.deadModel) {
+      await client.query('UPDATE api_providers SET model=$2,updated_at=clock_timestamp() WHERE id=$1', [input.providerId, input.replacement]);
+    }
+    if (input.characterModel?.trim() === input.deadModel) {
+      await client.query('UPDATE characters SET model=NULL,updated_at=clock_timestamp() WHERE id=$1', [input.characterId]);
+    }
+    return true;
+  });
+}
+
 /** Best-effort preflight only: the lease may still change after this query. */
 export async function isClaimActive(client: QueueClient, input: { jobId: string; userId: string; ordinal: number; claimId: string }) {
   const result = await client.query(`SELECT 1 FROM collaboration_turns t

@@ -32,8 +32,18 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   let heldResponse, markCalled, holdNext = false, holdCall = null;
   let providerCalls = 0, failProviderCall = null, failProviderStatus = 400;
   let replyOverrideCall = null, replyOverrideText = '';
+  let holdModelList = false, releaseModelList, modelListStarted;
   const providerBodies = [];
   const mock = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      if (holdModelList) {
+        holdModelList = false;
+        await new Promise((resolve) => { releaseModelList = resolve; modelListStarted(); });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'new-mock-model' }] }));
+      return;
+    }
     let body = '';
     for await (const chunk of req) body += chunk;
     providerBodies.push(JSON.parse(body));
@@ -854,6 +864,46 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await fiveClient.finalize(otherRoomId, editedPromotionJob)).result.kind, 'finalized');
     failProviderCall = null;
     await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
+    // Fence 404 model-healing writes when the claim expires or settings change
+    // while model discovery is in flight; preserve normal healing when active.
+    for (const mode of ['stale', 'edited', 'active']) {
+      await db.query("UPDATE api_providers SET model='old-mock-model' WHERE id=$1", [providerId]);
+      await db.query("UPDATE characters SET model='old-mock-model' WHERE id=$1", [ids[0]]);
+      const healJob = randomUUID(), beforeHeal = providerCalls;
+      assert.equal((await http('POST', { action: 'create', jobId: healJob, content: '@Sherly uji model' }, auth, fiveBase)).status, 200);
+      failProviderStatus = 404; failProviderCall = beforeHeal + 1;
+      holdModelList = true;
+      const started = new Promise((resolve) => { modelListStarted = resolve; });
+      const worker = fiveClient.step(otherRoomId, healJob, 0, 0);
+      let timer;
+      try { await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('model discovery not reached')), 20000); })]); }
+      finally { clearTimeout(timer); }
+      if (mode === 'stale') await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [healJob]);
+      if (mode === 'edited') await db.query("UPDATE api_providers SET model='edited-model' WHERE id=$1", [providerId]);
+      releaseModelList(); releaseModelList = undefined;
+      const result = await worker;
+      const providerModel = (await db.query('SELECT model FROM api_providers WHERE id=$1', [providerId])).rows[0].model;
+      const characterModel = (await db.query('SELECT model FROM characters WHERE id=$1', [ids[0]])).rows[0].model;
+      if (mode === 'stale') {
+        assert.equal(result.result.kind, 'stale');
+        assert.equal(providerCalls, beforeHeal + 1);
+        assert.equal(providerModel, 'old-mock-model'); assert.equal(characterModel, 'old-mock-model');
+        const state = await fiveClient.status(otherRoomId, healJob);
+        assert.equal(state.turns[0].status, 'uncertain');
+        assert.equal((await fiveClient.resolve(otherRoomId, healJob, 0, 'skip', 1)).changed, true);
+      } else if (mode === 'edited') {
+        assert.equal(providerModel, 'edited-model'); assert.equal(characterModel, 'old-mock-model');
+        assert.equal(result.result.kind, 'succeeded');
+      } else {
+        assert.equal(providerModel, 'new-mock-model'); assert.equal(characterModel, null);
+        assert.equal(result.result.kind, 'succeeded');
+        assert.equal(providerCalls, beforeHeal + 2);
+      }
+      assert.equal((await fiveClient.finalize(otherRoomId, healJob)).result.kind, 'finalized');
+      failProviderCall = null;
+    }
+    await db.query("UPDATE api_providers SET model='mock-model' WHERE id=$1", [providerId]);
+    await db.query('UPDATE characters SET model=NULL WHERE id=$1', [ids[0]]);
     // A definite quota rejection preserves the existing backup-key policy.
     const quotaJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: quotaJob, content: '@Sherly uji kuota' }, auth, fiveBase)).status, 200);
@@ -1033,6 +1083,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   } finally {
     if (uploadedFilePath) await unlink(uploadedFilePath).catch((error) => { if (error.code !== 'ENOENT') throw error; });
     if (heldResponse) heldResponse();
+    if (releaseModelList) releaseModelList();
     await new Promise((resolve) => mock.close(resolve));
     if (schemaCreated) {
       await db.query('DELETE FROM brainstorm_rooms WHERE id=$1 OR id=$2', [roomId, otherRoomId]);
