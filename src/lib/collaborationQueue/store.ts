@@ -200,8 +200,12 @@ export async function promoteClaimedProviderKey(client: QueueClient, input: {
   return inTransaction(client, async () => {
     const job = await lockJob(client, input.jobId, input.userId);
     if (job.status !== "active") return false;
-    // The job lock serializes claim recovery; the compare-and-set also avoids
-    // overwriting a separate edit to the provider's key configuration.
+    // Lock the provider first: UPDATE can otherwise evaluate the lease before
+    // waiting for this row, then write after it expires. Recheck in the UPDATE
+    // after the wait; the job lock serializes claim recovery.
+    const provider = await client.query('SELECT id FROM api_providers WHERE id=$1 AND user_id=$2 FOR UPDATE', [input.providerId, input.userId]);
+    if (!provider.rows.length) return false;
+    // Compare-and-set also avoids overwriting an edit to the key configuration.
     const result = await client.query(`UPDATE api_providers SET api_key=$7,backup_keys=$8,updated_at=clock_timestamp()
       WHERE id=$5 AND user_id=$4 AND api_key=$6 AND backup_keys IS NOT DISTINCT FROM $9
         AND EXISTS (SELECT 1 FROM collaboration_turns t WHERE t.job_id=$1 AND t.ordinal=$2
