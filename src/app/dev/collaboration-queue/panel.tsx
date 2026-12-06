@@ -47,6 +47,21 @@ export function LocalQueuePanel() {
   const [lastJobId, setLastJobId] = useState("");
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
+  const membershipBusyRef = useRef(false);
+  const [membershipBusy, setMembershipBusy] = useState(false);
+  function acquireMembershipMutation() {
+    if (membershipBusyRef.current) return false;
+    membershipBusyRef.current = true; setMembershipBusy(true); return true;
+  }
+  function releaseMembershipMutation() {
+    membershipBusyRef.current = false; setMembershipBusy(false);
+  }
+  function performMembershipMutation(fn: () => Promise<void>) {
+    if (busyRef.current || !acquireMembershipMutation()) {
+      setNotice("Pembuatan atau penghapusan lain masih diproses. Tunggu sebelum melanjutkan."); return;
+    }
+    void perform(async () => { try { await fn(); } finally { releaseMembershipMutation(); } });
+  }
   const mountedRef = useRef(false);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const [notice, setNotice] = useState("Masuk ke akun uji, lalu muat daftar ruangan. Jangan gunakan data asli.");
@@ -189,7 +204,7 @@ export function LocalQueuePanel() {
   function deleteDummyCharacter() {
     if (!roomId || !deleteCharacterId || busyRef.current || needsCheck || legacyPending || deletionPending) return;
     if (!window.confirm("Hapus karakter dummy dari database uji? Keanggotaan dan data terkait dapat ikut terhapus di semua ruang. File media tidak dihapus.")) return;
-    void perform(async () => {
+    performMembershipMutation(async () => {
       const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
       const identity = await identityResponse.json().catch(() => null);
       if (!identityResponse.ok || typeof identity?.userId !== "string") throw new Error("identity unavailable");
@@ -239,7 +254,7 @@ export function LocalQueuePanel() {
     if (!roomId || busyRef.current) return;
     if (needsCheck || legacyPending || deletionPending) { setNotice("Periksa status dan selesaikan pemulihan sebelum menghapus."); return; }
     if (action === "clear_history" && !window.confirm("Hapus semua riwayat ruang uji ini?")) return;
-    void perform(async () => {
+    performMembershipMutation(async () => {
       const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
       const identity = await identityResponse.json().catch(() => null);
       if (!identityResponse.ok || typeof identity?.userId !== "string") throw new Error("identity unavailable");
@@ -372,7 +387,7 @@ export function LocalQueuePanel() {
     <main className="mx-auto max-w-3xl space-y-4 p-4 text-sm">
       <h1 className="text-xl font-semibold">Uji lokal antrean kolaborasi</h1>
       <p>Halaman ini hanya untuk database uji lokal. Belum terhubung ke tampilan chat production. Lampiran diproses melalui upload yang ada.</p>
-      <RoomCreatePanel deletionPending={deletionPending} />
+      <RoomCreatePanel deletionPending={deletionPending} operationBusy={membershipBusy} acquireMutation={acquireMembershipMutation} releaseMutation={releaseMembershipMutation} />
       <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={loadRooms} disabled={busy}>Muat ruangan uji</button>
       <label className="block">Ruangan
         <select className="ml-2 max-w-full rounded border p-2" value={roomId} disabled={busy} onChange={(event) => {
@@ -409,12 +424,12 @@ export function LocalQueuePanel() {
       {room && <section className="space-y-2 rounded border p-3" aria-label="Hapus karakter dummy lokal">
         <p>Hanya database uji. Menghapus karakter berdampak ke semua ruang dan data terkait; file media tidak dihapus.</p>
         <label className="block">Karakter dummy
-          <select className="ml-2 rounded border p-2" value={deleteCharacterId} disabled={busy || needsCheck || legacyPending || deletionPending} onChange={(event) => setDeleteCharacterId(event.target.value)}>
+          <select className="ml-2 rounded border p-2" value={deleteCharacterId} disabled={busy || needsCheck || legacyPending || deletionPending || membershipBusy} onChange={(event) => setDeleteCharacterId(event.target.value)}>
             <option value="">Pilih karakter</option>
             {room.members.map((member) => <option key={member.characterId} value={member.characterId}>{member.name}</option>)}
           </select>
         </label>
-        <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={!deleteCharacterId || busy || needsCheck || legacyPending || deletionPending} onClick={deleteDummyCharacter}>Hapus karakter dummy</button>
+        <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={!deleteCharacterId || busy || needsCheck || legacyPending || deletionPending || membershipBusy} onClick={deleteDummyCharacter}>Hapus karakter dummy</button>
       </section>}
       {roomId && legacyPending && <div className="space-y-2 rounded border p-3">
         <p>Hasil mode lama belum pasti. Periksa gate dan riwayat; provider mungkin masih berjalan.</p>
