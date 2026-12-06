@@ -1,13 +1,15 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { BrainstormRoomView } from "@/components/BrainstormRoomView";
+import type { BrainstormMessage } from "@/types/chat";
 import { LegacyGatePanel } from "./legacy-gate-panel";
 import { RoomCreatePanel } from "./room-create-panel";
 import { compressImageFile } from "@/lib/compressImage";
 import { runLocalQueue } from "@/lib/collaborationQueue/localRunner";
 import { LocalQueueClientError, localQueueClient, type LocalQueueStatus } from "@/lib/collaborationQueue/localClient";
 
-type Room = { id: string; title: string; members: { characterId: string; name: string }[] };
+type Room = { id: string; title: string; mode?: "scene" | "brainstorm"; sceneCanonical?: boolean; members: { characterId: string; name: string; avatarUrl?: string | null; shortBio?: string }[] };
 type Message = { id: string; role: string; characterName?: string | null; content: string; imageUrl?: string | null; attachmentName?: string | null };
 const client = localQueueClient((url, options) => fetch(url, options));
 const labels: Record<LocalQueueStatus["turns"][number]["status"], string> = {
@@ -18,6 +20,8 @@ const labels: Record<LocalQueueStatus["turns"][number]["status"], string> = {
 export function LocalQueuePanel() {
   const [rooms, setRooms] = useState<Room[]>([]);
   const [roomId, setRoomId] = useState("");
+  const [chatView, setChatView] = useState(false);
+  const [chatDraftVersion, setChatDraftVersion] = useState(0);
   const [mode, setMode] = useState<"queue" | "legacy">("queue");
   const [legacyPending, setLegacyPending] = useState(false);
   const [message, setMessage] = useState("");
@@ -67,6 +71,7 @@ export function LocalQueuePanel() {
       setQueue(status);
       if (status && status.jobId === pendingDraft.current) {
         setMessage(""); setAttachment(null); pendingDraft.current = "";
+        setChatDraftVersion((value) => value + 1);
         if (fileInput.current) fileInput.current.value = "";
       }
       if (status && (!lastJobId || status.jobId === lastJobId)) setLastJobId(status.jobId);
@@ -77,10 +82,11 @@ export function LocalQueuePanel() {
         : status ? "Status dimuat; tidak ada giliran yang dijalankan otomatis." : "Tidak ada antrean aktif. Periksa riwayat sebelum mengirim pesan baru.");
     });
   }
-  function create() {
-    const text = message.trim();
-    if (!roomId || (!text && !attachment) || (queue && !queue.continuityFinalized) || needsCheck) return;
-    void perform(async () => {
+  async function sendDraft(draft: string, attachment: File | null): Promise<string | null> {
+    const text = draft.trim();
+    if (!roomId || (!text && !attachment) || (queue && !queue.continuityFinalized) || needsCheck || busyRef.current) return "Periksa status sebelum mengirim.";
+    busyRef.current = true; setBusy(true);
+    try {
       let payload: { imageUrl?: string; attachmentName?: string; attachmentText?: string } = {};
       if (attachment) {
         try {
@@ -99,17 +105,17 @@ export function LocalQueuePanel() {
           }
         } catch {
           setNotice("Lampiran gagal dibaca atau diunggah. Pesan belum dikirim; periksa format dan coba lagi.");
-          return;
+          return "Lampiran gagal dibaca atau diunggah. Pesan belum dikirim.";
         }
       }
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return "Panel sudah ditutup. Pesan belum dikirim.";
       if (mode === "legacy") {
         const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
         const identity = await identityResponse.json().catch(() => null);
         if (!identityResponse.ok || typeof identity?.userId !== "string") throw new Error("identity unavailable");
         const key = `local-legacy-pending:${roomId}`;
         try { window.sessionStorage.setItem(key, JSON.stringify({ userId: identity.userId })); }
-        catch { setNotice("Penyimpanan tab tidak tersedia. Pesan mode lama tidak dikirim."); return; }
+        catch { setNotice("Penyimpanan tab tidak tersedia. Pesan mode lama tidak dikirim."); return "Penyimpanan tab tidak tersedia. Pesan tidak dikirim."; }
         setLegacyPending(true); setNeedsCheck(true);
         const response = await fetch(`/api/brainstorm/${encodeURIComponent(roomId)}/local-legacy-chat`, {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -124,12 +130,17 @@ export function LocalQueuePanel() {
         if (fileInput.current) fileInput.current.value = "";
         const failedCount = Array.isArray(data.result.failed) ? data.result.failed.length : 0;
         setNotice(failedCount ? `Mode lama selesai; ${failedCount} talent gagal. Periksa riwayat.` : "Mode lama selesai di uji lokal. Periksa riwayat dan hasil talent.");
-        return;
+        return null;
       }
       const jobId = crypto.randomUUID();
       setLastJobId(jobId);
       pendingDraft.current = jobId;
-      try { window.sessionStorage.setItem(`local-queue-job:${roomId}`, jobId); } catch { /* ID remains in memory for this tab. */ }
+      try { window.sessionStorage.setItem(`local-queue-job:${roomId}`, jobId); }
+      catch {
+        setLastJobId(""); pendingDraft.current = "";
+        setNotice("ID antrean tidak tersimpan. Pesan tidak dikirim; periksa penyimpanan tab.");
+        return "ID antrean tidak tersimpan. Pesan tidak dikirim.";
+      }
       try {
         await client.create(roomId, jobId, text, payload);
       } catch (error) {
@@ -145,14 +156,19 @@ export function LocalQueuePanel() {
         }
         throw error;
       }
+      const status = await client.status(roomId, jobId);
+      if (!status || status.jobId !== jobId) throw new Error("queue status unavailable");
+      await loadMessages(roomId);
       setMessage(""); setAttachment(null); pendingDraft.current = "";
       if (fileInput.current) fileInput.current.value = "";
-      const status = await client.status(roomId, jobId);
-      await loadMessages(roomId);
       setQueue(status);
       setNeedsCheck(false);
       setNotice("Pesan tersimpan. Jalankan giliran secara manual untuk tes.");
-    });
+      return null;
+    } catch {
+      const error = "Koneksi atau permintaan gagal. Periksa antrean dan riwayat sebelum mengulang; jangan kirim ulang otomatis.";
+      setNotice(error); setNeedsCheck(true); return error;
+    } finally { busyRef.current = false; setBusy(false); }
   }
   function clearLegacyPending() {
     if (!roomId || !legacyPending) return;
@@ -175,6 +191,7 @@ export function LocalQueuePanel() {
       if (!window.confirm("Provider mungkin masih berjalan atau sudah dikenakan biaya meskipun gate tidak ada. Sudah memeriksa riwayat dan memahami risiko duplikasi jika melanjutkan?")) return;
       window.sessionStorage.removeItem(key);
       setLegacyPending(false);
+      setChatDraftVersion((value) => value + 1);
       setQueue(status);
       setNeedsCheck(Boolean(lastJobId && (!status || status.jobId !== lastJobId)));
       setNotice("Penanda mode lama dihapus. Tidak ada permintaan yang dikirim ulang.");
@@ -242,7 +259,7 @@ export function LocalQueuePanel() {
           try { remembered = window.sessionStorage.getItem(`local-queue-job:${selected}`) ?? ""; } catch { /* No persistent browser state. */ }
           let pending = true;
           try { pending = Boolean(window.sessionStorage.getItem(`local-legacy-pending:${selected}`)); } catch { /* Block until storage is available. */ }
-          setLegacyPending(pending);
+          setLegacyPending(pending); setChatView(false);
           setRoomId(selected); setQueue(null); setLastJobId(remembered); setMessages([]); setNeedsCheck(true);
           setMessage(""); setAttachment(null); pendingDraft.current = "";
           if (fileInput.current) fileInput.current.value = "";
@@ -281,10 +298,11 @@ export function LocalQueuePanel() {
           </div>
         </div>}
       </section>}
-      <section className="space-y-2 rounded border p-3" aria-label="Riwayat ruang uji">
+      {roomId && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy} onClick={() => setChatView((value) => !value)}>{chatView ? "Tutup tampilan chat uji" : "Buka tampilan chat uji"}</button>}
+      {!chatView && <section className="space-y-2 rounded border p-3" aria-label="Riwayat ruang uji">
         <h2 className="font-semibold">Riwayat terbaru</h2>
         {messages.map((item) => <p key={item.id}><strong>{item.role === "user" ? "Pengguna" : item.characterName || "Talent"}:</strong> {item.content}{item.attachmentName ? ` (Lampiran: ${item.attachmentName})` : ""}{item.imageUrl ? " (Lampiran gambar)" : ""}</p>)}
-      </section>
+      </section>}
       <label className="block">Mode uji
         <select className="ml-2 rounded border p-2" value={mode} disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} onChange={(event) => setMode(event.target.value === "legacy" ? "legacy" : "queue")}>
           <option value="queue">Antrean</option>
@@ -292,6 +310,18 @@ export function LocalQueuePanel() {
         </select>
       </label>
       {mode === "legacy" && <p>Mode lama masih satu request dan bisa timeout; hasil hilang tidak akan dikirim ulang otomatis.</p>}
+      {chatView && room && <div className="h-[700px] min-h-0 rounded border" aria-label="Tampilan ruang chat uji lokal">
+        <BrainstormRoomView key={`${roomId}:${chatDraftVersion}`} roomTitle={room.title} mode={room.mode === "brainstorm" ? "brainstorm" : "scene"}
+          sceneCanonical={room.sceneCanonical === true}
+          members={room.members.map((member) => ({ ...member, avatarUrl: member.avatarUrl ?? null, shortBio: member.shortBio ?? "" }))}
+          messages={messages.map((item) => ({ ...item, roomId, role: item.role === "user" ? "user" : "assistant", characterId: "characterId" in item && typeof item.characterId === "string" ? item.characterId : null, imageUrl: item.imageUrl ?? null, createdAt: "createdAt" in item && typeof item.createdAt === "string" ? item.createdAt : "" })) as BrainstormMessage[]}
+          notice={notice} hasOlder={false} onLoadOlder={() => {}} isTyping={busy || needsCheck || Boolean(queue && !queue.continuityFinalized)}
+          typingLabel={busy ? "Memproses uji lokal" : "Periksa status di atas"} characters={[]}
+          onBack={() => setChatView(false)} onClear={() => setNotice("Hapus riwayat tidak tersedia di tampilan uji ini.")}
+          onDeleteRoom={() => setNotice("Hapus ruang tidak tersedia di tampilan uji ini.")} onSend={sendDraft}
+          onImageClick={() => {}} onCopy={() => {}} onSpeak={() => {}} onStopSpeaking={() => {}} canSpeak={false} />
+      </div>}
+      {!chatView && <>
       <label className="block">Pesan uji
         <textarea className="mt-1 block w-full rounded border p-2" value={message} onChange={(event) => setMessage(event.target.value)} disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} />
       </label>
@@ -299,7 +329,8 @@ export function LocalQueuePanel() {
         <input ref={fileInput} className="mt-1 block" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json" disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} onChange={(event) => setAttachment(event.target.files?.[0] ?? null)} />
       </label>
       {attachment && <p>File dipilih: {attachment.name}</p>}
-      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={create} disabled={!roomId || (!message.trim() && !attachment) || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)}>Simpan pesan uji</button>
+      <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" onClick={() => void sendDraft(message, attachment)} disabled={!roomId || (!message.trim() && !attachment) || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)}>Simpan pesan uji</button>
+      </>}
     </main>
   );
 }
