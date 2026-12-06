@@ -1,13 +1,13 @@
 import type { PoolClient } from "pg";
 import { acquireLegacyWriter, withLegacyWriter } from "./legacyWriterGate";
-import { saveFencedLegacyUser, saveFencedLegacyReply, finalizeAndReleaseFencedLegacy } from "./legacyFencedWrites";
+import { saveFencedLegacyUserWithMentions, saveFencedLegacyReply, finalizeAndReleaseFencedLegacy } from "./legacyFencedWrites";
 
 /** Local-only orchestration experiment, not the live chat route. The caller
- * validates the message, media, member order and mention selection first.
+ * validates the message and media first.
  * The provider callback must settle only after all its provider work stops.
  * A throw or uncertain provider result leaves the gate for manual inspection;
  * it is never retried or automatically released. */
-type Message = Parameters<typeof saveFencedLegacyUser>[4];
+type Message = Parameters<typeof saveFencedLegacyUserWithMentions>[4];
 type Bubble = Parameters<typeof saveFencedLegacyReply>[5][number];
 type Dependencies = {
   withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T>;
@@ -17,17 +17,16 @@ type Dependencies = {
 };
 
 export async function runFencedLegacyLocal(input: {
-  roomId: string; userId: string; mode: "scene" | "brainstorm"; message: Message; characterIds: readonly string[];
+  roomId: string; userId: string; mode: "scene" | "brainstorm"; message: Message;
 }, deps: Dependencies) {
-  if (new Set(input.characterIds).size !== input.characterIds.length || input.characterIds.length > 5) throw new Error("Invalid selected turns");
   const { roomId, userId, mode } = input;
   const gate = await deps.withClient((client) => acquireLegacyWriter(client, roomId, userId));
   if (gate.kind !== "acquired") return gate;
-  const user = await deps.withClient((client) => saveFencedLegacyUser(client, roomId, userId, gate.token, input.message));
+  const user = await deps.withClient((client) => saveFencedLegacyUserWithMentions(client, roomId, userId, gate.token, input.message, mode));
   if (user.kind === "stale") return { kind: "stale" as const };
   const replies: { characterId: string; bubbles: readonly Bubble[] }[] = [];
   const failed: string[] = [];
-  for (const characterId of input.characterIds) {
+  for (const characterId of user.value.selected) {
     const checked = await deps.withClient((client) => withLegacyWriter(client, roomId, userId, gate.token, async () => {
       const result = await client.query(`SELECT 1 FROM collaboration_legacy_participants p
         JOIN brainstorm_room_members m ON m.room_id=p.room_id AND m.character_id=p.character_id
@@ -44,11 +43,11 @@ export async function runFencedLegacyLocal(input: {
     replies.push({ characterId, bubbles: generated.bubbles });
   }
   const finalized = await deps.withClient((client) => finalizeAndReleaseFencedLegacy(client, roomId, userId, gate.token, {
-    userId, roomId, sourceMessageId: user.value.id, sourceMode: mode,
+    userId, roomId, sourceMessageId: user.value.message.id, sourceMode: mode,
     // Fenced finalization reloads all values below from persisted data.
     sceneCanonical: false, roomTitle: "", userText: "", hasImage: false,
-    occurredAt: user.value.createdAt, participants: [], replies: [],
+    occurredAt: user.value.message.createdAt, participants: [], replies: [],
   }));
   if (finalized.kind === "stale") return { kind: "stale" as const };
-  return { kind: "completed" as const, sourceMessageId: user.value.id, gateId: gate.gateId, replies, failed };
+  return { kind: "completed" as const, sourceMessageId: user.value.message.id, gateId: gate.gateId, replies, failed };
 }
