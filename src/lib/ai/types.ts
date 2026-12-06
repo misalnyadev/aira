@@ -13,6 +13,8 @@ export type GenerateReplyInput = {
   image?: { base64: string; mimeType: string } | null;
   /** Izinkan model memakai pencarian internet bawaan (mis. Google Search pada Gemini). */
   enableWebSearch?: boolean;
+  /** Optional local-queue claim check before each generation HTTP request. */
+  beforeProviderRequest?: () => Promise<boolean>;
 };
 
 export type SafeAiFailureCategory = "rate_limit" | "timeout" | "authorization" | "payment" | "not_found" | "provider_server" | "provider_other" | "safety_blocked" | "empty_response" | "network" | "unknown";

@@ -1,4 +1,5 @@
 import { AiProviderError, type GenerateReplyInput } from "./types";
+import { checkProviderPreflight } from "./providerPreflight";
 
 function describeGeminiError(status: number, raw: string): {
   message: string;
@@ -92,7 +93,7 @@ export async function generateGeminiReply(input: GenerateReplyInput): Promise<st
   // Seri Gemini Flash modern menyalakan "thinking" bawaan; matikan supaya balasan chat cepat.
   const disableThinking = /^gemini-(?:2\.5|[3-9](?:\.\d+)?)-flash/i.test(model);
 
-  const sendRequest = (withGoogleSearch: boolean, withNoThinking: boolean) => {
+  const sendRequest = async (withGoogleSearch: boolean, withNoThinking: boolean) => {
     const generationConfig: Record<string, unknown> = withNoThinking
       ? { ...baseGenConfig, thinkingConfig: { thinkingBudget: 0 } }
       : { ...baseGenConfig };
@@ -110,6 +111,7 @@ export async function generateGeminiReply(input: GenerateReplyInput): Promise<st
     if (withGoogleSearch) {
       payload.tools = [{ google_search: {} }];
     }
+    await checkProviderPreflight(input.beforeProviderRequest);
     return fetch(url, {
       method: "POST",
       headers: {

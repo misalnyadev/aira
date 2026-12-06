@@ -1,3 +1,4 @@
+import { ProviderPreflightError } from "../ai/providerPreflight";
 import { queuedUserPrompt } from "./userPrompt";
 import { claimNextTurn, finishTurn, isClaimActive, markTurnUncertain, readClaimContext, type QueueClient } from "./store";
 import { generateCollaborationTurn } from "../collaborationTurn";
@@ -76,11 +77,13 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
         generateBubbles: async (input) => {
           // Preflight each identity attempt; this is not atomic with the provider call.
           if (!await deps.withClient((client) => isClaimActive(client, key))) throw new StaleClaimError();
-          return deps.turnDeps.generateBubbles(input);
+          return deps.turnDeps.generateBubbles({ ...input,
+            beforeProviderRequest: () => deps.withClient((client) => isClaimActive(client, key)),
+          });
         },
       });
   } catch (error) {
-    if (error instanceof StaleClaimError) return { kind: "stale" as const, ordinal: claim.ordinal };
+    if (error instanceof StaleClaimError || (error instanceof ProviderPreflightError && error.claimLost)) return { kind: "stale" as const, ordinal: claim.ordinal };
     const category = stage.current === "generation" ? safeFailureCategory(error) : "unknown";
     // A timeout, connection/server failure, empty response or unknown error
     // cannot establish whether the paid call produced a result. Pause instead
