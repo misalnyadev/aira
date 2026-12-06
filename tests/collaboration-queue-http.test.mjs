@@ -719,18 +719,19 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       };
       await choose();
       await waitFor(() => assert.equal(view.getByRole('combobox', { name: 'Mode uji' }).disabled, false));
-      fireEvent.change(view.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all antrean panel' } });
-      fireEvent.click(view.getByRole('button', { name: 'Simpan pesan uji' }));
-      await view.findByText(/Pesan tersimpan. Jalankan giliran secara manual/);
+      fireEvent.click(view.getByRole('button', { name: 'Buka tampilan chat uji' }));
+      fireEvent.change(view.getByRole('textbox', { name: 'Tulis pesan' }), { target: { value: '@all antrean panel' } });
+      fireEvent.click(view.getByRole('button', { name: 'Kirim' }));
+      await view.findAllByText(/Pesan tersimpan. Jalankan giliran secara manual/);
       fireEvent.click(view.getByRole('button', { name: 'Jalankan hingga berhenti' }));
-      await view.findByText(/Giliran selesai. Selesaikan kesinambungan secara manual/);
+      await view.findAllByText(/Giliran selesai. Selesaikan kesinambungan secara manual/, {}, { timeout: 30000 });
       assert.equal(providerCalls - beforePanel, 5);
       fireEvent.click(view.getByRole('button', { name: 'Selesaikan kesinambungan' }));
-      await view.findByText(/Kesinambungan diproses sesuai pengaturan/);
+      await view.findAllByText(/Kesinambungan diproses sesuai pengaturan/);
       fireEvent.change(view.getByRole('combobox', { name: 'Mode uji' }), { target: { value: 'legacy' } });
-      fireEvent.change(view.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all panel lokal' } });
-      fireEvent.click(view.getByRole('button', { name: 'Simpan pesan uji' }));
-      await view.findByText(/Koneksi atau permintaan gagal/);
+      fireEvent.change(view.getByRole('textbox', { name: 'Tulis pesan' }), { target: { value: '@all panel lokal' } });
+      fireEvent.click(view.getByRole('button', { name: 'Kirim' }));
+      await view.findAllByText(/Koneksi atau permintaan gagal/, {}, { timeout: 30000 });
       assert.equal(modePosts, 1);
       assert.equal(providerCalls - beforePanel, 10);
       view.unmount();
@@ -741,7 +742,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal(modePosts, 1);
       assert.equal(providerCalls - beforePanel, 10);
     } finally {
-      cleanup(); modesDom.window.close(); globalThis.fetch = originalFetch;
+      await (await import('@testing-library/react')).act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+      cleanup();
+      await (await import('@testing-library/react')).act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+      modesDom.window.close(); globalThis.fetch = originalFetch;
       delete globalThis.window; delete globalThis.document; delete globalThis.IS_REACT_ACT_ENVIRONMENT;
       if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator); else delete globalThis.navigator;
     }

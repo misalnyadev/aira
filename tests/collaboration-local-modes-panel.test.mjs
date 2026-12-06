@@ -40,10 +40,13 @@ test('local mode selection fences ambiguous legacy sends across reload and accou
     await selectRoom(); click('Periksa antrean aktif');
     await waitFor(() => assert.equal(screen.getByRole('combobox', { name: 'Mode uji' }).disabled, false));
     fireEvent.change(screen.getByRole('combobox', { name: 'Mode uji' }), { target: { value: 'legacy' } });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all ayo' } });
-    click('Simpan pesan uji');
-    await screen.findByText(/Koneksi atau permintaan gagal/);
+    click('Buka tampilan chat uji');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Tulis pesan' }), { target: { value: '@all ayo' } });
+    click('Kirim');
+    await screen.findAllByText(/Koneksi atau permintaan gagal/);
     assert.equal(legacyCalls, 1);
+    assert.equal(screen.getByRole('textbox', { name: 'Tulis pesan' }).value, '@all ayo');
+    assert.equal(screen.getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
     assert.equal(JSON.parse(dom.window.sessionStorage.getItem('local-legacy-pending:room-1')).userId, user);
     view.unmount();
     view = render(React.createElement(LocalQueuePanel));
