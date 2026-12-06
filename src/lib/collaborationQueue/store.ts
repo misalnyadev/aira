@@ -166,6 +166,17 @@ export async function finishTurn(client: QueueClient, input: {
   });
 }
 
+/** Fence an ambiguous provider outcome; never allow a stale or expired claim to change a turn. */
+export async function markTurnUncertain(client: QueueClient, input: { jobId: string; userId: string; ordinal: number; claimId: string }) {
+  return inTransaction(client, async () => {
+    await lockJob(client, input.jobId, input.userId);
+    const result = await client.query(`UPDATE collaboration_turns SET status='uncertain',claim_id=NULL,lease_until=NULL,
+      uncertainty_version=uncertainty_version+1 WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running'
+      AND lease_until > clock_timestamp() RETURNING ordinal`, [input.jobId, input.ordinal, input.claimId]);
+    return result.rows.length > 0;
+  });
+}
+
 /** Resolves an uncertain turn only by an explicit user action. Retry requires a new claim. */
 export async function resolveUncertainTurn(client: QueueClient, jobId: string, userId: string, ordinal: number, action: "retry" | "skip", uncertaintyVersion: number) {
   if (!Number.isSafeInteger(uncertaintyVersion) || uncertaintyVersion < 1) throw new Error("Invalid recovery version");

@@ -331,3 +331,9 @@ Selama ID pembuatan ruang masih tersimpan di tab, panel juga menahan penghapusan
 Penanda pembuatan ruang, penghapusan, dan mode lama yang kosong atau rusak tetap diperlakukan sebagai ada: panel tidak menghapus atau menimpanya otomatis. Penanda yang tidak memiliki akun/ID valid tidak bisa dipulihkan lewat alur biasa dan perlu pemeriksaan manual data uji. Ini tetap hanya perlindungan storage tab, bukan bukti status server atau pengaman lintas perangkat.
 
 ID antrean tab yang kosong, bukan UUID, atau tidak dapat dibaca dianggap belum aman: inspeksi antrean aktif tidak membuka kembali composer atau aksi penulisan. Demikian pula bila ID tidak bisa dibersihkan setelah create ditolak. Panel tidak otomatis menimpa atau menghapus ID rusak; pemeriksaan manual data uji diperlukan. Ini tidak membuktikan status server dan tidak melindungi tab/perangkat lain atau storage yang sudah terhapus.
+
+### Hasil provider ambigu pada worker eksperimen
+
+Jika generator melempar timeout, gangguan jaringan, kesalahan server provider, atau kesalahan tak dikenal pada tahap generasi, worker kini menandai giliran `uncertain` dengan pemeriksaan claim dan lease. Antrean berhenti sampai pengguna memilih skip atau retry secara eksplisit; pesan error mentah tidak disimpan. Penolakan yang dikategorikan pasti (misalnya payment) tetap `failed`, sehingga giliran berikut bisa berjalan. Jika pencatatan status gagal atau claim sudah kedaluwarsa, pemulihan lease tetap diperlukan.
+
+Ini belum menjamin hanya satu panggilan berbayar: generator bersama masih memiliki kebijakan rotasi key/fallback dan pemeriksaan identitasnya sendiri sebelum error sampai ke worker. Kebijakan itu belum diubah atau diuji dengan provider asli. Penentuan mana error yang benar-benar pasti juga masih perlu ditinjau sebelum live; tidak ada klaim pembatalan panggilan provider atau penyelesaian timeout production.

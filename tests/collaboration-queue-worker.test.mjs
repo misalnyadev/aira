@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { createQueue } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, resolveUncertainTurn, markTurnUncertain } from '../src/lib/collaborationQueue/store.ts';
 import { processQueuedTurn } from '../src/lib/collaborationQueue/worker.ts';
+import { AiProviderError } from '../src/lib/ai/types.ts';
 import { queuedUserPrompt } from '../src/lib/collaborationQueue/userPrompt.ts';
 
 async function setup() {
@@ -52,7 +53,7 @@ test('worker uses committed earlier replies and generates at most one turn per c
   } finally { await db.close(); }
 });
 
-test('running turn is not regenerated, and failure continues in order', async () => {
+test('ambiguous failure stops the queue until explicitly skipped', async () => {
   const { db, id, userId, deps } = await setup();
   try {
     let unblock, started;
@@ -66,11 +67,59 @@ test('running turn is not regenerated, and failure continues in order', async ()
     assert.equal(count, 1);
     unblock();
     const result = await first;
-    assert.equal(result.kind, 'failed');
-    assert.equal(result.reason, 'unknown');
+    assert.equal(result.kind, 'uncertain');
     assert.doesNotMatch(JSON.stringify(result), /private provider detail/);
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'stale');
+    assert.equal(count, 1);
+    assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'skip', 1), true);
     deps.turnDeps.generateBubbles = async () => ({ bubbles: ['second'], fallbackUsed: false, keyRotated: false });
     assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
+  } finally { await db.close(); }
+});
+
+test('timeout, network and provider server errors are conservatively uncertain', async () => {
+  for (const error of [
+    new AiProviderError('timeout private', { status: 504 }),
+    Object.assign(new Error('connection private'), { code: 'ECONNRESET' }),
+    new AiProviderError('server private', { status: 503 }),
+  ]) {
+    const { db, id, userId, deps } = await setup();
+    try {
+      let count = 0;
+      deps.turnDeps.generateBubbles = async () => { count++; throw error; };
+      const result = await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 });
+      assert.equal(result.kind, 'uncertain');
+      assert.doesNotMatch(JSON.stringify(result), /private/);
+      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
+      assert.equal(count, 1);
+      const row = (await db.query('SELECT status,uncertainty_version,failure_reason FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [id])).rows[0];
+      assert.deepEqual(row, { status: 'uncertain', uncertainty_version: 1, failure_reason: null });
+    } finally { await db.close(); }
+  }
+});
+
+test('definite provider rejection fails and permits the next turn', async () => {
+  const { db, id, userId, deps } = await setup();
+  try {
+    deps.turnDeps.generateBubbles = async () => { throw new AiProviderError('private', { status: 402 }); };
+    const result = await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 });
+    assert.equal(result.kind, 'failed'); assert.equal(result.reason, 'payment');
+    deps.turnDeps.generateBubbles = async () => ({ bubbles: ['second'], fallbackUsed: false, keyRotated: false });
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
+  } finally { await db.close(); }
+});
+
+test('uncertain transition rejects foreign, stale and expired claims', async () => {
+  const { db, id, userId } = await setup();
+  try {
+    const claim = randomUUID();
+    await db.query("UPDATE collaboration_turns SET status='running',claim_id=$2,lease_until=clock_timestamp()+interval '1 minute' WHERE job_id=$1 AND ordinal=0", [id, claim]);
+    await assert.rejects(markTurnUncertain(db, { jobId: id, userId: randomUUID(), ordinal: 0, claimId: claim }), /Queue not found/);
+    assert.equal(await markTurnUncertain(db, { jobId: id, userId, ordinal: 0, claimId: randomUUID() }), false);
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+    assert.equal(await markTurnUncertain(db, { jobId: id, userId, ordinal: 0, claimId: claim }), false);
+    const row = (await db.query('SELECT status,uncertainty_version FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [id])).rows[0];
+    assert.deepEqual(row, { status: 'running', uncertainty_version: 0 });
   } finally { await db.close(); }
 });
 
