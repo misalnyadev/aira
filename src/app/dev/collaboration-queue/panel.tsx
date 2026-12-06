@@ -389,7 +389,8 @@ export function LocalQueuePanel() {
     });
   }
   function resolve(choice: "retry" | "skip") {
-    if (!roomId || !queue || next?.status !== "uncertain" || needsCheck || deletionPending) return;
+    if (!roomId || !queue || next?.status !== "uncertain" || needsCheck || deletionPending || busyRef.current) return;
+    if (choice === "retry" && !window.confirm("Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya. Retry dapat menyebabkan panggilan dan biaya ganda, bahkan setelah status diperiksa. Izinkan retry?")) return;
     void perform(async () => {
       const result = await client.resolve(roomId, queue.jobId, next.ordinal, choice, next.uncertaintyVersion);
       const status = await client.status(roomId, queue.jobId);
@@ -469,7 +470,8 @@ export function LocalQueuePanel() {
         </div>}
         {next?.status === "running" && <p>Giliran masih berjalan. Periksa status lagi tanpa mengirim ulang.</p>}
         {next?.status === "uncertain" && <div className="space-y-2">
-          <p>Hasil belum pasti. Mencoba ulang dapat memanggil provider dan memakai kuota lagi.</p>
+          <p>Hasil belum pasti. Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya, meskipun status sudah diperiksa. Mencoba ulang dapat menyebabkan panggilan dan biaya ganda.</p>
+          <p>Melewati giliran tidak membatalkan panggilan lama; menjalankan giliran berikutnya dapat berjalan bersamaan dengannya. Periksa riwayat sebelum memilih.</p>
           <div className="flex gap-2">
             <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={() => resolve("retry")}>Izinkan coba lagi</button>
             <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={() => resolve("skip")}>Lewati giliran</button>
