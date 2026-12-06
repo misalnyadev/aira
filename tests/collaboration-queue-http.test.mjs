@@ -694,6 +694,58 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('GET', null, auth, `${legacyGateUrl}?gateId=${activeLegacy.gateId}`)).json.resolution, 'revoked');
     const lateReply = await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND content=$2', [otherRoomId, `Jawaban contoh nomor ${beforeLateLegacy + 1}.`]);
     assert.equal(lateReply.rows[0].n, 0);
+    assert.equal((await http('POST', { content: '@all', expectedUserId: otherUserId }, auth, legacyChatUrl)).status, 409);
+    // Exercise the mode selector through jsdom, real Next and local PostgreSQL.
+    const modesDom = new JSDOM('<!doctype html><html><body></body></html>', { url: origin });
+    globalThis.window = modesDom.window; globalThis.document = modesDom.window.document;
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: modesDom.window.navigator });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    const { LocalQueuePanel } = await import('../src/app/dev/collaboration-queue/panel.tsx');
+    const { waitFor } = await import('@testing-library/react');
+    let modePosts = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      const response = await originalFetch(new URL(url, origin), { ...init, headers: { ...init.headers, cookie: auth, origin }, signal: AbortSignal.timeout(30000) });
+      if (url.endsWith('/local-legacy-chat') && init.method === 'POST') { modePosts++; assert.equal(response.status, 200); throw new Error('response lost after commit'); }
+      return response;
+    };
+    const beforePanel = providerCalls;
+    try {
+      let view = render(React.createElement(LocalQueuePanel));
+      const choose = async () => {
+        fireEvent.click(view.getByRole('button', { name: 'Muat ruangan uji' }));
+        await waitFor(() => assert.ok([...view.getByRole('combobox', { name: 'Ruangan' }).options].some(option => option.value === otherRoomId)));
+        fireEvent.change(view.getByRole('combobox', { name: 'Ruangan' }), { target: { value: otherRoomId } });
+        fireEvent.click(view.getByRole('button', { name: 'Periksa antrean aktif' }));
+      };
+      await choose();
+      await waitFor(() => assert.equal(view.getByRole('combobox', { name: 'Mode uji' }).disabled, false));
+      fireEvent.change(view.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all antrean panel' } });
+      fireEvent.click(view.getByRole('button', { name: 'Simpan pesan uji' }));
+      await view.findByText(/Pesan tersimpan. Jalankan giliran secara manual/);
+      fireEvent.click(view.getByRole('button', { name: 'Jalankan hingga berhenti' }));
+      await view.findByText(/Giliran selesai. Selesaikan kesinambungan secara manual/);
+      assert.equal(providerCalls - beforePanel, 5);
+      fireEvent.click(view.getByRole('button', { name: 'Selesaikan kesinambungan' }));
+      await view.findByText(/Kesinambungan diproses sesuai pengaturan/);
+      fireEvent.change(view.getByRole('combobox', { name: 'Mode uji' }), { target: { value: 'legacy' } });
+      fireEvent.change(view.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all panel lokal' } });
+      fireEvent.click(view.getByRole('button', { name: 'Simpan pesan uji' }));
+      await view.findByText(/Koneksi atau permintaan gagal/);
+      assert.equal(modePosts, 1);
+      assert.equal(providerCalls - beforePanel, 10);
+      view.unmount();
+      view = render(React.createElement(LocalQueuePanel));
+      await choose();
+      await view.findByText(/Hasil mode lama belum pasti\. Periksa gate dan riwayat; jangan kirim ulang otomatis/);
+      assert.equal(view.getByRole('textbox', { name: 'Pesan uji' }).disabled, true);
+      assert.equal(modePosts, 1);
+      assert.equal(providerCalls - beforePanel, 10);
+    } finally {
+      cleanup(); modesDom.window.close(); globalThis.fetch = originalFetch;
+      delete globalThis.window; delete globalThis.document; delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+      if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator); else delete globalThis.navigator;
+    }
+
 
   } finally {
     if (uploadedFilePath) await unlink(uploadedFilePath).catch((error) => { if (error.code !== 'ENOENT') throw error; });

@@ -18,6 +18,8 @@ const labels: Record<LocalQueueStatus["turns"][number]["status"], string> = {
 export function LocalQueuePanel() {
   const [rooms, setRooms] = useState<Room[]>([]);
   const [roomId, setRoomId] = useState("");
+  const [mode, setMode] = useState<"queue" | "legacy">("queue");
+  const [legacyPending, setLegacyPending] = useState(false);
   const [message, setMessage] = useState("");
   const [attachment, setAttachment] = useState<File | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -68,10 +70,10 @@ export function LocalQueuePanel() {
         if (fileInput.current) fileInput.current.value = "";
       }
       if (status && (!lastJobId || status.jobId === lastJobId)) setLastJobId(status.jobId);
-      const unresolvedId = Boolean(lastJobId && (!status || status.jobId !== lastJobId));
+      const unresolvedId = legacyPending || Boolean(lastJobId && (!status || status.jobId !== lastJobId));
       setNeedsCheck(unresolvedId);
       setNotice(unresolvedId
-        ? "ID terakhir belum terkonfirmasi. Jangan kirim ulang; periksa ID terakhir dan riwayat."
+        ? legacyPending ? "Hasil mode lama belum pasti. Periksa gate dan riwayat; jangan kirim ulang otomatis." : "ID terakhir belum terkonfirmasi. Jangan kirim ulang; periksa ID terakhir dan riwayat."
         : status ? "Status dimuat; tidak ada giliran yang dijalankan otomatis." : "Tidak ada antrean aktif. Periksa riwayat sebelum mengirim pesan baru.");
     });
   }
@@ -101,6 +103,29 @@ export function LocalQueuePanel() {
         }
       }
       if (!mountedRef.current) return;
+      if (mode === "legacy") {
+        const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
+        const identity = await identityResponse.json().catch(() => null);
+        if (!identityResponse.ok || typeof identity?.userId !== "string") throw new Error("identity unavailable");
+        const key = `local-legacy-pending:${roomId}`;
+        try { window.sessionStorage.setItem(key, JSON.stringify({ userId: identity.userId })); }
+        catch { setNotice("Penyimpanan tab tidak tersedia. Pesan mode lama tidak dikirim."); return; }
+        setLegacyPending(true); setNeedsCheck(true);
+        const response = await fetch(`/api/brainstorm/${encodeURIComponent(roomId)}/local-legacy-chat`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: text, ...payload, expectedUserId: identity.userId }),
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok || data?.result?.kind !== "completed") throw new Error("legacy outcome uncertain");
+        await loadMessages(roomId);
+        try { window.sessionStorage.removeItem(key); } catch { throw new Error("pending marker unavailable"); }
+        setLegacyPending(false); setNeedsCheck(false);
+        setMessage(""); setAttachment(null);
+        if (fileInput.current) fileInput.current.value = "";
+        const failedCount = Array.isArray(data.result.failed) ? data.result.failed.length : 0;
+        setNotice(failedCount ? `Mode lama selesai; ${failedCount} talent gagal. Periksa riwayat.` : "Mode lama selesai di uji lokal. Periksa riwayat dan hasil talent.");
+        return;
+      }
       const jobId = crypto.randomUUID();
       setLastJobId(jobId);
       pendingDraft.current = jobId;
@@ -127,6 +152,32 @@ export function LocalQueuePanel() {
       setQueue(status);
       setNeedsCheck(false);
       setNotice("Pesan tersimpan. Jalankan giliran secara manual untuk tes.");
+    });
+  }
+  function clearLegacyPending() {
+    if (!roomId || !legacyPending) return;
+    void perform(async () => {
+      const key = `local-legacy-pending:${roomId}`;
+      const saved = JSON.parse(window.sessionStorage.getItem(key) || "null");
+      const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
+      const identity = await identityResponse.json().catch(() => null);
+      if (!identityResponse.ok || typeof saved?.userId !== "string" || identity?.userId !== saved.userId) {
+        setNotice("Akun berubah atau ID tidak dapat dibaca. Masuk kembali ke akun asal; periksa riwayat."); return;
+      }
+      const gateResponse = await fetch(`/api/brainstorm/${encodeURIComponent(roomId)}/legacy-writer`, { cache: "no-store" });
+      const gate = await gateResponse.json().catch(() => null);
+      if (!gateResponse.ok || gate?.userId !== saved.userId || gate?.gate !== null) {
+        setNotice("Gate masih aktif atau belum dapat diperiksa. Periksa gate dan riwayat terlebih dahulu."); return;
+      }
+      const status = await client.status(roomId);
+      await loadMessages(roomId);
+      if (status && !status.continuityFinalized) { setQueue(status); setNotice("Antrean masih aktif; selesaikan atau periksa status dahulu."); return; }
+      if (!window.confirm("Provider mungkin masih berjalan atau sudah dikenakan biaya meskipun gate tidak ada. Sudah memeriksa riwayat dan memahami risiko duplikasi jika melanjutkan?")) return;
+      window.sessionStorage.removeItem(key);
+      setLegacyPending(false);
+      setQueue(status);
+      setNeedsCheck(Boolean(lastJobId && (!status || status.jobId !== lastJobId)));
+      setNotice("Penanda mode lama dihapus. Tidak ada permintaan yang dikirim ulang.");
     });
   }
   function step() {
@@ -189,6 +240,9 @@ export function LocalQueuePanel() {
           const selected = event.target.value;
           let remembered = "";
           try { remembered = window.sessionStorage.getItem(`local-queue-job:${selected}`) ?? ""; } catch { /* No persistent browser state. */ }
+          let pending = true;
+          try { pending = Boolean(window.sessionStorage.getItem(`local-legacy-pending:${selected}`)); } catch { /* Block until storage is available. */ }
+          setLegacyPending(pending);
           setRoomId(selected); setQueue(null); setLastJobId(remembered); setMessages([]); setNeedsCheck(true);
           setMessage(""); setAttachment(null); pendingDraft.current = "";
           if (fileInput.current) fileInput.current.value = "";
@@ -204,6 +258,10 @@ export function LocalQueuePanel() {
       </div>
       <p role="status">{notice}</p>
       {roomId && <LegacyGatePanel key={roomId} roomId={roomId} />}
+      {roomId && legacyPending && <div className="space-y-2 rounded border p-3">
+        <p>Hasil mode lama belum pasti. Periksa gate dan riwayat; provider mungkin masih berjalan.</p>
+        <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" disabled={busy} onClick={clearLegacyPending}>Periksa dan hapus penanda mode lama</button>
+      </div>}
       {queue && <section className="space-y-2 rounded border p-3" aria-label="Status antrean">
         <p>Antrean: {queue.status === "active" ? "aktif" : "selesai"}</p>
         <ol className="list-inside list-decimal">
@@ -227,6 +285,13 @@ export function LocalQueuePanel() {
         <h2 className="font-semibold">Riwayat terbaru</h2>
         {messages.map((item) => <p key={item.id}><strong>{item.role === "user" ? "Pengguna" : item.characterName || "Talent"}:</strong> {item.content}{item.attachmentName ? ` (Lampiran: ${item.attachmentName})` : ""}{item.imageUrl ? " (Lampiran gambar)" : ""}</p>)}
       </section>
+      <label className="block">Mode uji
+        <select className="ml-2 rounded border p-2" value={mode} disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} onChange={(event) => setMode(event.target.value === "legacy" ? "legacy" : "queue")}>
+          <option value="queue">Antrean</option>
+          <option value="legacy">Mode lama berpagar</option>
+        </select>
+      </label>
+      {mode === "legacy" && <p>Mode lama masih satu request dan bisa timeout; hasil hilang tidak akan dikirim ulang otomatis.</p>}
       <label className="block">Pesan uji
         <textarea className="mt-1 block w-full rounded border p-2" value={message} onChange={(event) => setMessage(event.target.value)} disabled={!roomId || busy || needsCheck || Boolean(queue && !queue.continuityFinalized)} />
       </label>
