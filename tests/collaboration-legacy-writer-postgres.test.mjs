@@ -115,10 +115,15 @@ test('prototype gate serializes legacy writers with queued creation across conne
       await admin.query('INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,$3,$4)', [id, userId, `Talent ${i}`, i !== 2]);
       await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [runnerRoom, id]);
     }
+    await admin.query("INSERT INTO brainstorm_messages(id,room_id,role,content,attachment_name,attachment_text,created_at) VALUES($1,$2,'user','pesan lama','ref.txt','rujukan',now() - interval '2 minutes')", [randomUUID(), runnerRoom]);
+    await admin.query("INSERT INTO brainstorm_messages(id,room_id,role,character_id,content,created_at) VALUES($1,$2,'assistant',$3,'jawaban lama',now() - interval '1 minute')", [randomUUID(), runnerRoom, speakers[0]]);
+    await admin.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','ruang lain')", [randomUUID(), simulatedRoom]);
     const runnerInput = { roomId: runnerRoom, userId, mode: 'scene', message: { content: '@all dummy', imageUrl: null, attachmentName: null, attachmentText: null } };
-    const runnerCalls = [];
-    const runnerDeps = { withClient: fn => fn(legacy), generate: async (characterId, prior) => {
+    const runnerCalls = [], contexts = [];
+    const runnerDeps = { withClient: fn => fn(legacy), generate: async (characterId, prior, context) => {
+      contexts.push(context);
       runnerCalls.push(characterId);
+      if (runnerCalls.length === 1) await queued.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','datang belakangan')", [randomUUID(), runnerRoom]);
       assert.deepEqual(prior.map(reply => reply.characterId), runnerCalls.slice(0, -1).filter(id => id !== speakers[1]));
       if (characterId === speakers[1]) return { kind: 'failed' };
       return { kind: 'success', bubbles: [{ content: `reply ${characterId}`, emotion: null, createdAt: new Date() }] };
@@ -127,7 +132,15 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal(runResult.kind, 'completed');
     assert.deepEqual(runnerCalls, speakers);
     assert.deepEqual(runResult.failed, [speakers[1]]);
-    assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [runnerRoom])).rows[0].n, 2);
+    assert.equal(contexts[0].promptText, '@all dummy');
+    assert.equal(contexts[0].history.length, 2);
+    assert.match(contexts[0].history[0].content, /ref.txt.*rujukan/);
+    assert.equal(contexts[0].history[1].content, '[Talent 0]: jawaban lama');
+    assert.deepEqual(contexts[1].history, [...contexts[0].history, { role: 'user', content: '@all dummy' }, { role: 'assistant', content: `[Talent 0]: reply ${speakers[0]}` }]);
+    assert.deepEqual(contexts[2].history, contexts[1].history);
+    assert.equal(JSON.stringify(contexts).includes('datang belakangan'), false);
+    assert.equal(JSON.stringify(contexts).includes('ruang lain'), false);
+    assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [runnerRoom])).rows[0].n, 3);
     assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [runnerRoom])).rows[0].n, 2);
     assert.equal(await readLegacyResolution(queued, runnerRoom, userId, runResult.gateId), 'finalized');
 
@@ -191,6 +204,23 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.deepEqual(selectedBeforeRename.replies.map(reply => reply.characterId), [raceSpeaker]);
     await admin.query('DROP TRIGGER hold_mention ON brainstorm_messages');
     await admin.query('DROP FUNCTION hold_mention_source()');
+
+    // History is capped like the current route; the current prompt stays
+    // separate until a successful reply exists.
+    const boundedRoom = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [boundedRoom, userId]);
+    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [boundedRoom, speakers[2]]);
+    await admin.query(`INSERT INTO brainstorm_messages(id,room_id,role,content,created_at)
+      SELECT gen_random_uuid(),$1,'user','old-' || n,now() - (200-n) * interval '1 second' FROM generate_series(1,125) n`, [boundedRoom]);
+    let boundedContext;
+    const bounded = await runFencedLegacyLocal({ ...runnerInput, roomId: boundedRoom, message: { content: '@all', imageUrl: '/image', attachmentName: null, attachmentText: null } }, {
+      withClient: fn => fn(legacy), generate: async (_id, _prior, context) => { boundedContext = context; return { kind: 'failed' }; },
+    });
+    assert.equal(bounded.kind, 'completed');
+    assert.equal(boundedContext.history.length, 119);
+    assert.equal(boundedContext.history[0].content, 'old-7');
+    assert.equal(boundedContext.history.at(-1).content, 'old-125');
+    assert.equal(boundedContext.promptText, '@all');
 
     // An uncertain provider outcome leaves the gate and never retries or finalizes.
     let uncertainCalls = 0;

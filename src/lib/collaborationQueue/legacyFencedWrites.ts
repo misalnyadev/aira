@@ -44,7 +44,13 @@ async function saveSource(client: PoolClient, db: NodePgDatabase, roomId: string
   const [row] = await db.insert(brainstormMessages).values({ roomId, role: "user", ...message }).returning();
   await client.query("UPDATE collaboration_legacy_writers SET source_message_id=$2 WHERE room_id=$1", [roomId, row.id]);
   for (const member of members.rows) await client.query("INSERT INTO collaboration_legacy_participants(room_id,character_id) VALUES($1,$2)", [roomId, member.character_id]);
-  return { message: row, selected };
+  // Snapshot the same bounded history used by the legacy route. Do not hold
+  // the room lock while a provider runs or read later unrelated messages.
+  const history = resolve ? await client.query(`SELECT id,role,character_id,content,image_url,attachment_name,attachment_text
+    FROM brainstorm_messages WHERE room_id=$1 ORDER BY created_at DESC,id DESC LIMIT 120`, [roomId]) : { rows: [] };
+  return { message: row, selected, members: members.rows.map((member) => ({ id: member.character_id as string, name: member.name as string })),
+    history: history.rows.reverse().filter((item) => item.id !== row.id) };
+
 }
 
 /** Save a complete talent turn atomically; publish only after this returns written. */

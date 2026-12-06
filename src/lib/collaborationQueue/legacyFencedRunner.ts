@@ -1,4 +1,6 @@
 import type { PoolClient } from "pg";
+import type { ChatTurn } from "@/lib/ai/types";
+import { queuedUserPrompt } from "./userPrompt";
 import { acquireLegacyWriter, withLegacyWriter } from "./legacyWriterGate";
 import { saveFencedLegacyUserWithMentions, saveFencedLegacyReply, finalizeAndReleaseFencedLegacy } from "./legacyFencedWrites";
 
@@ -11,7 +13,7 @@ type Message = Parameters<typeof saveFencedLegacyUserWithMentions>[4];
 type Bubble = Parameters<typeof saveFencedLegacyReply>[5][number];
 type Dependencies = {
   withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T>;
-  generate(characterId: string, prior: readonly { characterId: string; bubbles: readonly Bubble[] }[]): Promise<
+  generate(characterId: string, prior: readonly { characterId: string; bubbles: readonly Bubble[] }[], context: { promptText: string; history: readonly ChatTurn[] }): Promise<
     { kind: "success"; bubbles: readonly Bubble[] } | { kind: "failed" }
   >;
 };
@@ -24,6 +26,17 @@ export async function runFencedLegacyLocal(input: {
   if (gate.kind !== "acquired") return gate;
   const user = await deps.withClient((client) => saveFencedLegacyUserWithMentions(client, roomId, userId, gate.token, input.message, mode));
   if (user.kind === "stale") return { kind: "stale" as const };
+  const names = new Map(user.value.members.map((member) => [member.id, member.name]));
+  const promptText = queuedUserPrompt(input.message);
+  const history: ChatTurn[] = user.value.history.map((item) => {
+    if (item.role === "user") {
+      const text = item.content || (item.image_url && !item.attachment_text ? "(mengirim gambar tanpa teks)" : "");
+      const file = item.attachment_text ? `Isi file "${item.attachment_name || "lampiran"}":\\n<isi-file>\\n${item.attachment_text}\\n</isi-file>` : "";
+      return { role: "user", content: [text, file].filter(Boolean).join("\\n\\n") };
+    }
+    return { role: "assistant", content: `[${names.get(item.character_id) ?? "Karakter"}]: ${item.content}` };
+  });
+  let addedSource = false;
   const replies: { characterId: string; bubbles: readonly Bubble[] }[] = [];
   const failed: string[] = [];
   for (const characterId of user.value.selected) {
@@ -36,11 +49,14 @@ export async function runFencedLegacyLocal(input: {
     }));
     if (checked.kind === "stale") return { kind: "stale" as const };
     // Revocation can race after this check; it does not cancel a provider call.
-    const generated = await deps.generate(characterId, replies);
+    const generated = await deps.generate(characterId, replies.map((reply) => ({ characterId: reply.characterId, bubbles: reply.bubbles.map((bubble) => ({ ...bubble, createdAt: new Date(bubble.createdAt) })) })), { promptText, history: history.map((item) => ({ ...item })) });
     if (generated.kind === "failed") { failed.push(characterId); continue; }
     const saved = await deps.withClient((client) => saveFencedLegacyReply(client, roomId, userId, gate.token, characterId, generated.bubbles));
     if (saved.kind === "stale") return { kind: "stale" as const };
-    replies.push({ characterId, bubbles: generated.bubbles });
+    const bubbles = saved.value.map((row) => ({ content: row.content ?? "", emotion: row.emotion, createdAt: row.createdAt }));
+    replies.push({ characterId, bubbles });
+    if (!addedSource) { history.push({ role: "user", content: promptText }); addedSource = true; }
+    for (const bubble of bubbles) history.push({ role: "assistant", content: `[${names.get(characterId) ?? "Karakter"}]: ${bubble.content}` });
   }
   const finalized = await deps.withClient((client) => finalizeAndReleaseFencedLegacy(client, roomId, userId, gate.token, {
     userId, roomId, sourceMessageId: user.value.message.id, sourceMode: mode,
