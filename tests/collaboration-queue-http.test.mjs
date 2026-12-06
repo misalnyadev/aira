@@ -689,17 +689,21 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal((await fiveClient.finalize(otherRoomId, conflictJob)).result.kind, 'finalized');
       failProviderCall = null;
     }
-    // A syntactically valid response with no generated text is a known empty
-    // reply, not a malformed/unknown result; preserve the existing failure flow.
+    // A valid but empty success body also cannot prove whether a provider
+    // generated or charged for a result; pause rather than advance.
     const emptyJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: emptyJob, content: '@Sherly respons kosong' }, auth, fiveBase)).status, 200);
     const beforeEmpty = providerCalls;
     failProviderStatus = 'empty-json'; failProviderCall = beforeEmpty + 1;
     const empty = await fiveClient.step(otherRoomId, emptyJob, 0, 0);
-    assert.equal(empty.result.kind, 'failed');
-    assert.equal(empty.result.reason, 'empty_response');
+    assert.equal(empty.result.kind, 'uncertain');
     assert.equal(providerCalls, beforeEmpty + 1);
-    assert.equal((await fiveClient.status(otherRoomId, emptyJob)).turns[0].status, 'failed');
+    const emptyStatus = await fiveClient.status(otherRoomId, emptyJob);
+    assert.equal(emptyStatus.turns[0].status, 'uncertain');
+    assert.equal(emptyStatus.turns[0].uncertaintyVersion, 1);
+    assert.equal((await fiveClient.step(otherRoomId, emptyJob, 0, 1)).result.kind, 'uncertain');
+    assert.equal(providerCalls, beforeEmpty + 1);
+    assert.equal((await fiveClient.resolve(otherRoomId, emptyJob, 0, 'skip', 1)).changed, true);
     assert.equal((await fiveClient.finalize(otherRoomId, emptyJob)).result.kind, 'finalized');
     failProviderCall = null;
     // Both correction mechanisms may make a second paid call after a known

@@ -78,11 +78,12 @@ test('ambiguous failure stops the queue until explicitly skipped', async () => {
   } finally { await db.close(); }
 });
 
-test('timeout, network and provider server errors are conservatively uncertain', async () => {
+test('timeout, network, empty response and provider server errors are conservatively uncertain', async () => {
   for (const error of [
     new AiProviderError('timeout private', { status: 504 }),
     Object.assign(new Error('connection private'), { code: 'ECONNRESET' }),
     new AiProviderError('server private', { status: 503 }),
+    new AiProviderError('empty private', { diagnosticCategory: 'empty_response' }),
   ]) {
     const { db, id, userId, deps } = await setup();
     try {

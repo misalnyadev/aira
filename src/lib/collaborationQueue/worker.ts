@@ -72,7 +72,7 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
       setStage: (next) => { stage.current = next; } }, deps.turnDeps);
   } catch (error) {
     const category = stage.current === "generation" ? safeFailureCategory(error) : "unknown";
-    // A provider timeout, connection failure, server failure or unknown error
+    // A timeout, connection/server failure, empty response or unknown error
     // cannot establish whether the paid call produced a result. Pause instead
     // of presenting it as a definite failure or advancing automatically.
     if (stage.current === "generation" && isAmbiguousGenerationFailure(error)) {

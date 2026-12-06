@@ -69,7 +69,7 @@ export function isAmbiguousGenerationFailure(error: unknown): boolean {
   // 409/425 are retried by the shared provider pool but are not proof that
   // a generation was never processed. This policy is local-queue only.
   if (error instanceof AiProviderError && (error.status === 409 || error.status === 425)) return true;
-  return ["timeout", "network", "provider_server", "unknown"].includes(safeFailureCategory(error));
+  return ["timeout", "network", "provider_server", "empty_response", "unknown"].includes(safeFailureCategory(error));
 }
 
 /** Preserve ambiguity even when generic provider categories hide the original status. */

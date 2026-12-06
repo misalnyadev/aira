@@ -68,4 +68,5 @@ test('queue conservatively retains ambiguity for conflict and too-early response
   }
   assert.equal(isAmbiguousGenerationFailure(new AiProviderError('bad request', { status: 400 })), false);
   assert.equal(isAmbiguousGenerationFailure(new AiProviderError('quota', { status: 429 })), false);
+  assert.equal(isAmbiguousGenerationFailure(new AiProviderError('empty', { diagnosticCategory: 'empty_response' })), true);
 });
