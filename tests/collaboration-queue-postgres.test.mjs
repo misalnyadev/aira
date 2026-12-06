@@ -12,7 +12,7 @@ if (url) {
   if (!['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) throw new Error('Only a local test database is allowed');
 }
 
-test('PostgreSQL: concurrent submissions, claims and stale completions', { skip: !url }, async () => {
+test('PostgreSQL: concurrent submissions, claims and stale completions', { skip: !url, timeout: 30000 }, async () => {
   const pool = new pg.Pool({ connectionString: url, max: 6 });
   const schema = `queue_test_${randomUUID().replaceAll('-', '')}`;
   const admin = await pool.connect();
@@ -98,10 +98,52 @@ test('PostgreSQL: concurrent submissions, claims and stale completions', { skip:
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.equal(toggleBlocked, true, 'finalization must wait for the toggle update');
+    const secondFinalizerPid = (await b.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    const secondFinalize = finalizeQueueContinuity(b, input.id, userId);
+    let secondBlocked = false;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await admin.query('SELECT $2 = ANY(pg_blocking_pids($1)) AS blocked', [secondFinalizerPid, finalizerPid])).rows[0].blocked) { secondBlocked = true; break; }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(secondBlocked, true, 'second finalizer must wait for the first job lock');
     await lock.query('COMMIT');
     assert.equal((await finalizePending).kind, 'finalized');
-    assert.equal((await finalizeQueueContinuity(b, input.id, userId)).kind, 'already_finalized');
+    assert.equal((await secondFinalize).kind, 'already_finalized');
     assert.deepEqual((await admin.query('SELECT character_id FROM character_continuity_memories')).rows.map((r) => r.character_id), [characterIds[1]]);
+
+    // Conversely, a later toggle waits until an already-started finalization
+    // finishes writing with the locked enabled value.
+    const nextInput = { ...input, id: randomUUID() };
+    await createQueue(a, nextInput);
+    for (let ordinal = 0; ordinal < 2; ordinal++) {
+      const nextClaim = await claimNextTurn(a, nextInput.id, userId);
+      assert.equal(await finishTurn(a, { jobId: nextInput.id, userId, ordinal, claimId: nextClaim.claimId,
+        outcome: { kind: 'success', bubbles: [{ content: `second ${ordinal}`, emotion: null }] } }), true);
+    }
+    await lock.query('BEGIN');
+    await lock.query('LOCK TABLE character_continuity_memories IN SHARE MODE');
+    const firstFinalization = finalizeQueueContinuity(a, nextInput.id, userId);
+    let insertBlocked = false;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await admin.query('SELECT cardinality(pg_blocking_pids($1)) AS n', [finalizerPid])).rows[0].n > 0) { insertBlocked = true; break; }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(insertBlocked, true, 'finalizer must reach the memory insert while holding character locks');
+    const lateToggle = b.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [characterIds[1]]);
+    let lateBlocked = false;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await admin.query('SELECT $2 = ANY(pg_blocking_pids($1)) AS blocked', [secondFinalizerPid, finalizerPid])).rows[0].blocked) { lateBlocked = true; break; }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(lateBlocked, true, 'toggle must wait for finalization character lock');
+    await lock.query('COMMIT');
+    assert.equal((await firstFinalization).kind, 'finalized');
+    await lateToggle;
+    const saved = await admin.query('SELECT character_id,source_message_id FROM character_continuity_memories ORDER BY occurred_at');
+    assert.equal(saved.rows.length, 2);
+    assert.ok(saved.rows.every((row) => row.character_id === characterIds[1]));
+    assert.notEqual(saved.rows[0].source_message_id, saved.rows[1].source_message_id);
+    assert.equal((await admin.query('SELECT memory_enabled FROM characters WHERE id=$1', [characterIds[1]])).rows[0].memory_enabled, false);
   } finally {
     if (clients[2]) await clients[2].query('ROLLBACK').catch(() => {});
     for (const client of clients) client.release();
