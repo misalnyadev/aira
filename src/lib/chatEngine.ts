@@ -395,7 +395,7 @@ export async function generateBubbles({
   /** Optional preflight for the local queue, not a provider-side lock. */
   beforeProviderRequest?: () => Promise<boolean>;
   /** Local queue can fence provider-setting updates; absent in live chat. */
-  promoteProviderKey?: (input: { providerId: string; expectedKey: string; expectedBackups: string | null; newKey: string; newBackups: string }) => Promise<boolean>;
+  promoteProviderKey?: (input: { providerId: string; expectedKey: string; expectedBackups: string | null; expectedType: string; expectedBaseUrl: string | null; expectedModel: string | null; newKey: string; newBackups: string }) => Promise<boolean>;
   /** Optional queue-only fence for model healing writes. */
   healProviderModel?: (input: { candidate: Provider; character: CharacterModelContext; deadModel: string; replacement: string }) => Promise<boolean>;
 }): Promise<GenerateBubblesResult> {
@@ -458,6 +458,7 @@ export async function generateBubbles({
   for (let pIdx = 0; pIdx < candidates.length; pIdx++) {
     const candidate = candidates[pIdx];
     let activeModel = resolveCandidateModel(character, candidate, pIdx === 0, Boolean(image));
+    let promotionExpectedModel = candidate.model;
     const backups = parseBackupKeys(candidate.backupKeys, candidate.apiKey);
     const attempts = buildKeyAttempts(candidate.type, candidate.apiKey, backups);
 
@@ -492,7 +493,8 @@ export async function generateBubbles({
         if (promoted) {
           if (promoteProviderKey) {
             await promoteProviderKey({ providerId: candidate.id, expectedKey: candidate.apiKey,
-              expectedBackups: candidate.backupKeys, newKey: promoted.apiKey,
+              expectedBackups: candidate.backupKeys, expectedType: candidate.type, expectedBaseUrl: candidate.baseUrl,
+              expectedModel: promotionExpectedModel, newKey: promoted.apiKey,
               newBackups: JSON.stringify(promoted.backupKeys) }).catch(() => false);
           } else {
             await db
@@ -541,6 +543,7 @@ export async function generateBubbles({
             healProviderModel,
           });
           if (healed) {
+            if (promotionExpectedModel === activeModel) promotionExpectedModel = healed;
             activeModel = resolveCandidateModel(
               { ...character, model: null },
               { ...candidate, model: healed },
