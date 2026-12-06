@@ -31,6 +31,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   const mode: "scene" | "brainstorm" = room.mode;
   const body = await req.json().catch(() => null);
   if (!body || typeof body !== "object") return reply({ error: "Permintaan tidak valid." }, 400);
+  if (body.expectedUserId !== undefined && (typeof body.expectedUserId !== "string" || !uuid.test(body.expectedUserId))) return reply({ error: "ID akun tidak valid." }, 400);
+  if (body.expectedUserId !== undefined && body.expectedUserId.toLowerCase() !== user.id.toLowerCase()) return reply({ error: "Akun berubah." }, 409);
   const content = typeof body.content === "string" ? body.content.trim() : "";
   const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() || null : null;
   const attachmentText = typeof body.attachmentText === "string" ? body.attachmentText.trim().slice(0, MAX_DOCUMENT_TEXT_CHARS + 100) : "";
