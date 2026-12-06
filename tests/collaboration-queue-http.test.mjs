@@ -33,12 +33,19 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   let providerCalls = 0, failProviderCall = null, failProviderStatus = 400;
   let replyOverrideCall = null, replyOverrideText = '', secondQuotaCall = null;
   let holdModelList = false, releaseModelList, modelListStarted;
+  let modelListCalls = 0, quotaModelListCall = null;
+  const modelListKeys = [];
   const providerBodies = [];
   const mock = createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
+      const modelCallNumber = ++modelListCalls;
+      modelListKeys.push(req.headers.authorization);
       if (holdModelList) {
         holdModelList = false;
         await new Promise((resolve) => { releaseModelList = resolve; modelListStarted(); });
+      }
+      if (modelCallNumber === quotaModelListCall) {
+        res.writeHead(429, { 'Content-Type': 'application/json' }); res.end('{}'); return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ data: [{ id: 'new-mock-model' }] }));
@@ -872,10 +879,11 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     }
     // Fence 404 model-healing writes when the claim expires or settings change
     // while model discovery is in flight; preserve normal healing when active.
-    for (const mode of ['stale', 'edited', 'active', 'active-rotated']) {
+    for (const mode of ['stale', 'stale-list-quota', 'edited', 'active', 'active-rotated', 'active-list-quota']) {
       await db.query("UPDATE api_providers SET model='old-mock-model' WHERE id=$1", [providerId]);
       await db.query("UPDATE characters SET model='old-mock-model' WHERE id=$1", [ids[0]]);
-      const healJob = randomUUID(), beforeHeal = providerCalls;
+      const healJob = randomUUID(), beforeHeal = providerCalls, beforeModelList = modelListCalls;
+      if (mode.endsWith('list-quota')) quotaModelListCall = beforeModelList + 1;
       assert.equal((await http('POST', { action: 'create', jobId: healJob, content: '@Sherly uji model' }, auth, fiveBase)).status, 200);
       failProviderStatus = 404; failProviderCall = beforeHeal + 1;
       if (mode === 'active-rotated') secondQuotaCall = beforeHeal + 2;
@@ -885,15 +893,19 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       let timer;
       try { await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('model discovery not reached')), 20000); })]); }
       finally { clearTimeout(timer); }
-      if (mode === 'stale') await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [healJob]);
+      if (mode.startsWith('stale')) await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [healJob]);
       if (mode === 'edited') await db.query("UPDATE api_providers SET model='edited-model' WHERE id=$1", [providerId]);
       releaseModelList(); releaseModelList = undefined;
       const result = await worker;
       const providerModel = (await db.query('SELECT model FROM api_providers WHERE id=$1', [providerId])).rows[0].model;
       const characterModel = (await db.query('SELECT model FROM characters WHERE id=$1', [ids[0]])).rows[0].model;
-      if (mode === 'stale') {
+      if (mode.startsWith('stale')) {
         assert.equal(result.result.kind, 'stale');
         assert.equal(providerCalls, beforeHeal + 1);
+        assert.equal(modelListCalls, beforeModelList + 1);
+        assert.deepEqual(modelListKeys.slice(beforeModelList), ['Bearer dummy-primary']);
+        const staleMessages = await db.query('SELECT count(*)::int AS count FROM collaboration_turn_messages WHERE job_id=$1', [healJob]);
+        assert.equal(staleMessages.rows[0].count, 0);
         assert.equal(providerModel, 'old-mock-model'); assert.equal(characterModel, 'old-mock-model');
         const state = await fiveClient.status(otherRoomId, healJob);
         assert.equal(state.turns[0].status, 'uncertain');
@@ -903,12 +915,14 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
         assert.equal(result.result.kind, 'succeeded');
       } else {
         assert.equal(providerModel, 'new-mock-model'); assert.equal(characterModel, null);
+        assert.equal(modelListCalls, beforeModelList + (mode === 'active-list-quota' ? 2 : 1));
+        if (mode === 'active-list-quota') assert.deepEqual(modelListKeys.slice(beforeModelList), ['Bearer dummy-primary', 'Bearer dummy-backup']);
         assert.equal(result.result.kind, 'succeeded');
         assert.equal(providerCalls, beforeHeal + (mode === 'active-rotated' ? 3 : 2));
         if (mode === 'active-rotated') assert.equal((await db.query('SELECT api_key FROM api_providers WHERE id=$1', [providerId])).rows[0].api_key, 'dummy-backup');
       }
       assert.equal((await fiveClient.finalize(otherRoomId, healJob)).result.kind, 'finalized');
-      failProviderCall = null; secondQuotaCall = null;
+      failProviderCall = null; secondQuotaCall = null; quotaModelListCall = null;
       await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
     }
     await db.query("UPDATE api_providers SET model='mock-model' WHERE id=$1", [providerId]);
