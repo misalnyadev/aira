@@ -6,6 +6,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { createQueue, resolveUncertainTurn, markTurnUncertain } from '../src/lib/collaborationQueue/store.ts';
 import { processQueuedTurn } from '../src/lib/collaborationQueue/worker.ts';
 import { AiProviderError } from '../src/lib/ai/types.ts';
+import { generateGeminiReply } from '../src/lib/ai/gemini.ts';
 import { queuedUserPrompt } from '../src/lib/collaborationQueue/userPrompt.ts';
 
 async function setup() {
@@ -182,4 +183,35 @@ test('worker supplies prior attachments and committed replies with legacy newlin
     ]);
     assert.deepEqual(parsed.map((turn) => turn.role), ['user', 'user', 'user', 'assistant']);
   } finally { await db.close(); }
+});
+
+test('Gemini dummy empty or malformed success pauses the local queue without another call', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const response of [
+      () => Response.json({}),
+      () => Response.json({ candidates: [{ content: { parts: [null] } }] }),
+      () => new Response('{invalid', { status: 200, headers: { 'content-type': 'application/json' } }),
+    ]) {
+      const { db, id, userId, deps } = await setup();
+      try {
+        let requests = 0;
+        globalThis.fetch = async () => { requests++; return response(); };
+        deps.turnDeps.generateBubbles = async (args) => {
+          assert.equal(args.stopOnAmbiguousError, true);
+          const text = await generateGeminiReply({ apiKey: 'dummy', model: 'synthetic', systemPrompt: 'test', history: [], userText: 'test' });
+          return { bubbles: [text], fallbackUsed: false, keyRotated: false };
+        };
+        assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'uncertain');
+        assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
+        assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'stale');
+        assert.equal(requests, 1);
+        assert.equal((await db.query("SELECT count(*)::int AS count FROM brainstorm_messages WHERE role='assistant'")).rows[0].count, 0);
+        assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'skip', 1), true);
+        deps.turnDeps.generateBubbles = async () => ({ bubbles: ['second'], fallbackUsed: false, keyRotated: false });
+        assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
+        assert.equal(requests, 1);
+      } finally { await db.close(); }
+    }
+  } finally { globalThis.fetch = originalFetch; }
 });
