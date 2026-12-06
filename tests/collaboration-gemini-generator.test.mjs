@@ -57,6 +57,48 @@ test('queue opt-in permits a 429 key rotation but stops when the next Gemini res
   } finally { globalThis.fetch = savedFetch; db.execute = savedExecute; }
 });
 
+test('preflight stops internal Gemini retries after claim loss or check error', async () => {
+  const savedFetch = globalThis.fetch, savedExecute = db.execute;
+  db.execute = async () => ({ rows: [] });
+  try {
+    for (const [response, extras, failure] of [
+      [() => new Response('limit', { status: 429 }), {}, 'lost'],
+      [() => Response.json({ candidates: [{ content: { parts: [{ text: 'Aku adalah AI.' }] } }] }), {}, 'lost'],
+      [() => new Response('unsupported', { status: 400 }), { webSearchActive: true }, 'lost'],
+      [() => new Response('limit', { status: 429 }), {}, 'error'],
+    ]) {
+      let checks = 0, calls = 0;
+      globalThis.fetch = async () => { calls++; return response(); };
+      await assert.rejects(generateBubbles({ ...input, memoryExtras: { ...input.memoryExtras, ...extras }, stopOnAmbiguousError: true,
+        beforeProviderRequest: async () => { checks++; if (checks === 1) return true; if (failure === 'error') throw new Error('private DB detail'); return false; },
+      }), (error) => {
+        assert.equal(error.constructor.name, 'ProviderPreflightError');
+        assert.equal(error.claimLost, failure === 'lost');
+        assert.doesNotMatch(error.message, /private/);
+        return true;
+      });
+      assert.equal(calls, 1);
+      assert.equal(checks, 2);
+    }
+  } finally { globalThis.fetch = savedFetch; db.execute = savedExecute; }
+});
+
+test('preflight also blocks the OpenAI-compatible fallback before its request', async () => {
+  const savedFetch = globalThis.fetch, savedExecute = db.execute;
+  db.execute = async () => ({ rows: [] });
+  try {
+    const calls = [];
+    globalThis.fetch = async (url) => { calls.push(String(url)); return new Response('limit', { status: 429 }); };
+    let checks = 0;
+    await assert.rejects(generateBubbles({ ...input, stopOnAmbiguousError: true,
+      beforeProviderRequest: async () => ++checks < 3,
+    }), (error) => error.constructor.name === 'ProviderPreflightError' && error.claimLost);
+    assert.equal(checks, 3);
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every((url) => url.startsWith('https://generativelanguage.googleapis.com/')));
+  } finally { globalThis.fetch = savedFetch; db.execute = savedExecute; }
+});
+
 test('default generator behavior still rotates and falls back after Gemini 503', async () => {
   const savedFetch = globalThis.fetch, savedExecute = db.execute;
   db.execute = async () => ({ rows: [] });

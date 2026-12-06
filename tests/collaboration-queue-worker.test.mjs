@@ -7,6 +7,7 @@ import { createQueue, resolveUncertainTurn, markTurnUncertain } from '../src/lib
 import { processQueuedTurn } from '../src/lib/collaborationQueue/worker.ts';
 import { AiProviderError } from '../src/lib/ai/types.ts';
 import { generateGeminiReply } from '../src/lib/ai/gemini.ts';
+import { checkProviderPreflight } from '../src/lib/ai/providerPreflight.ts';
 import { queuedUserPrompt } from '../src/lib/collaborationQueue/userPrompt.ts';
 
 async function setup() {
@@ -319,4 +320,24 @@ test('lease can change after preflight: stale worker may call but cannot save it
     assert.equal(newCalls, 1);
     assert.deepEqual((await db.query("SELECT content FROM brainstorm_messages WHERE role='assistant'")).rows.map((row) => row.content), ['new']);
   } finally { releaseOld(); await db.close(); }
+});
+
+
+test('worker provider preflight fences claim lost during generator execution', async () => {
+  const { db, id, userId, deps } = await setup();
+  try {
+    let actualRequests = 0;
+    deps.turnDeps.generateBubbles = async (args) => {
+      await checkProviderPreflight(args.beforeProviderRequest);
+      actualRequests++;
+      await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+      await checkProviderPreflight(args.beforeProviderRequest);
+      actualRequests++;
+      return { bubbles: ['unreachable'], fallbackUsed: false, keyRotated: false };
+    };
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'stale');
+    assert.equal(actualRequests, 1);
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
+    assert.equal((await db.query("SELECT count(*)::int AS count FROM brainstorm_messages WHERE role='assistant'")).rows[0].count, 0);
+  } finally { await db.close(); }
 });

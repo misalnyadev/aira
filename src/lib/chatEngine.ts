@@ -1,4 +1,5 @@
 import { splitCollaborationReply } from "@/lib/collaborationRoom";
+import { ProviderPreflightError } from "@/lib/ai/providerPreflight";
 import { isAmbiguousGenerationFailure, wrapAmbiguousGenerationFailure, wrapDiagnosticFailure } from "@/lib/collaborationReplySafety";
 import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
@@ -263,6 +264,7 @@ async function askWithImmersionGuard({
   image,
   enableWebSearch,
   collaborationRoom,
+  beforeProviderRequest,
 }: {
   providerType: ProviderType;
   apiKey: string;
@@ -274,6 +276,7 @@ async function askWithImmersionGuard({
   image: { base64: string; mimeType: string } | null;
   enableWebSearch?: boolean;
   collaborationRoom?: boolean;
+  beforeProviderRequest?: () => Promise<boolean>;
 }): Promise<string[]> {
   const ask = (extraPrompt = "") =>
     generateCharacterReply(providerType, {
@@ -285,6 +288,7 @@ async function askWithImmersionGuard({
       userText,
       image,
       enableWebSearch,
+      beforeProviderRequest,
     });
 
   let rawReply = await ask();
@@ -367,6 +371,7 @@ export async function generateBubbles({
   memoryExtras,
   callMode,
   stopOnAmbiguousError = false,
+  beforeProviderRequest,
 }: {
   userId: string;
   character: Character;
@@ -379,6 +384,8 @@ export async function generateBubbles({
   callMode?: "video" | "audio";
   /** Local queue experiment only; do not rotate or fall back after an ambiguous call. */
   stopOnAmbiguousError?: boolean;
+  /** Optional preflight for the local queue, not a provider-side lock. */
+  beforeProviderRequest?: () => Promise<boolean>;
 }): Promise<GenerateBubblesResult> {
   const sceneAnchor = buildSceneContinuityAnchor(history, userText);
   const interactionMode = callMode
@@ -466,6 +473,7 @@ export async function generateBubbles({
           image,
           enableWebSearch: Boolean(memoryExtras?.webSearchActive),
           collaborationRoom: interactionMode === "brainstorm" || interactionMode === "scene",
+          beforeProviderRequest,
         });
 
         const promoted = promoteKeyAtIndex(candidate.apiKey, backups, kIdx);
@@ -494,6 +502,7 @@ export async function generateBubbles({
           keyRotated: kIdx > 0,
         };
       } catch (err) {
+        if (err instanceof ProviderPreflightError) throw err;
         // Preserve the safe diagnostic while stopping before any new key/provider call.
         if (stopOnAmbiguousError && isAmbiguousGenerationFailure(err)) {
           throw wrapAmbiguousGenerationFailure(err);

@@ -1,4 +1,5 @@
 import { AiProviderError, type GenerateReplyInput } from "./types";
+import { checkProviderPreflight } from "./providerPreflight";
 
 type Options = GenerateReplyInput & {
   baseUrl: string;
@@ -59,6 +60,7 @@ export async function generateOpenAICompatibleReply(options: Options): Promise<s
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
+  await checkProviderPreflight(options.beforeProviderRequest);
   const res = await fetch(url, {
     method: "POST",
     headers,
