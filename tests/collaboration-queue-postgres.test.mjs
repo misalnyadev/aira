@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
-import { createQueue, claimNextTurn, finishTurn, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity, promoteClaimedProviderKey, healClaimedProviderModel } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, finishTurn, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity, markTurnUncertain, promoteClaimedProviderKey, healClaimedProviderModel } from '../src/lib/collaborationQueue/store.ts';
 
 // Explicit opt-in: only an isolated local PostgreSQL server, never DATABASE_URL.
 const url = process.env.COLLABORATION_QUEUE_LOCAL_PG;
@@ -112,7 +112,7 @@ test('PostgreSQL: concurrent submissions, claims and stale completions', { skip:
 });
 
 
-test('PostgreSQL: provider writes recheck lease after waiting on a settings row', { skip: !url, timeout: 30000 }, async () => {
+test('PostgreSQL: fenced writes recheck lease after waiting on row locks', { skip: !url, timeout: 30000 }, async () => {
   const pool = new pg.Pool({ connectionString: url, max: 5 });
   const schema = `queue_test_${randomUUID().replaceAll('-', '')}`;
   const admin = await pool.connect();
@@ -159,6 +159,33 @@ test('PostgreSQL: provider writes recheck lease after waiting on a settings row'
       assert.deepEqual(p, { api_key:'primary',backup_keys:'["backup"]',model:'old' });
       assert.equal((await admin.query('SELECT model FROM characters WHERE id=$1', [characterId])).rows[0].model, 'old');
     }
+    for (const [label, run] of [
+      ['successful finish', () => finishTurn(worker, { ...key, outcome: { kind: 'success', bubbles: [{ content: 'late', emotion: null }] } })],
+      ['failed finish', () => finishTurn(worker, { ...key, outcome: { kind: 'failed', reason: 'payment' } })],
+      ['uncertain transition', () => markTurnUncertain(worker, key)],
+    ]) {
+      await admin.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()+interval '2 seconds' WHERE job_id=$1 AND ordinal=0", [jobId]);
+      await locker.query('BEGIN');
+      await locker.query('SELECT ordinal FROM collaboration_turns WHERE job_id=$1 AND ordinal=0 FOR UPDATE', [jobId]);
+      const pid = (await worker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const pending = run();
+      let blocked = false;
+      for (let i = 0; i < 100; i++) {
+        if ((await admin.query('SELECT cardinality(pg_blocking_pids($1)) AS n', [pid])).rows[0].n > 0) { blocked = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(blocked, true, `${label} must wait on turn row`);
+      await admin.query('SELECT pg_sleep(2.1)');
+      await locker.query('COMMIT');
+      assert.equal(await pending, false, `${label} must not change an expired claim`);
+      const turn = (await admin.query('SELECT status,uncertainty_version FROM collaboration_turns WHERE job_id=$1', [jobId])).rows[0];
+      assert.deepEqual(turn, { status: 'running', uncertainty_version: 0 });
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE role='assistant'")).rows[0].n, 0);
+    }
+    const recovered = await readQueueStatus(worker, jobId, userId);
+    assert.equal(recovered.turns[0].status, 'uncertain');
+    assert.equal(recovered.turns[0].uncertaintyVersion, 1);
+    assert.equal((await readQueueStatus(worker, jobId, userId)).turns[0].uncertaintyVersion, 1);
   } finally {
     if (clients[1]) await clients[1].query('ROLLBACK').catch(() => {});
     for (const client of clients) client.release();
