@@ -380,6 +380,17 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('DELETE', null, auth, `${origin}/api/brainstorm/${roomId}/messages`)).status, 409);
     assert.equal((await http('DELETE', null, auth, `${origin}/api/brainstorm/${roomId}`)).status, 409);
     assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1", [roomId])).rows[0].n, 1);
+    // Different synthetic personal memories let us verify each talent's toggle
+    // through the real prompt sent to the local mock provider.
+    const memorySourceId = randomUUID();
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','sumber ingatan dummy')", [memorySourceId, otherRoomId]);
+    for (const [index, characterId] of ids.entries()) {
+      await db.query(`INSERT INTO character_continuity_memories
+        (id,user_id,character_id,source_room_id,source_message_id,source_mode,continuity_status,title,summary,occurred_at)
+        VALUES($1,$2,$3,$4,$5,'brainstorm','planning','dummy',$6,clock_timestamp())`,
+        [randomUUID(), userId, characterId, otherRoomId, memorySourceId, index === 0 ? 'MEMORY_ENABLED_SENTINEL' : 'MEMORY_DISABLED_SENTINEL']);
+      await db.query('UPDATE characters SET memory_summary=$2 WHERE id=$1', [characterId, index === 0 ? 'BOOK_ENABLED_SENTINEL' : 'BOOK_DISABLED_SENTINEL']);
+    }
     const started = new Promise((resolve) => { markCalled = resolve; });
     holdNext = true;
     const first = http('POST', { action: 'step', jobId, ordinal: 0, uncertaintyVersion: 0 });
@@ -401,6 +412,14 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(providerCalls, 2);
     assert.match(JSON.stringify(providerBodies[1].messages), /Jawaban contoh nomor 1/);
     assert.match(JSON.stringify(providerBodies[1].messages), /dokumen contoh/);
+    const firstPrompt = JSON.stringify(providerBodies[0].messages);
+    const secondPrompt = JSON.stringify(providerBodies[1].messages);
+    assert.match(firstPrompt, /MEMORY_ENABLED_SENTINEL/);
+    assert.match(firstPrompt, /BOOK_ENABLED_SENTINEL/);
+    assert.doesNotMatch(firstPrompt, /MEMORY_DISABLED_SENTINEL|BOOK_DISABLED_SENTINEL/);
+    assert.doesNotMatch(secondPrompt, /MEMORY_DISABLED_SENTINEL|BOOK_DISABLED_SENTINEL|MEMORY_ENABLED_SENTINEL|BOOK_ENABLED_SENTINEL/);
+    await db.query('DELETE FROM brainstorm_messages WHERE id=$1', [memorySourceId]);
+    await db.query("UPDATE characters SET memory_summary='' WHERE id=ANY($1::uuid[])", [ids]);
     const done = await http('GET', null, auth, `${base}?jobId=${jobId}`);
     assert.equal(done.json.queue.status, 'completed');
     assert.deepEqual(done.json.queue.turns.map((t) => t.status), ['succeeded', 'succeeded']);
