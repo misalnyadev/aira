@@ -213,6 +213,9 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, auth, gateUrl, 'http://evil.example')).status, 403);
     assert.equal((await http('GET', null, auth, `${gateUrl}?gateId=bad`)).status, 400);
     assert.equal((await http('GET', null, auth, `${gateUrl}?gateId=${gateId}`)).json.resolution, 'active');
+    assert.equal((await http('GET', null, auth, `${gateUrl}?gateId=${gateId}&expectedUserId=${randomUUID()}`)).status, 409);
+    assert.equal((await http('POST', { gateId, expectedUserId: randomUUID(), confirmProviderMayStillRun: true }, auth, gateUrl)).status, 409);
+    assert.equal((await http('GET', null, auth, `${gateUrl}?gateId=${gateId}`)).json.resolution, 'active');
     assert.equal((await http('GET', null, `aisherly_session=${otherToken}`, `${gateUrl}?gateId=${gateId}`)).status, 404);
     assert.equal((await http('GET', null, auth, `${gateUrl}?gateId=${randomUUID()}`)).json.resolution, 'unknown');
     const gateStatus = await http('GET', null, auth, gateUrl);
@@ -295,13 +298,17 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       };
       const firstGate = randomUUID();
       await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, firstGate, randomUUID()]);
-      render(React.createElement(LegacyGatePanel, { roomId }));
+      const gatePanel = render(React.createElement(LegacyGatePanel, { roomId }));
       await inspectGate();
       assert.equal(screen.getByRole('button', { name: 'Cabut gate yang diperiksa' }).disabled, true);
       confirmGate(); clickGate('Cabut gate yang diperiksa');
       await screen.findByText(/Hasil pencabutan belum pasti/);
       assert.equal(postCount, 1);
       assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_legacy_writers WHERE room_id=$1', [roomId])).rows[0].n, 0);
+      gatePanel.unmount();
+      render(React.createElement(LegacyGatePanel, { roomId }));
+      clickGate('Ambil ID gate tersimpan');
+      await screen.findByText(/ID gate tersimpan ditemukan/);
       clickGate('Periksa hasil gate terakhir');
       await screen.findByText(/Pencabutan gate terakhir tercatat/);
       assert.equal(postCount, 1);
