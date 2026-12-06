@@ -29,7 +29,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   const uiCharacterId = randomUUID();
   const token = randomBytes(32).toString('hex'), otherToken = randomBytes(32).toString('hex');
   const sessionHash = (s) => createHash('sha256').update(s).digest('hex');
-  let heldResponse, markCalled, holdNext = false;
+  let heldResponse, markCalled, holdNext = false, holdCall = null;
   let providerCalls = 0, failProviderCall = null, failProviderStatus = 400;
   let replyOverrideCall = null, replyOverrideText = '';
   const providerBodies = [];
@@ -38,8 +38,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     for await (const chunk of req) body += chunk;
     providerBodies.push(JSON.parse(body));
     const callNumber = ++providerCalls;
-    if (holdNext) {
-      holdNext = false;
+    if (holdNext || callNumber === holdCall) {
+      holdNext = false; holdCall = null;
       await new Promise((resolve) => { heldResponse = resolve; markCalled(); });
     }
     if (callNumber === failProviderCall) {
@@ -803,6 +803,38 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal((await fiveClient.finalize(otherRoomId, replacedJob)).result.kind, 'finalized');
       failProviderCall = null;
     }
+    // Diagnostic of an outstanding safety gap, not a desired invariant: a
+    // stale successful backup response is fenced from bubbles but can still
+    // promote the old backup in shared provider settings. All keys are dummy.
+    const stalePromotionJob = randomUUID();
+    assert.equal((await http('POST', { action: 'create', jobId: stalePromotionJob, content: '@Sherly uji promosi key' }, auth, fiveBase)).status, 200);
+    const beforePromotion = providerCalls;
+    failProviderStatus = 429; failProviderCall = beforePromotion + 1;
+    holdCall = beforePromotion + 2;
+    const backupStarted = new Promise((resolve) => { markCalled = resolve; });
+    const stalePromotionWorker = fiveClient.step(otherRoomId, stalePromotionJob, 0, 0);
+    let backupTimer;
+    try { await Promise.race([backupStarted, new Promise((_, reject) => { backupTimer = setTimeout(() => reject(new Error('mock backup not reached')), 20000); })]); }
+    finally { clearTimeout(backupTimer); }
+    assert.equal(providerCalls, beforePromotion + 2);
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [stalePromotionJob]);
+    const promotionState = await fiveClient.status(otherRoomId, stalePromotionJob);
+    assert.equal(promotionState.turns[0].status, 'uncertain');
+    assert.equal((await fiveClient.resolve(otherRoomId, stalePromotionJob, 0, 'retry', 1)).changed, true);
+    assert.equal((await fiveClient.step(otherRoomId, stalePromotionJob, 0, 1)).result.kind, 'succeeded');
+    assert.equal((await db.query('SELECT api_key FROM api_providers WHERE id=$1', [providerId])).rows[0].api_key, 'dummy-primary');
+    heldResponse(); heldResponse = undefined;
+    assert.equal((await stalePromotionWorker).result.kind, 'stale');
+    assert.equal(providerCalls, beforePromotion + 3);
+    const staleKeyState = (await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0];
+    assert.equal(staleKeyState.api_key, 'dummy-backup');
+    assert.deepEqual(JSON.parse(staleKeyState.backup_keys), ['dummy-primary']);
+    const promotedReplies = await db.query(`SELECT m.content FROM collaboration_turn_messages l
+      JOIN brainstorm_messages m ON m.id=l.message_id WHERE l.job_id=$1`, [stalePromotionJob]);
+    assert.deepEqual(promotedReplies.rows.map((row) => row.content), [`Jawaban contoh nomor ${beforePromotion + 3}.`]);
+    assert.equal((await fiveClient.finalize(otherRoomId, stalePromotionJob)).result.kind, 'finalized');
+    failProviderCall = null;
+    await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
     // A definite quota rejection preserves the existing backup-key policy.
     const quotaJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: quotaJob, content: '@Sherly uji kuota' }, auth, fiveBase)).status, 200);
