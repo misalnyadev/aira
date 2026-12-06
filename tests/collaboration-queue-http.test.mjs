@@ -43,6 +43,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await new Promise((resolve) => { heldResponse = resolve; markCalled(); });
     }
     if (providerCalls === failProviderCall) {
+      if (failProviderStatus === 'disconnect') { res.destroy(); return; }
       res.writeHead(failProviderStatus, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'mock failure' }));
       return;
@@ -666,6 +667,26 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(providerCalls, beforeAmbiguous + 1);
     assert.equal((await fiveClient.resolve(otherRoomId, ambiguousJob, 0, 'skip', 1)).changed, true);
     assert.equal((await fiveClient.finalize(otherRoomId, ambiguousJob)).result.kind, 'finalized');
+    // Ambiguous 409/425 and a dropped connection must not cause another
+    // paid call, even with configured backup keys and another provider.
+    for (const providerFailure of [409, 425, 'disconnect']) {
+      const conflictJob = randomUUID();
+      assert.equal((await http('POST', { action: 'create', jobId: conflictJob, content: '@Sherly tes ambigu' }, auth, fiveBase)).status, 200);
+      const beforeConflict = providerCalls;
+      failProviderStatus = providerFailure; failProviderCall = beforeConflict + 1;
+      const result = await fiveClient.step(otherRoomId, conflictJob, 0, 0);
+      assert.equal(result.result.kind, 'uncertain');
+      assert.equal(providerCalls, beforeConflict + 1);
+      const status = await fiveClient.status(otherRoomId, conflictJob);
+      assert.equal(status.turns[0].status, 'uncertain');
+      assert.equal(status.turns[0].uncertaintyVersion, 1);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [conflictJob])).rows[0].n, 0);
+      assert.equal((await fiveClient.step(otherRoomId, conflictJob, 0, 1)).result.kind, 'uncertain');
+      assert.equal(providerCalls, beforeConflict + 1);
+      assert.equal((await fiveClient.resolve(otherRoomId, conflictJob, 0, 'skip', 1)).changed, true);
+      assert.equal((await fiveClient.finalize(otherRoomId, conflictJob)).result.kind, 'finalized');
+      failProviderCall = null;
+    }
     // Both correction mechanisms may make a second paid call after a known
     // response. If that correction is ambiguous, neither may fall back again.
     for (const [label, firstReply] of [['identitas', '[Arka]: jawaban salah'], ['immersion', 'Aku adalah AI.']]) {

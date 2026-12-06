@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { stripOwnSpeakerPrefixes, hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripModeratorNotes, wrapDiagnosticFailure } from '../src/lib/collaborationReplySafety.ts';
+import { stripOwnSpeakerPrefixes, hasOtherSpeakerLabel, retryMismatchedReply, safeFailureCategory, stripModeratorNotes, wrapDiagnosticFailure, isAmbiguousGenerationFailure, wrapAmbiguousGenerationFailure } from '../src/lib/collaborationReplySafety.ts';
 import { AiProviderError } from '../src/lib/ai/types.ts';
 const members = [{ id: '1', name: 'Kirana' }, { id: '2', name: 'Arissa' }, { id: '3', name: 'A. (Zen)' }];
 test('remove only repeated exact own labels without removing content', () => {
@@ -54,4 +54,18 @@ test('safe category survives user-facing wrapper without exposing error details'
   assert.equal(safeFailureCategory(new Error('private', { cause: { code: 'ECONNRESET' } })), 'network');
   assert.equal(safeFailureCategory(new Error('private', { cause: { code: 'UND_ERR_HEADERS_TIMEOUT' } })), 'timeout');
   assert.equal(safeFailureCategory(new Error('ETIMEDOUT secret')), 'unknown');
+});
+
+test('queue conservatively retains ambiguity for conflict and too-early responses without changing general diagnostics', () => {
+  for (const status of [409, 425]) {
+    const error = new AiProviderError('provider secret', { status });
+    assert.equal(safeFailureCategory(error), 'provider_other');
+    assert.equal(isAmbiguousGenerationFailure(error), true);
+    const wrapped = wrapAmbiguousGenerationFailure(error);
+    assert.equal(safeFailureCategory(wrapped), 'unknown');
+    assert.equal(isAmbiguousGenerationFailure(wrapped), true);
+    assert.doesNotMatch(wrapped.message, /secret/);
+  }
+  assert.equal(isAmbiguousGenerationFailure(new AiProviderError('bad request', { status: 400 })), false);
+  assert.equal(isAmbiguousGenerationFailure(new AiProviderError('quota', { status: 429 })), false);
 });
