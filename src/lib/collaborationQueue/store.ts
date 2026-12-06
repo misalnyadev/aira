@@ -191,6 +191,27 @@ export async function resolveUncertainTurn(client: QueueClient, jobId: string, u
   });
 }
 
+/** Promote a backup only for the current live claim and unchanged provider settings. */
+export async function promoteClaimedProviderKey(client: QueueClient, input: {
+  jobId: string; userId: string; ordinal: number; claimId: string;
+  providerId: string; expectedKey: string; expectedBackups: string | null;
+  newKey: string; newBackups: string;
+}) {
+  return inTransaction(client, async () => {
+    const job = await lockJob(client, input.jobId, input.userId);
+    if (job.status !== "active") return false;
+    // The job lock serializes claim recovery; the compare-and-set also avoids
+    // overwriting a separate edit to the provider's key configuration.
+    const result = await client.query(`UPDATE api_providers SET api_key=$7,backup_keys=$8,updated_at=clock_timestamp()
+      WHERE id=$5 AND user_id=$4 AND api_key=$6 AND backup_keys IS NOT DISTINCT FROM $9
+        AND EXISTS (SELECT 1 FROM collaboration_turns t WHERE t.job_id=$1 AND t.ordinal=$2
+          AND t.claim_id=$3 AND t.status='running' AND t.lease_until > clock_timestamp()) RETURNING id`,
+      [input.jobId, input.ordinal, input.claimId, input.userId, input.providerId, input.expectedKey,
+        input.newKey, input.newBackups, input.expectedBackups]);
+    return result.rows.length > 0;
+  });
+}
+
 /** Best-effort preflight only: the lease may still change after this query. */
 export async function isClaimActive(client: QueueClient, input: { jobId: string; userId: string; ordinal: number; claimId: string }) {
   const result = await client.query(`SELECT 1 FROM collaboration_turns t
