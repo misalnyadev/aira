@@ -31,6 +31,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
   const sessionHash = (s) => createHash('sha256').update(s).digest('hex');
   let heldResponse, markCalled, holdNext = false;
   let providerCalls = 0, failProviderCall = null, failProviderStatus = 400;
+  let replyOverrideCall = null, replyOverrideText = '';
   const providerBodies = [];
   const mock = createServer(async (req, res) => {
     let body = '';
@@ -47,7 +48,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       return;
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: { content: `Jawaban contoh nomor ${providerCalls}.` } }] }));
+    const content = providerCalls === replyOverrideCall ? replyOverrideText : `Jawaban contoh nomor ${providerCalls}.`;
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   const base = `${origin}/api/brainstorm/${roomId}/queue`;
   const auth = `aisherly_session=${token}`;
@@ -664,6 +666,26 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(providerCalls, beforeAmbiguous + 1);
     assert.equal((await fiveClient.resolve(otherRoomId, ambiguousJob, 0, 'skip', 1)).changed, true);
     assert.equal((await fiveClient.finalize(otherRoomId, ambiguousJob)).result.kind, 'finalized');
+    // Both correction mechanisms may make a second paid call after a known
+    // response. If that correction is ambiguous, neither may fall back again.
+    for (const [label, firstReply] of [['identitas', '[Arka]: jawaban salah'], ['immersion', 'Aku adalah AI.']]) {
+      const correctionJob = randomUUID();
+      assert.equal((await http('POST', { action: 'create', jobId: correctionJob, content: `@Sherly koreksi ${label}` }, auth, fiveBase)).status, 200);
+      const beforeCorrection = providerCalls;
+      replyOverrideCall = beforeCorrection + 1; replyOverrideText = firstReply;
+      failProviderStatus = 503; failProviderCall = beforeCorrection + 2;
+      assert.equal((await fiveClient.step(otherRoomId, correctionJob, 0, 0)).result.kind, 'uncertain');
+      assert.equal(providerCalls, beforeCorrection + 2, `${label}: correction error must not rotate or fall back`);
+      const correctionStatus = await fiveClient.status(otherRoomId, correctionJob);
+      assert.equal(correctionStatus.turns[0].status, 'uncertain');
+      assert.equal(correctionStatus.turns[0].uncertaintyVersion, 1);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [correctionJob])).rows[0].n, 0);
+      assert.equal((await fiveClient.step(otherRoomId, correctionJob, 0, 1)).result.kind, 'uncertain');
+      assert.equal(providerCalls, beforeCorrection + 2);
+      assert.equal((await fiveClient.resolve(otherRoomId, correctionJob, 0, 'skip', 1)).changed, true);
+      assert.equal((await fiveClient.finalize(otherRoomId, correctionJob)).result.kind, 'finalized');
+      replyOverrideCall = null; failProviderCall = null;
+    }
     // A definite quota rejection preserves the existing backup-key policy.
     const quotaJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: quotaJob, content: '@Sherly uji kuota' }, auth, fiveBase)).status, 200);
