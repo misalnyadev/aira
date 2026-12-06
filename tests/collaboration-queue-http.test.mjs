@@ -726,6 +726,33 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal((await fiveClient.finalize(otherRoomId, correctionJob)).result.kind, 'finalized');
       replyOverrideCall = null; failProviderCall = null;
     }
+    // Inject an expired lease while the first provider response is held. The
+    // real adapter/generator must recheck before key rotation or immersion correction.
+    for (const mode of ['quota', 'immersion']) {
+      const preflightJob = randomUUID();
+      assert.equal((await http('POST', { action: 'create', jobId: preflightJob, content: '@Sherly uji lease' }, auth, fiveBase)).status, 200);
+      const beforePreflight = providerCalls;
+      if (mode === 'quota') { failProviderStatus = 429; failProviderCall = beforePreflight + 1; }
+      else { replyOverrideCall = beforePreflight + 1; replyOverrideText = 'Aku adalah AI.'; }
+      const started = new Promise((resolve) => { markCalled = resolve; });
+      holdNext = true;
+      const processing = fiveClient.step(otherRoomId, preflightJob, 0, 0);
+      await started;
+      assert.equal(providerCalls, beforePreflight + 1);
+      await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [preflightJob]);
+      heldResponse(); heldResponse = undefined;
+      assert.equal((await processing).result.kind, 'stale', mode);
+      assert.equal(providerCalls, beforePreflight + 1, `${mode}: no second provider request`);
+      const state = await fiveClient.status(otherRoomId, preflightJob);
+      assert.equal(state.turns[0].status, 'uncertain');
+      assert.equal(state.turns[0].uncertaintyVersion, 1);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [preflightJob])).rows[0].n, 0);
+      assert.equal((await fiveClient.step(otherRoomId, preflightJob, 0, 1)).result.kind, 'uncertain');
+      assert.equal(providerCalls, beforePreflight + 1);
+      assert.equal((await fiveClient.resolve(otherRoomId, preflightJob, 0, 'skip', 1)).changed, true);
+      assert.equal((await fiveClient.finalize(otherRoomId, preflightJob)).result.kind, 'finalized');
+      failProviderCall = null; replyOverrideCall = null;
+    }
     // A definite quota rejection preserves the existing backup-key policy.
     const quotaJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: quotaJob, content: '@Sherly uji kuota' }, auth, fiveBase)).status, 200);
