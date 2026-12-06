@@ -1,5 +1,5 @@
 import { queuedUserPrompt } from "./userPrompt";
-import { claimNextTurn, finishTurn, readClaimContext, type QueueClient } from "./store";
+import { claimNextTurn, finishTurn, markTurnUncertain, readClaimContext, type QueueClient } from "./store";
 import { generateCollaborationTurn } from "../collaborationTurn";
 import { safeFailureCategory } from "../collaborationReplySafety";
 import type { Character } from "../chatEngine";
@@ -72,6 +72,13 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
       setStage: (next) => { stage.current = next; } }, deps.turnDeps);
   } catch (error) {
     const category = stage.current === "generation" ? safeFailureCategory(error) : "unknown";
+    // A provider timeout, connection failure, server failure or unknown error
+    // cannot establish whether the paid call produced a result. Pause instead
+    // of presenting it as a definite failure or advancing automatically.
+    if (stage.current === "generation" && ["timeout", "network", "provider_server", "unknown"].includes(category)) {
+      const saved = await deps.withClient((client) => markTurnUncertain(client, key));
+      return { kind: saved ? "uncertain" as const : "stale" as const, ordinal: claim.ordinal };
+    }
     const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed", reason: category } }));
     return { kind: saved ? "failed" as const : "stale" as const, ordinal: claim.ordinal, reason: category };
   }
