@@ -1,3 +1,4 @@
+import { localQueueApiEnabled } from "@/lib/collaborationQueue/localGate";
 import { MAX_COLLABORATION_MEMBERS } from "@/lib/collaborationRoom";
 import { NextResponse } from "next/server";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
@@ -90,6 +91,7 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+  if (localQueueApiEnabled(process.env)) return NextResponse.json({ error: "Aksi lama dinonaktifkan selama uji antrean lokal." }, { status: 409 });
   await ensureDb();
   const user = await requireUser();
   if (!user) return NextResponse.json({ error: "Kamu belum masuk." }, { status: 401 });

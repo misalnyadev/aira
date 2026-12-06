@@ -24,6 +24,7 @@ export function LocalQueuePanel() {
   const [chatDraftVersion, setChatDraftVersion] = useState(0);
   const [mode, setMode] = useState<"queue" | "legacy">("queue");
   const [legacyPending, setLegacyPending] = useState(false);
+  const [deleteCharacterId, setDeleteCharacterId] = useState("");
   const [message, setMessage] = useState("");
   const [attachment, setAttachment] = useState<File | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -170,6 +171,30 @@ export function LocalQueuePanel() {
       setNotice(error); setNeedsCheck(true); return error;
     } finally { busyRef.current = false; setBusy(false); }
   }
+  function deleteDummyCharacter() {
+    if (!roomId || !deleteCharacterId || busyRef.current || needsCheck || legacyPending) return;
+    if (!window.confirm("Hapus karakter dummy dari database uji? Keanggotaan dan data terkait dapat ikut terhapus di semua ruang. File media tidak dihapus.")) return;
+    void perform(async () => {
+      const identityResponse = await fetch("/api/brainstorm/local-create/identity", { cache: "no-store" });
+      const identity = await identityResponse.json().catch(() => null);
+      if (!identityResponse.ok || typeof identity?.userId !== "string") throw new Error("identity unavailable");
+      const response = await fetch(`/api/characters/${encodeURIComponent(deleteCharacterId)}/local-idle-delete`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expectedUserId: identity.userId, confirm: true }),
+      });
+      if (response.status === 409) {
+        setNeedsCheck(true); setNotice("Karakter atau ruang sedang dipakai, atau akun berubah. Periksa semua ruang sebelum melanjutkan."); return;
+      }
+      const data = await response.json().catch(() => null);
+      if (!response.ok || data?.deleted !== true) throw new Error("deletion outcome uncertain");
+      const roomsResponse = await fetch("/api/brainstorm", { cache: "no-store" });
+      if (!roomsResponse.ok) throw new Error("rooms unavailable");
+      const dataRooms = await roomsResponse.json();
+      await loadMessages(roomId);
+      setRooms(Array.isArray(dataRooms.rooms) ? dataRooms.rooms : []);
+      setDeleteCharacterId("");
+      setNotice("Karakter dummy dihapus dari database uji. File media tidak dihapus.");
+    });
+  }
   function mutateRoom(action: "clear_history" | "delete_room") {
     if (!roomId || busyRef.current) return;
     if (needsCheck || legacyPending) { setNotice("Periksa status dan selesaikan pemulihan sebelum menghapus."); return; }
@@ -288,7 +313,7 @@ export function LocalQueuePanel() {
           try { remembered = window.sessionStorage.getItem(`local-queue-job:${selected}`) ?? ""; } catch { /* No persistent browser state. */ }
           let pending = true;
           try { pending = Boolean(window.sessionStorage.getItem(`local-legacy-pending:${selected}`)); } catch { /* Block until storage is available. */ }
-          setLegacyPending(pending); setChatView(false);
+          setLegacyPending(pending); setChatView(false); setDeleteCharacterId("");
           setRoomId(selected); setQueue(null); setLastJobId(remembered); setMessages([]); setNeedsCheck(true);
           setMessage(""); setAttachment(null); pendingDraft.current = "";
           if (fileInput.current) fileInput.current.value = "";
@@ -304,6 +329,16 @@ export function LocalQueuePanel() {
       </div>
       <p role="status">{notice}</p>
       {roomId && <LegacyGatePanel key={roomId} roomId={roomId} />}
+      {room && <section className="space-y-2 rounded border p-3" aria-label="Hapus karakter dummy lokal">
+        <p>Hanya database uji. Menghapus karakter berdampak ke semua ruang dan data terkait; file media tidak dihapus.</p>
+        <label className="block">Karakter dummy
+          <select className="ml-2 rounded border p-2" value={deleteCharacterId} disabled={busy || needsCheck || legacyPending} onChange={(event) => setDeleteCharacterId(event.target.value)}>
+            <option value="">Pilih karakter</option>
+            {room.members.map((member) => <option key={member.characterId} value={member.characterId}>{member.name}</option>)}
+          </select>
+        </label>
+        <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={!deleteCharacterId || busy || needsCheck || legacyPending} onClick={deleteDummyCharacter}>Hapus karakter dummy</button>
+      </section>}
       {roomId && legacyPending && <div className="space-y-2 rounded border p-3">
         <p>Hasil mode lama belum pasti. Periksa gate dan riwayat; provider mungkin masih berjalan.</p>
         <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" disabled={busy} onClick={clearLegacyPending}>Periksa dan hapus penanda mode lama</button>
