@@ -18,9 +18,9 @@ CREATE FUNCTION test_record_memory_toggle() RETURNS trigger LANGUAGE plpgsql AS 
 BEGIN
   IF OLD.memory_enabled IS DISTINCT FROM NEW.memory_enabled THEN
     UPDATE test_memory_toggle_versions SET revision = revision + 1 WHERE character_id = NEW.id;
-    IF NOT FOUND THEN
-      RAISE EXCEPTION 'test memory revision missing';
-    END IF;
+    -- If the revision is missing, do not recreate it: guarded readers will
+    -- remain quarantined, while the user can still switch memory off.
+    -- This does not handle other SQL errors or repair the missing revision.
   END IF;
   RETURN NEW;
 END;
