@@ -96,6 +96,10 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
       promptText, image, history, profile: room.profile, autoFallback: room.autoFallback, stopOnAmbiguousError: true,
       setStage: (next) => { stage.current = next; } }, {
         ...deps.turnDeps,
+        // Founder chose to omit the separate Team 1 memory block from queued
+        // turns until sharing rules are explicit. Room participants still form
+        // the collaboration anchor; ordinary chat paths remain unchanged.
+        buildTeamMemoryContext: async () => "",
         buildMemoryExtrasForTurn: async (args) => {
           if (!await memoryStillEnabled()) {
             if (deps.guardedMemoryReader) throw new ProviderPreflightError(false);

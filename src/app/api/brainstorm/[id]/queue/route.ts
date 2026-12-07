@@ -5,7 +5,6 @@ import { brainstormRoomMembers, brainstormRooms, characters } from "@/db/schema"
 import { requireUser } from "@/lib/auth";
 import { getSupportedDocumentMimeType, MAX_DOCUMENT_TEXT_CHARS, sanitizeAttachmentFileName } from "@/lib/chatAttachmentTypes";
 import { buildMemoryExtrasForTurn, generateBubbles, loadUserChatSettings, pickProviderCandidates } from "@/lib/chatEngine";
-import { buildTeamMemoryContext } from "@/lib/teamMemory";
 import { readImageAsBase64 } from "@/lib/uploads";
 import { createQueue, findQueueReplay, findActiveQueue, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity, type QueueClient } from "@/lib/collaborationQueue/store";
 import { processQueuedTurn } from "@/lib/collaborationQueue/worker";
@@ -34,9 +33,12 @@ async function loadRoom(userId: string, roomId: string) {
   const [room] = await db.select().from(brainstormRooms).where(eq(brainstormRooms.id, roomId)).limit(1);
   if (!room || room.userId !== userId || (room.mode !== "scene" && room.mode !== "brainstorm")) return null;
   const mode: "scene" | "brainstorm" = room.mode;
+  // Do not read team notes into the queue snapshot. Participants' ordinary
+  // identity fields still feed the existing room anchor and prompt.
+  const queueCharacter = { ...getTableColumns(characters), sharedTeamMemory: sql<string>`''::text` };
   if (revisionExperimentEnabled()) {
     // Character data and revision must come from the same SQL snapshot.
-    const rows = await db.select({ character: { ...getTableColumns(characters), memorySummary: sql<string>`''::text` },
+    const rows = await db.select({ character: { ...queueCharacter, memorySummary: sql<string>`''::text` },
       revision: sql<string | null>`CASE WHEN EXISTS (SELECT 1 FROM pg_trigger t
         WHERE t.tgrelid='characters'::regclass AND t.tgname='test_memory_toggle_revision'
           AND t.tgenabled='A' AND t.tgfoid='test_record_memory_toggle()'::regprocedure)
@@ -47,10 +49,10 @@ async function loadRoom(userId: string, roomId: string) {
     return { mode, sceneCanonical: room.sceneCanonical, members: rows.map((row) => row.character),
       memoryRevisions: Object.fromEntries(rows.map((row) => [row.character.id, row.revision])), ...settings };
   }
-  const rows = await db.select().from(brainstormRoomMembers).innerJoin(characters, eq(characters.id, brainstormRoomMembers.characterId))
+  const rows = await db.select({ character: queueCharacter }).from(brainstormRoomMembers).innerJoin(characters, eq(characters.id, brainstormRoomMembers.characterId))
     .where(eq(brainstormRoomMembers.roomId, roomId)).orderBy(asc(brainstormRoomMembers.createdAt));
   const settings = await loadUserChatSettings(userId);
-  return { mode, sceneCanonical: room.sceneCanonical, members: rows.map((row) => row.characters), ...settings };
+  return { mode, sceneCanonical: room.sceneCanonical, members: rows.map((row) => row.character), ...settings };
 }
 async function getAuthorizedRoom(roomId: string) {
   if (!uuid.test(roomId)) return null;
@@ -145,7 +147,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       ? (input: Parameters<typeof readLocalGuardedMemory>[1]) => withClient((client) => readLocalGuardedMemory(client, input))
       : undefined;
     const result = await processQueuedTurn(id, user.id, { withClient, loadRoom, loadImage: readImageAsBase64, memoryRevisionGuard, guardedMemoryReader,
-      turnDeps: { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext, generateBubbles } },
+      turnDeps: { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext: async () => "", generateBubbles } },
       { ordinal: body.ordinal, uncertaintyVersion: body.uncertaintyVersion });
     return NextResponse.json({ result });
   } catch (error) {

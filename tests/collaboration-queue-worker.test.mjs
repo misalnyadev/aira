@@ -218,12 +218,12 @@ test('Gemini dummy empty or malformed success pauses the local queue without ano
 });
 
 
-test('expired claim during context preparation never starts the generator', async () => {
+test('expired claim during provider selection never starts the generator', async () => {
   const { db, id, userId, deps, calls } = await setup();
   try {
-    deps.turnDeps.buildTeamMemoryContext = async () => {
+    deps.turnDeps.pickProviderCandidates = async () => {
       await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
-      return '';
+      return [{ id: 'provider' }];
     };
     assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'stale');
     assert.equal(calls.length, 0);
@@ -268,7 +268,7 @@ test('recovered claim fences an older worker still preparing context', async () 
   try {
     let oldCalls = 0, newCalls = 0;
     const oldDeps = { ...deps, turnDeps: { ...deps.turnDeps,
-      buildTeamMemoryContext: async () => { signalReady(); await waitOld; return ''; },
+      pickProviderCandidates: async () => { signalReady(); await waitOld; return [{ id: 'provider' }]; },
       generateBubbles: async () => { oldCalls++; return { bubbles: ['old'], fallbackUsed: false, keyRotated: false }; },
     } };
     const newDeps = { ...deps, turnDeps: { ...deps.turnDeps,
@@ -485,11 +485,10 @@ test('off then on between checks is indistinguishable from unchanged toggle', as
       await db.query('INSERT INTO characters VALUES($1,$2,true)', [room.members[0].id, userId]);
       return { ...room, members: room.members.map((member, index) => index === 0 ? { ...member, memoryEnabled: true } : member) };
     };
-    deps.turnDeps.buildMemoryExtrasForTurn = async () => ({ memorySummary: 'synthetic old memory' });
-    deps.turnDeps.buildTeamMemoryContext = async () => {
+    deps.turnDeps.buildMemoryExtrasForTurn = async () => {
       await db.query('UPDATE characters SET memory_enabled=false WHERE user_id=$1', [userId]);
       await db.query('UPDATE characters SET memory_enabled=true WHERE user_id=$1', [userId]);
-      return '';
+      return { memorySummary: 'synthetic old memory' };
     };
     deps.turnDeps.generateBubbles = async (args) => {
       assert.equal(await args.beforeProviderRequest(), true);
@@ -545,6 +544,35 @@ test('guarded memory read denial or error pauses before generator without leakin
       assert.equal(result.kind, 'uncertain');
       assert.doesNotMatch(JSON.stringify(result), /private/);
       assert.equal(calls.length, 0); assert.equal(builds, 0);
+    } finally { await db.close(); }
+  }
+});
+
+test('queued turns never read Team 1 context, including identity retries and either memory setting', async () => {
+  for (const enabled of [false, true]) {
+    const { db, id, userId, deps } = await setup();
+    try {
+      await db.exec('CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid,memory_enabled boolean NOT NULL)');
+      const loadRoom = deps.loadRoom;
+      deps.loadRoom = async (...args) => {
+        const room = await loadRoom(...args);
+        await db.query('INSERT INTO characters VALUES($1,$2,$3)', [room.members[0].id, userId, enabled]);
+        return { ...room, members: room.members.map((member, index) => index === 0 ? { ...member, memoryEnabled: enabled } : member) };
+      };
+      let teamReads = 0, generations = 0;
+      deps.turnDeps.buildTeamMemoryContext = async () => { teamReads++; return 'TEAM_PRIVATE_DUMMY'; };
+      deps.turnDeps.buildMemoryExtrasForTurn = async () => ({ memorySummary: 'PERSONAL_DUMMY' });
+      deps.turnDeps.generateBubbles = async (args) => {
+        generations++;
+        assert.equal(args.memoryExtras.teamContext, undefined);
+        assert.equal(args.memoryExtras.memorySummary, enabled ? 'PERSONAL_DUMMY' : undefined);
+        assert.match(args.memoryExtras.sceneAnchor, /Sherly/);
+        assert.match(args.memoryExtras.sceneAnchor, /Arka/);
+        return { bubbles: [generations === 1 ? '[Arka]: wrong' : '[Sherly]: correct'], fallbackUsed: false, keyRotated: false };
+      };
+      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+      assert.equal(teamReads, 0);
+      assert.equal(generations, 2);
     } finally { await db.close(); }
   }
 });
