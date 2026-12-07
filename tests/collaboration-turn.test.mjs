@@ -86,3 +86,11 @@ test('successful identity retry returns only the corrected speaker and brainstor
   assert.equal(result.bubbles[0].content, 'right');
   assert.equal(count, 2);
 });
+
+test('guarded memory preflight error stops the turn before team context or generation', async () => {
+  const { ProviderPreflightError } = await import('../src/lib/ai/providerPreflight.ts');
+  const f = fixture();
+  f.deps.buildMemoryExtrasForTurn = async () => { throw new ProviderPreflightError(false); };
+  await assert.rejects(generateCollaborationTurn(f.input, f.deps), (error) => error instanceof ProviderPreflightError && !error.claimLost);
+  assert.equal(f.calls.some((c) => c[0] === 'team' || c[0] === 'generate'), false);
+});

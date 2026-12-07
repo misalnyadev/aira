@@ -170,6 +170,10 @@ export async function buildMemoryExtrasForTurn({
   /** Optional local queue snapshot; ordinary callers retain existing reads. */
   personalMemorySnapshot?: { memorySummary: string; continuityMemoryBlock: string };
 }): Promise<MemoryPromptContext | undefined> {
+  // The local guarded snapshot covers summary and continuity, not archive reads.
+  // Fail closed if a future caller supplies history rather than silently querying
+  // the unguarded personal archive using an otherwise guarded snapshot.
+  if (personalMemorySnapshot && chronologicalHistory.length > 0) throw new ProviderPreflightError(false);
   if (!character.memoryEnabled && !character.browsingEnabled) return undefined;
 
   let timeAwareness: string | undefined;
