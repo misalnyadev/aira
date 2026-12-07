@@ -11,5 +11,5 @@ LEFT JOIN LATERAL (
   LIMIT 8
 ) m ON true
 WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true
-  AND coalesce(v.revision,0)::text=$3
+  AND v.revision::text=$3
 ORDER BY m.occurred_at DESC NULLS LAST, m.id DESC;

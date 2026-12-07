@@ -765,6 +765,15 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
         assert.equal((await fiveClient.resolve(otherRoomId, invalidJob, 0, 'skip', 1)).changed, true);
         assert.equal((await fiveClient.finalize(otherRoomId, invalidJob)).result.kind, 'finalized');
       }
+      const missingJob = randomUUID(), beforeMissing = providerCalls;
+      assert.equal((await http('POST', { action: 'create', jobId: missingJob, content: '@Sherly uji revisi hilang' }, auth, fiveBase)).status, 200);
+      const oldVersion = (await db.query('DELETE FROM test_memory_toggle_versions WHERE character_id=$1 RETURNING revision::text AS revision', [ids[0]])).rows[0].revision;
+      try {
+        assert.equal((await fiveClient.step(otherRoomId, missingJob, 0, 0)).result.kind, 'uncertain');
+        assert.equal(providerCalls, beforeMissing);
+      } finally { await db.query('INSERT INTO test_memory_toggle_versions(character_id,revision) VALUES($1,$2)', [ids[0], oldVersion]); }
+      assert.equal((await fiveClient.resolve(otherRoomId, missingJob, 0, 'skip', 1)).changed, true);
+      assert.equal((await fiveClient.finalize(otherRoomId, missingJob)).result.kind, 'finalized');
     }
     const beforeNoMention = providerCalls;
     // A message without a mention is saved without starting any talent.
@@ -1249,7 +1258,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds, uiCharacterId]]);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
-      if (revisionSchemaCreated) await db.query('DROP TRIGGER test_memory_toggle_revision ON characters; DROP FUNCTION test_record_memory_toggle(); DROP TABLE test_memory_toggle_versions');
+      if (revisionSchemaCreated) await db.query('DROP TRIGGER test_memory_toggle_revision ON characters; DROP TRIGGER test_memory_toggle_initialize ON characters; DROP FUNCTION test_record_memory_toggle(); DROP FUNCTION test_initialize_memory_toggle(); DROP TABLE test_memory_toggle_versions');
       await db.query('DROP TABLE collaboration_legacy_resolutions, collaboration_room_creation_requests, collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_bubbles, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
     }
     await db.end();

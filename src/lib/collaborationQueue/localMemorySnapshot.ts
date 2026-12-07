@@ -19,7 +19,7 @@ export async function readLocalGuardedMemory(client: QueueClient, input: {
       WHERE cm.user_id=c.user_id AND cm.character_id=c.id AND cm.source_room_id<>$4
       ORDER BY cm.occurred_at DESC LIMIT 8
     ) m ON true
-    WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true AND coalesce(v.revision,0)::text=$3
+    WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true AND v.revision::text=$3
       AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid='characters'::regclass AND t.tgname='test_memory_toggle_revision'
         AND t.tgenabled='A' AND t.tgfoid='test_record_memory_toggle()'::regprocedure)
     ORDER BY m.occurred_at DESC NULLS LAST`, [input.characterId, input.userId, input.revision, input.excludeRoomId]);
