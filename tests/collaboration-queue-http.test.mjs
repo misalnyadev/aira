@@ -10,6 +10,7 @@ import { runLocalQueue } from '../src/lib/collaborationQueue/localRunner.ts';
 
 // This destructive fixture is ONLY for a freshly created, isolated local DB.
 const enabled = process.env.COLLABORATION_QUEUE_HTTP_TEST === '1';
+const revisionTest = process.env.LOCAL_QUEUE_HTTP_REVISION_TEST === '1';
 const dbUrl = process.env.LOCAL_QUEUE_HTTP_DATABASE_URL;
 const origin = process.env.LOCAL_QUEUE_HTTP_ORIGIN;
 if (enabled) {
@@ -79,7 +80,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30000) });
     return { status: response.status, json: await response.json() };
   };
-  let schemaCreated = false, uploadedFilePath = null;
+  let schemaCreated = false, revisionSchemaCreated = false, uploadedFilePath = null;
   try {
     await db.connect();
     const testPage = await fetch(`${origin}/dev/collaboration-queue`, { signal: AbortSignal.timeout(30000) });
@@ -91,6 +92,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     if (count.rows[0].users !== 0 || count.rows[0].jobs !== null || count.rows[0].room_requests !== null || count.rows[0].resolutions !== null) throw new Error('Refusing to use a nonempty or previously prepared database');
     await db.query(await readFile(new URL('../src/lib/collaborationQueue/schema.sql', import.meta.url), 'utf8'));
     schemaCreated = true;
+    if (revisionTest) {
+      await db.query(await readFile(new URL('./fixtures/memory-toggle-version.sql', import.meta.url), 'utf8'));
+      revisionSchemaCreated = true;
+    }
     await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
     const mockUrl = `http://127.0.0.1:${mock.address().port}/v1`;
     for (const [id, email, session] of [[userId, 'queue-test-one@example.invalid', token], [otherUserId, 'queue-test-two@example.invalid', otherToken]]) {
@@ -721,13 +726,52 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     replyOverrideCall = null;
     await db.query("UPDATE characters SET memory_enabled=true,memory_summary='' WHERE id=$1", [ids[0]]);
 
+    if (revisionTest) {
+      // The application endpoint is explicitly opted into the isolated test
+      // fixture; a newer on state must not revive an old memory snapshot.
+      const revisionJob = randomUUID(), beforeRevision = providerCalls;
+      await db.query("UPDATE characters SET memory_summary='SYNTHETIC_REVISION_OLD' WHERE id=$1", [ids[0]]);
+      assert.equal((await http('POST', { action: 'create', jobId: revisionJob, content: '@Sherly uji revisi' }, auth, fiveBase)).status, 200);
+      replyOverrideCall = beforeRevision + 1; replyOverrideText = '[Arka]: jawaban salah';
+      const started = new Promise((resolve) => { markCalled = resolve; });
+      holdNext = true;
+      const pending = fiveClient.step(otherRoomId, revisionJob, 0, 0);
+      let timer;
+      try { await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('mock provider not reached')), 20000); })]); }
+      finally { clearTimeout(timer); }
+      assert.match(JSON.stringify(providerBodies[beforeRevision].messages), /SYNTHETIC_REVISION_OLD/);
+      assert.equal((await http('PATCH', { memoryEnabled: false }, auth, `${origin}/api/characters/${ids[0]}`)).status, 200);
+      assert.equal((await http('PATCH', { memoryEnabled: true, memorySummary: 'SYNTHETIC_REVISION_NEW' }, auth, `${origin}/api/characters/${ids[0]}`)).status, 200);
+      heldResponse(); heldResponse = undefined;
+      assert.equal((await pending).result.kind, 'uncertain');
+      assert.equal(providerCalls, beforeRevision + 1);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [revisionJob])).rows[0].n, 0);
+      assert.equal((await fiveClient.resolve(otherRoomId, revisionJob, 0, 'retry', 1)).changed, true);
+      replyOverrideCall = null;
+      assert.equal((await fiveClient.step(otherRoomId, revisionJob, 0, 1)).result.kind, 'succeeded');
+      assert.equal(providerCalls, beforeRevision + 2);
+      assert.match(JSON.stringify(providerBodies[beforeRevision + 1].messages), /SYNTHETIC_REVISION_NEW/);
+      assert.doesNotMatch(JSON.stringify(providerBodies[beforeRevision + 1].messages), /SYNTHETIC_REVISION_OLD/);
+      assert.equal((await fiveClient.finalize(otherRoomId, revisionJob)).result.kind, 'finalized');
+      await db.query("UPDATE characters SET memory_summary='' WHERE id=$1", [ids[0]]);
+      const invalidJob = randomUUID(), beforeInvalid = providerCalls;
+      assert.equal((await http('POST', { action: 'create', jobId: invalidJob, content: '@Sherly uji trigger mati' }, auth, fiveBase)).status, 200);
+      await db.query('ALTER TABLE characters DISABLE TRIGGER test_memory_toggle_revision');
+      try {
+        assert.equal((await fiveClient.step(otherRoomId, invalidJob, 0, 0)).result.kind, 'uncertain');
+        assert.equal(providerCalls, beforeInvalid);
+      } finally { await db.query('ALTER TABLE characters ENABLE TRIGGER test_memory_toggle_revision'); }
+      assert.equal((await fiveClient.resolve(otherRoomId, invalidJob, 0, 'skip', 1)).changed, true);
+      assert.equal((await fiveClient.finalize(otherRoomId, invalidJob)).result.kind, 'finalized');
+    }
+    const beforeNoMention = providerCalls;
     // A message without a mention is saved without starting any talent.
     const noMentionJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: noMentionJob, content: 'catatan tanpa mention' }, auth, fiveBase)).status, 200);
     const noMention = await fiveClient.status(otherRoomId, noMentionJob);
     assert.equal(noMention.status, 'completed');
     assert.deepEqual(noMention.turns, []);
-    assert.equal(providerCalls, beforeCorrectionToggle + 1);
+    assert.equal(providerCalls, beforeNoMention);
     assert.equal((await fiveClient.finalize(otherRoomId, noMentionJob)).result.kind, 'finalized');
 
     // A definite provider failure for the third talent does not block the remaining turns.
@@ -1203,6 +1247,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds, uiCharacterId]]);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
+      if (revisionSchemaCreated) await db.query('DROP TRIGGER test_memory_toggle_revision ON characters; DROP FUNCTION test_record_memory_toggle(); DROP TABLE test_memory_toggle_versions');
       await db.query('DROP TABLE collaboration_legacy_resolutions, collaboration_room_creation_requests, collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_bubbles, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
     }
     await db.end();
