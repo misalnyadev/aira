@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { db, pool } from "@/db";
 import { brainstormRoomMembers, brainstormRooms, characters } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
@@ -24,10 +24,28 @@ async function withClient<T>(fn: (client: QueueClient) => Promise<T>): Promise<T
   try { return await fn({ query: (text, values) => client.query(text, values) }); }
   finally { client.release(); }
 }
+// Only for explicitly configured, isolated local test databases. The test
+// fixture must be installed manually; nothing applies this schema on startup.
+function revisionExperimentEnabled() {
+  return localQueueApiEnabled(process.env) && process.env.COLLABORATION_QUEUE_REVISION_TEST === "1";
+}
 async function loadRoom(userId: string, roomId: string) {
   const [room] = await db.select().from(brainstormRooms).where(eq(brainstormRooms.id, roomId)).limit(1);
   if (!room || room.userId !== userId || (room.mode !== "scene" && room.mode !== "brainstorm")) return null;
   const mode: "scene" | "brainstorm" = room.mode;
+  if (revisionExperimentEnabled()) {
+    // Character data and revision must come from the same SQL snapshot.
+    const rows = await db.select({ character: characters,
+      revision: sql<string | null>`CASE WHEN EXISTS (SELECT 1 FROM pg_trigger t
+        WHERE t.tgrelid='characters'::regclass AND t.tgname='test_memory_toggle_revision'
+          AND t.tgenabled IN ('O','A') AND t.tgfoid='test_record_memory_toggle()'::regprocedure)
+        THEN coalesce((select revision from test_memory_toggle_versions where character_id=${characters.id}),0)::text ELSE NULL END` })
+      .from(brainstormRoomMembers).innerJoin(characters, eq(characters.id, brainstormRoomMembers.characterId))
+      .where(eq(brainstormRoomMembers.roomId, roomId)).orderBy(asc(brainstormRoomMembers.createdAt));
+    const settings = await loadUserChatSettings(userId);
+    return { mode, sceneCanonical: room.sceneCanonical, members: rows.map((row) => row.character),
+      memoryRevisions: Object.fromEntries(rows.map((row) => [row.character.id, row.revision])), ...settings };
+  }
   const rows = await db.select().from(brainstormRoomMembers).innerJoin(characters, eq(characters.id, brainstormRoomMembers.characterId))
     .where(eq(brainstormRoomMembers.roomId, roomId)).orderBy(asc(brainstormRoomMembers.createdAt));
   const settings = await loadUserChatSettings(userId);
@@ -114,7 +132,15 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     if (!Number.isSafeInteger(body.ordinal) || body.ordinal < 0 || !Number.isSafeInteger(body.uncertaintyVersion) || body.uncertaintyVersion < 0) {
       return NextResponse.json({ error: "Giliran atau versi tidak valid." }, { status: 400 });
     }
-    const result = await processQueuedTurn(id, user.id, { withClient, loadRoom, loadImage: readImageAsBase64,
+    const memoryRevisionGuard = revisionExperimentEnabled() ? async (ownerId: string, characterId: string, revision: string) =>
+      withClient(async (client) => {
+        const result = await client.query(`SELECT 1 FROM characters c LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id
+          WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true AND coalesce(v.revision,0)::text=$3
+            AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid='characters'::regclass AND t.tgname='test_memory_toggle_revision'
+              AND t.tgenabled IN ('O','A') AND t.tgfoid='test_record_memory_toggle()'::regprocedure)`, [characterId, ownerId, revision]);
+        return result.rows.length === 1;
+      }) : undefined;
+    const result = await processQueuedTurn(id, user.id, { withClient, loadRoom, loadImage: readImageAsBase64, memoryRevisionGuard,
       turnDeps: { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext, generateBubbles } },
       { ordinal: body.ordinal, uncertaintyVersion: body.uncertaintyVersion });
     return NextResponse.json({ result });
