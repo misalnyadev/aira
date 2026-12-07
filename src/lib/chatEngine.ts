@@ -155,6 +155,7 @@ export async function buildMemoryExtrasForTurn({
   userText,
   primaryProviderType,
   now = new Date(),
+  personalMemorySnapshot,
 }: {
   character: Character;
   /** Authenticated requester; continuity remains private to the owning account. */
@@ -166,6 +167,8 @@ export async function buildMemoryExtrasForTurn({
   userText: string;
   primaryProviderType?: string;
   now?: Date;
+  /** Optional local queue snapshot; ordinary callers retain existing reads. */
+  personalMemorySnapshot?: { memorySummary: string; continuityMemoryBlock: string };
 }): Promise<MemoryPromptContext | undefined> {
   if (!character.memoryEnabled && !character.browsingEnabled) return undefined;
 
@@ -176,7 +179,7 @@ export async function buildMemoryExtrasForTurn({
 
   if (character.memoryEnabled) {
     if (character.userId === userId) {
-      continuityMemoryBlock = await buildContinuityMemoryBlock({
+      continuityMemoryBlock = personalMemorySnapshot ? personalMemorySnapshot.continuityMemoryBlock : await buildContinuityMemoryBlock({
         userId,
         characterId: character.id,
         excludeRoomId: continuityRoomId,
@@ -185,7 +188,7 @@ export async function buildMemoryExtrasForTurn({
     const priorRows = chronologicalHistory.filter((m) => m.id !== excludeMessageId);
     const lastPrior = priorRows[priorRows.length - 1] ?? null;
     timeAwareness = describeTimeAwareness(now, lastPrior?.createdAt ?? null);
-    memorySummary = character.memorySummary || "";
+    memorySummary = personalMemorySnapshot ? personalMemorySnapshot.memorySummary : character.memorySummary || "";
 
     const oldestInWindow = priorRows[0] ?? null;
     const plan = extractArchiveRecallPlan(userText, now);

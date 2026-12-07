@@ -2,7 +2,7 @@ import { formatContinuityMemoryBlock, type ContinuityMemoryEntry } from "../cont
 import type { QueueClient } from "./store";
 
 /**
- * Isolated local revision experiment only; not wired to the application.
+ * Isolated local revision experiment only; never used by live chat.
  * The caller must use a fresh READ COMMITTED statement and the separately
  * installed test revision fixture. Null means denied, not an empty memory.
  * This query does not protect a later network request or an older snapshot.

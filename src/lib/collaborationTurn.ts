@@ -1,3 +1,4 @@
+import { ProviderPreflightError } from "./ai/providerPreflight";
 import { buildBrainstormAnchor } from "./brainstormEngine";
 import { extractCallReplyEmotion } from "./callEmotion";
 import { collaborationTranscript } from "./collaborationTranscript";
@@ -45,7 +46,10 @@ export async function generateCollaborationTurn(input: TurnInput, deps: Dependen
   if (character.memoryEnabled) {
     try {
       memoryExtras = await deps.buildMemoryExtrasForTurn({ character, userId, chronologicalHistory: [], continuityRoomId: roomId, userText: promptText, now: new Date() });
-    } catch { /* Preserve current best-effort behavior. */ }
+    } catch (error) {
+      if (error instanceof ProviderPreflightError) throw error;
+      /* Preserve current best-effort behavior for other errors. */
+    }
   }
   const teamContext = await deps.buildTeamMemoryContext({ ownerUserId: userId, currentCharacterId: character.id }).catch(() => "");
   const extras = {
