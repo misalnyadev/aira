@@ -443,3 +443,61 @@ test('memory check database error pauses the queue without generation', async ()
     assert.equal(calls.length, 0);
   } finally { await db.close(); }
 });
+
+test('toggle can turn off between the memory check and the memory read', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    await db.exec('CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid,memory_enabled boolean NOT NULL)');
+    const loadRoom = deps.loadRoom;
+    deps.loadRoom = async (...args) => {
+      const room = await loadRoom(...args);
+      await db.query('INSERT INTO characters VALUES($1,$2,true)', [room.members[0].id, userId]);
+      return { ...room, members: room.members.map((member, index) => index === 0 ? { ...member, memoryEnabled: true } : member) };
+    };
+    const withClient = deps.withClient;
+    let changed = false, readsWhileOff = 0;
+    deps.withClient = (fn) => withClient((client) => fn({ query: async (text, values) => {
+      const result = await client.query(text, values);
+      if (!changed && text.startsWith('SELECT memory_enabled FROM characters')) {
+        changed = true;
+        await client.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [values[0]]);
+      }
+      return result;
+    } }));
+    deps.turnDeps.buildMemoryExtrasForTurn = async () => {
+      assert.equal((await db.query('SELECT memory_enabled FROM characters')).rows[0].memory_enabled, false);
+      readsWhileOff++;
+      return { memorySummary: 'dummy' };
+    };
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'uncertain');
+    assert.equal(readsWhileOff, 1);
+    assert.equal(calls.length, 0);
+  } finally { await db.close(); }
+});
+
+test('off then on between checks is indistinguishable from unchanged toggle', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    await db.exec('CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid,memory_enabled boolean NOT NULL)');
+    const loadRoom = deps.loadRoom;
+    deps.loadRoom = async (...args) => {
+      const room = await loadRoom(...args);
+      await db.query('INSERT INTO characters VALUES($1,$2,true)', [room.members[0].id, userId]);
+      return { ...room, members: room.members.map((member, index) => index === 0 ? { ...member, memoryEnabled: true } : member) };
+    };
+    deps.turnDeps.buildMemoryExtrasForTurn = async () => ({ memorySummary: 'synthetic old memory' });
+    deps.turnDeps.buildTeamMemoryContext = async () => {
+      await db.query('UPDATE characters SET memory_enabled=false WHERE user_id=$1', [userId]);
+      await db.query('UPDATE characters SET memory_enabled=true WHERE user_id=$1', [userId]);
+      return '';
+    };
+    deps.turnDeps.generateBubbles = async (args) => {
+      assert.equal(await args.beforeProviderRequest(), true);
+      calls.push(args);
+      return { bubbles: ['dummy reply'], fallbackUsed: false, keyRotated: false };
+    };
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].memoryExtras.memorySummary, 'synthetic old memory');
+  } finally { await db.close(); }
+});
