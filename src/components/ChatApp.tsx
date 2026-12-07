@@ -20,6 +20,7 @@ import {
   type ChatBackground,
 } from "@/lib/chatBackground";
 import { compressImageFile } from "@/lib/compressImage";
+import { COLLABORATION_SEND_UNCERTAIN, collaborationResponseMayHaveCommitted } from "@/lib/collaborationSendSafety";
 import { isDictating } from "@/lib/dictation";
 import { readProgressStream } from "@/lib/readProgressStream";
 import type { CharacterStoryFrequency } from "@/lib/characterStoryAuto";
@@ -697,8 +698,8 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
           if (!finished || !acknowledged) throw new Error("Incomplete progress stream");
         } catch {
           // A disconnected stream may still have saved messages; don't automatically resend.
-          setBrainstormNotice((prev) => ({ ...prev, [roomId]: "Koneksi progres terputus. Pesan mungkin sudah tersimpan; buka ulang ruangan untuk memeriksa sebelum mengirim ulang." }));
-          void fetchBrainstormMessages(roomId);
+          setBrainstormNotice((prev) => ({ ...prev, [roomId]: `Koneksi progres terputus. ${COLLABORATION_SEND_UNCERTAIN}` }));
+          void fetchBrainstormMessages(roomId).catch(() => {});
         } finally {
           setBrainstormTyping(null);
           setBrainstormTypingLabel(null);
@@ -710,11 +711,18 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
       setBrainstormTyping(null);
       setBrainstormTypingLabel(null);
 
-      if (!res.ok || !data?.userMessage) {
+      const hasUserMessage = typeof data?.userMessage?.id === "string" && data.userMessage.id.length > 0;
+      if (!res.ok || !hasUserMessage) {
         setBrainstormMessages((prev) => ({
           ...prev,
           [roomId]: (prev[roomId] ?? []).filter((m) => m.id !== tempId),
         }));
+        if (collaborationResponseMayHaveCommitted(res.status, res.ok, hasUserMessage)) {
+          // A failed response can arrive after the message was persisted. Never
+          // resend automatically; refresh only the existing history.
+          void fetchBrainstormMessages(roomId).catch(() => {});
+          return COLLABORATION_SEND_UNCERTAIN;
+        }
         return typeof data?.error === "string" ? data.error : "Gagal mengirim. Coba lagi.";
       }
 
@@ -761,7 +769,8 @@ export function ChatApp({ initialSharedStatusId = null }: { initialSharedStatusI
         ...prev,
         [roomId]: (prev[roomId] ?? []).filter((m) => m.id !== tempId),
       }));
-      return "Gagal mengirim. Periksa koneksi lalu coba lagi.";
+      void fetchBrainstormMessages(roomId).catch(() => {});
+      return COLLABORATION_SEND_UNCERTAIN;
     }
   }
 
