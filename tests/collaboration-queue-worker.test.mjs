@@ -400,13 +400,15 @@ test('model healing requires current owned claim and unchanged character and pro
   } finally { await db.close(); }
 });
 
-test('memory toggle changed after room snapshot can leave in-flight prompt using old setting', async () => {
+test('memory disabled after room snapshot skips memory read and pauses before generation', async () => {
   const { db, id, userId, deps, calls } = await setup();
   try {
+    await db.exec('CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid,memory_enabled boolean NOT NULL)');
     let currentMemoryEnabled = true;
     const originalLoadRoom = deps.loadRoom;
     deps.loadRoom = async (...args) => {
       const room = await originalLoadRoom(...args);
+      await db.query('INSERT INTO characters VALUES($1,$2,true)', [room.members[0].id, userId]);
       return { ...room, members: room.members.map((member, index) => index === 0
         ? { ...member, memoryEnabled: currentMemoryEnabled } : member) };
     };
@@ -414,15 +416,30 @@ test('memory toggle changed after room snapshot can leave in-flight prompt using
     deps.turnDeps.pickProviderCandidates = async () => {
       // Simulate a committed toggle after the worker loaded its room snapshot.
       currentMemoryEnabled = false;
+      await db.query('UPDATE characters SET memory_enabled=false WHERE user_id=$1', [userId]);
       return [{ id: 'provider' }];
     };
     deps.turnDeps.buildMemoryExtrasForTurn = async () => {
       memoryReads++;
       return { memorySummary: 'synthetic memory marker' };
     };
-    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'uncertain');
     assert.equal(currentMemoryEnabled, false);
-    assert.equal(memoryReads, 1);
-    assert.equal(calls[0].memoryExtras.memorySummary, 'synthetic memory marker');
+    assert.equal(memoryReads, 0);
+    assert.equal(calls.length, 0);
+  } finally { await db.close(); }
+});
+
+test('memory check database error pauses the queue without generation', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    const loadRoom = deps.loadRoom;
+    deps.loadRoom = async (...args) => {
+      const room = await loadRoom(...args);
+      return { ...room, members: room.members.map((member, index) => index === 0 ? { ...member, memoryEnabled: true } : member) };
+    };
+    // No characters table in this fixture: both checks fail closed.
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'uncertain');
+    assert.equal(calls.length, 0);
   } finally { await db.close(); }
 });

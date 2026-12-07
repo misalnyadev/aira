@@ -260,6 +260,12 @@ export async function healClaimedProviderModel(client: QueueClient, input: {
   });
 }
 
+/** Best-effort local queue check, not atomic with a memory read or network request. */
+export async function isCharacterMemoryEnabled(client: QueueClient, userId: string, characterId: string) {
+  const result = await client.query('SELECT memory_enabled FROM characters WHERE id=$1 AND user_id=$2', [characterId, userId]);
+  return result.rows[0]?.memory_enabled === true;
+}
+
 /** Best-effort preflight only: the lease may still change after this query. */
 export async function isClaimActive(client: QueueClient, input: { jobId: string; userId: string; ordinal: number; claimId: string }) {
   const result = await client.query(`SELECT 1 FROM collaboration_turns t
