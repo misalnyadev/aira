@@ -489,7 +489,12 @@ export function LocalQueuePanel() {
           <option value="legacy">Mode lama berpagar</option>
         </select>
       </label>
-      {mode === "legacy" && <p>Mode lama masih satu request dan bisa timeout; hasil hilang tidak akan dikirim ulang otomatis.</p>}
+      {mode === "queue" ? <p aria-label="Konteks mode antrean">
+        Antrean uji tidak mengirim blok Memori Tim 1. Identitas peserta dan ingatan pribadi sesuai toggle tetap digunakan; informasi yang sudah ada dalam pesan atau Bible tidak otomatis disaring.
+      </p> : <div aria-label="Konteks mode lama">
+        <p>Mode lama masih dapat memakai konteks Tim 1 seperti sebelumnya, termasuk saat Ingatan Jangka Panjang mati. Pilihan untuk tidak mengirim blok Tim 1 hanya berlaku pada antrean uji.</p>
+        <p>Mode lama masih satu request dan bisa timeout; hasil hilang tidak akan dikirim ulang otomatis.</p>
+      </div>}
       {chatView && room && <div className="h-[700px] min-h-0 rounded border" aria-label="Tampilan ruang chat uji lokal">
         <BrainstormRoomView key={`${roomId}:${chatDraftVersion}`} roomTitle={room.title} mode={room.mode === "brainstorm" ? "brainstorm" : "scene"}
           sceneCanonical={room.sceneCanonical === true}

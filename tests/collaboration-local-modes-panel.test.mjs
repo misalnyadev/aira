@@ -39,8 +39,18 @@ test('local mode selection fences ambiguous legacy sends across reload and accou
     let view = render(React.createElement(LocalQueuePanel));
     await selectRoom(); click('Periksa antrean aktif');
     await waitFor(() => assert.equal(screen.getByRole('combobox', { name: 'Mode uji' }).disabled, false));
+    assert.match(screen.getByLabelText('Konteks mode antrean').textContent, /tidak mengirim blok Memori Tim 1/);
+    assert.match(screen.getByLabelText('Konteks mode antrean').textContent, /pesan atau Bible tidak otomatis disaring/);
+    assert.equal(screen.queryByLabelText('Konteks mode lama'), null);
+    fireEvent.change(screen.getByRole('combobox', { name: 'Mode uji' }), { target: { value: 'legacy' } });
+    assert.equal(screen.queryByLabelText('Konteks mode antrean'), null);
+    assert.match(screen.getByLabelText('Konteks mode lama').textContent, /termasuk saat Ingatan Jangka Panjang mati/);
+    assert.match(screen.getByLabelText('Konteks mode lama').textContent, /hanya berlaku pada antrean uji/);
+    fireEvent.change(screen.getByRole('combobox', { name: 'Mode uji' }), { target: { value: 'queue' } });
+    assert.ok(screen.getByLabelText('Konteks mode antrean'));
     fireEvent.change(screen.getByRole('combobox', { name: 'Mode uji' }), { target: { value: 'legacy' } });
     click('Buka tampilan chat uji');
+    assert.ok(screen.getByLabelText('Konteks mode lama'), 'notice stays visible in the chat view');
     fireEvent.change(screen.getByRole('textbox', { name: 'Tulis pesan' }), { target: { value: '@all ayo' } });
     click('Kirim');
     await screen.findAllByText(/Koneksi atau permintaan gagal/);
