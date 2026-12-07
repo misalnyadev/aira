@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useMemo, type ReactNode } from "react";
 import Image from "next/image";
 import { isSupportedDocumentFile } from "@/lib/chatAttachmentTypes";
+import { COLLABORATION_SEND_UNCERTAIN } from "@/lib/collaborationSendSafety";
 import type {
   BrainstormMessage,
   BrainstormRoomMode,
@@ -178,7 +179,7 @@ export function BrainstormRoomView({
       }
       clearAttachment();
     } catch {
-      setSendError("Gagal mengirim. Coba lagi.");
+      setSendError(mode === "meetup" ? "Gagal mengirim. Coba lagi." : COLLABORATION_SEND_UNCERTAIN);
     } finally {
       setSending(false);
     }
