@@ -16,7 +16,7 @@ test('local panel recovers after disconnected create/step without automatic prov
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   if (!globalThis.crypto?.randomUUID) Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { randomUUID } });
-  const { render, fireEvent, screen, waitFor, cleanup } = await import('@testing-library/react');
+  const { render, fireEvent, screen, waitFor, cleanup, within } = await import('@testing-library/react');
   const { LocalQueuePanel } = await import('../src/app/dev/collaboration-queue/panel.tsx');
   let queue = null;
   let createCalls = 0, stepCalls = 0, resolveCalls = 0, uploadCalls = 0, lastCreate;
@@ -113,19 +113,25 @@ test('local panel recovers after disconnected create/step without automatic prov
     click('Periksa ID terakhir');
     await screen.findByText(/Sherly: Menunggu/);
     assert.equal(stepCalls, 0);
+    click('Buka tampilan chat uji');
+    const chat = screen.getByLabelText('Tampilan ruang chat uji lokal');
+    assert.ok(within(chat).getByRole('region', { name: 'Status antrean' }));
+    assert.equal(screen.getAllByRole('region', { name: 'Status antrean' }).length, 1);
+    assert.equal(within(chat).getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
     click('Jalankan satu giliran');
-    await screen.findByText(/Koneksi atau permintaan gagal/);
+    await screen.findAllByText(/Koneksi atau permintaan gagal/);
     assert.equal(stepCalls, 1);
     assert.equal(screen.getByRole('button', { name: 'Jalankan satu giliran' }).disabled, true);
     click('Periksa ID terakhir');
     await screen.findByText(/Sherly: Berhasil/);
     assert.equal(stepCalls, 1);
     click('Jalankan hingga berhenti');
-    await screen.findByText(/Giliran selesai. Selesaikan kesinambungan secara manual/);
+    await screen.findAllByText(/Giliran selesai. Selesaikan kesinambungan secara manual/);
     assert.equal(stepCalls, 2);
     assert.equal(createCalls, 1);
     click('Selesaikan kesinambungan');
-    await screen.findByText(/Kesinambungan diproses/);
+    await screen.findAllByText(/Kesinambungan diproses/);
+    click('Tutup tampilan chat uji');
 
     fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all tes lagi' } });
     click('Simpan pesan uji');
@@ -135,6 +141,11 @@ test('local panel recovers after disconnected create/step without automatic prov
     click('Periksa ID terakhir');
     await screen.findByText(/Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya/);
     assert.ok(screen.getByText(/Melewati giliran tidak membatalkan panggilan lama/));
+    click('Buka tampilan chat uji');
+    const uncertainChat = screen.getByLabelText('Tampilan ruang chat uji lokal');
+    assert.ok(within(uncertainChat).getByRole('button', { name: 'Izinkan coba lagi' }));
+    assert.ok(within(uncertainChat).getByText(/Melewati giliran tidak membatalkan panggilan lama/));
+    assert.equal(within(uncertainChat).getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
     let confirmations = 0;
     dom.window.confirm = (message) => {
       confirmations++;
@@ -147,7 +158,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.equal(resolveCalls, 0);
     assert.equal(stepCalls, 2);
     click('Izinkan coba lagi');
-    await screen.findByText(/Pilihan dicatat/);
+    await screen.findAllByText(/Pilihan dicatat/);
     assert.equal(confirmations, 2);
     assert.equal(resolveCalls, 1);
     assert.equal(stepCalls, 2);
@@ -156,7 +167,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     click('Periksa ID terakhir');
     await screen.findByText(/Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya/);
     click('Lewati giliran');
-    await screen.findByText(/Pilihan dicatat/);
+    await screen.findAllByText(/Pilihan dicatat/);
     assert.equal(resolveCalls, 2);
     assert.equal(confirmations, 2);
     assert.equal(stepCalls, 2);
@@ -164,7 +175,8 @@ test('local panel recovers after disconnected create/step without automatic prov
     click('Jalankan satu giliran');
     await screen.findByText(/Antrean: selesai/);
     click('Selesaikan kesinambungan');
-    await screen.findByText(/Kesinambungan diproses/);
+    await screen.findAllByText(/Kesinambungan diproses/);
+    click('Tutup tampilan chat uji');
     raceNextCreate = true;
     fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all bentrok' } });
     click('Simpan pesan uji');
