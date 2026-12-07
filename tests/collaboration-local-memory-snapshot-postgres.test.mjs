@@ -115,3 +115,40 @@ test('local always trigger tracks replica-mode toggle, while altered trigger rem
     db.release(); await pool.end();
   }
 });
+
+test('missing revision row cannot masquerade as initial revision zero', { skip: !url, timeout: 20000 }, async () => {
+  const pool = new pg.Pool({ connectionString: url, max: 1 });
+  const schema = `queue_test_${randomUUID().replaceAll('-', '')}`;
+  const db = await pool.connect();
+  try {
+    await db.query(`CREATE SCHEMA "${schema}"`);
+    await db.query(`SET search_path TO "${schema}", pg_catalog`);
+    await db.query(`CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid NOT NULL,memory_enabled boolean NOT NULL,memory_summary text NOT NULL);
+      CREATE TABLE character_continuity_memories(id uuid PRIMARY KEY,user_id uuid NOT NULL,character_id uuid NOT NULL,source_room_id uuid NOT NULL,
+        source_mode text NOT NULL,continuity_status text NOT NULL,title text NOT NULL,summary text NOT NULL,occurred_at timestamptz NOT NULL);`);
+    const userId = randomUUID(), characterId = randomUUID(), createdId = randomUUID(), excludeRoomId = randomUUID();
+    await db.query("INSERT INTO characters VALUES($1,$2,true,'SEEDED')", [characterId, userId]);
+    await db.query(await readFile(new URL('./fixtures/memory-toggle-version.sql', import.meta.url), 'utf8'));
+    await db.query("SET session_replication_role = 'replica'");
+    await db.query("INSERT INTO characters VALUES($1,$2,true,'CREATED')", [createdId, userId]);
+    await db.query("SET session_replication_role = 'origin'");
+    const read = (id, revision) => readLocalGuardedMemory(db, { userId, characterId: id, excludeRoomId, revision });
+    assert.equal((await read(characterId, '0')).memorySummary, 'SEEDED');
+    assert.equal((await read(createdId, '0')).memorySummary, 'CREATED');
+    await db.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [characterId]);
+    await db.query('UPDATE characters SET memory_enabled=true WHERE id=$1', [characterId]);
+    assert.equal(await read(characterId, '0'), null);
+    await db.query('DELETE FROM test_memory_toggle_versions WHERE character_id=$1', [characterId]);
+    assert.equal(await read(characterId, '0'), null, 'missing row must not become zero');
+    assert.equal(await read(characterId, '2'), null);
+    await assert.rejects(db.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [characterId]), /test memory revision missing/);
+    assert.equal((await db.query('SELECT memory_enabled FROM characters WHERE id=$1', [characterId])).rows[0].memory_enabled, true);
+    // A privileged writer able to recreate arbitrary versions can still bypass it.
+    await db.query('INSERT INTO test_memory_toggle_versions VALUES($1,0)', [characterId]);
+    assert.ok(await read(characterId, '0'));
+  } finally {
+    await db.query("SET session_replication_role = 'origin'").catch(() => {});
+    await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    db.release(); await pool.end();
+  }
+});

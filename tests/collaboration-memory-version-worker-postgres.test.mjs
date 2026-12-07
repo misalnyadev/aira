@@ -42,7 +42,7 @@ test('isolated revision harness blocks old identity correction after toggle off-
     const deps = {
       withClient,
       loadRoom: async () => {
-        const rows = await withClient((client) => client.query(`SELECT c.id,c.name,c.memory_enabled,c.memory_summary,coalesce(v.revision,0)::text AS revision
+        const rows = await withClient((client) => client.query(`SELECT c.id,c.name,c.memory_enabled,c.memory_summary,v.revision::text AS revision
           FROM characters c LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id WHERE c.user_id=$1 ORDER BY c.name`, [userId]));
         const members = rows.rows.map((c) => ({ id: c.id, name: c.name, memoryEnabled: c.memory_enabled, memorySummary: c.memory_summary,
           gender: '', personality: '', shortBio: '', providerId: null }));
@@ -52,7 +52,7 @@ test('isolated revision harness blocks old identity correction after toggle off-
       loadImage: async () => null,
       memoryRevisionGuard: async (owner, character, revision) => {
         const result = await withClient((client) => client.query(`SELECT 1 FROM characters c LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id
-          WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true AND coalesce(v.revision,0)::text=$3`, [character, owner, revision]));
+          WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true AND v.revision::text=$3`, [character, owner, revision]));
         return result.rows.length === 1;
       },
       turnDeps: {

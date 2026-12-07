@@ -21,11 +21,11 @@ test('isolated prototype detects memory off-on revisions and rolls back with tog
     const owner = randomUUID(), stranger = randomUUID(), id = randomUUID();
     await a.query("INSERT INTO characters VALUES($1,$2,true,'synthetic old memory')", [id, owner]);
     // Version and memory snapshot are read together in a single statement.
-    const snapshot = async (client, userId) => (await client.query(`SELECT c.memory_enabled,c.memory_summary,coalesce(v.revision,0)::text AS revision
+    const snapshot = async (client, userId) => (await client.query(`SELECT c.memory_enabled,c.memory_summary,v.revision::text AS revision
       FROM characters c LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id WHERE c.id=$1 AND c.user_id=$2`, [id, userId])).rows[0];
     const check = async (client, userId, revision) => (await client.query(`SELECT 1 FROM characters c
       LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true
-        AND coalesce(v.revision,0)::text=$3`, [id, userId, revision])).rows.length === 1;
+        AND v.revision::text=$3`, [id, userId, revision])).rows.length === 1;
     const initial = await snapshot(a, owner);
     assert.deepEqual(initial, { memory_enabled: true, memory_summary: 'synthetic old memory', revision: '0' });
     assert.equal(await check(a, stranger, initial.revision), false);
@@ -64,7 +64,7 @@ test('isolated prototype serializes toggle writers and needs fresh read snapshot
     await a.query(await readFile(new URL('./fixtures/memory-toggle-version.sql', import.meta.url), 'utf8'));
     const owner = randomUUID(), id = randomUUID();
     await a.query("INSERT INTO characters VALUES($1,$2,true,'marker')", [id, owner]);
-    const read = async (client) => (await client.query(`SELECT c.memory_enabled,coalesce(v.revision,0)::text AS revision
+    const read = async (client) => (await client.query(`SELECT c.memory_enabled,v.revision::text AS revision
       FROM characters c LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id WHERE c.id=$1 AND c.user_id=$2`, [id, owner])).rows[0];
     // A plain snapshot reader does not lock the toggle, even when its
     // transaction remains open. Writer b changes it before a commits.
