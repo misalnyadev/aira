@@ -751,6 +751,37 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     const backupProviderId = randomUUID();
     await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
     await db.query("INSERT INTO api_providers(id,user_id,type,label,model,base_url,api_key,is_default) VALUES($1,$2,'custom','backup-mock','mock-model',$3,'dummy-other',false)", [backupProviderId, userId, mockUrl]);
+    // Toggle off after the first request starts. All three paths would
+    // ordinarily issue another HTTP call while the claim remains active.
+    for (const mode of ['quota', 'immersion', 'discovery']) {
+      const memoryJob = randomUUID(), beforeCall = providerCalls, beforeLists = modelListCalls;
+      await db.query("UPDATE characters SET memory_enabled=true,memory_summary='SYNTHETIC_RETRY_MEMORY' WHERE id=$1", [ids[0]]);
+      assert.equal((await http('POST', { action: 'create', jobId: memoryJob, content: '@Sherly uji toggle lanjutan' }, auth, fiveBase)).status, 200);
+      if (mode === 'immersion') { replyOverrideCall = beforeCall + 1; replyOverrideText = 'Aku adalah AI.'; }
+      else { failProviderCall = beforeCall + 1; failProviderStatus = mode === 'quota' ? 429 : 404; }
+      const started = new Promise((resolve) => { markCalled = resolve; });
+      holdNext = true;
+      const running = fiveClient.step(otherRoomId, memoryJob, 0, 0);
+      let timer;
+      try { await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('mock provider not reached')), 20000); })]); }
+      finally { clearTimeout(timer); }
+      assert.match(JSON.stringify(providerBodies[beforeCall].messages), /SYNTHETIC_RETRY_MEMORY/);
+      assert.equal((await http('PATCH', { memoryEnabled: false }, auth, `${origin}/api/characters/${ids[0]}`)).status, 200);
+      heldResponse(); heldResponse = undefined;
+      assert.equal((await running).result.kind, 'uncertain', mode);
+      assert.equal(providerCalls, beforeCall + 1, `${mode}: no further generation call`);
+      assert.equal(modelListCalls, beforeLists, `${mode}: no model discovery`);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [memoryJob])).rows[0].n, 0);
+      const settings = (await db.query('SELECT api_key,backup_keys,model FROM api_providers WHERE id=$1', [providerId])).rows[0];
+      assert.equal(settings.api_key, 'dummy-primary');
+      assert.deepEqual(JSON.parse(settings.backup_keys), ['dummy-backup']);
+      assert.equal(settings.model, 'mock-model');
+      assert.equal((await fiveClient.resolve(otherRoomId, memoryJob, 0, 'skip', 1)).changed, true);
+      assert.equal((await fiveClient.finalize(otherRoomId, memoryJob)).result.kind, 'finalized');
+      failProviderCall = null; replyOverrideCall = null;
+    }
+    failProviderStatus = 400;
+    await db.query("UPDATE characters SET memory_enabled=true,memory_summary='' WHERE id=$1", [ids[0]]);
     const ambiguousJob = randomUUID();
     assert.equal((await http('POST', { action: 'create', jobId: ambiguousJob, content: '@Sherly uji error' }, auth, fiveBase)).status, 200);
     const beforeAmbiguous = providerCalls;
