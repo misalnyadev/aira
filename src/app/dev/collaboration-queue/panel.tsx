@@ -400,6 +400,29 @@ export function LocalQueuePanel() {
     });
   }
 
+  // Identical controls are shown either in the test panel or inside the shared
+  // chat view; the production ChatApp does not supply this optional slot.
+  const queueControls = (queue && <section className="space-y-2 rounded border p-3" aria-label="Status antrean">
+        <p>Antrean: {queue.status === "active" ? "aktif" : "selesai"}</p>
+        <ol className="list-inside list-decimal">
+          {queue.turns.map((turn) => <li key={turn.ordinal}>{name(turn.characterId)}: {labels[turn.status]}{turn.failureReason ? ` (${turn.failureReason})` : ""}</li>)}
+        </ol>
+        {queue.status === "completed" && !queue.continuityFinalized && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={finalize}>Selesaikan kesinambungan</button>}
+        {next?.status === "waiting" && <div className="flex flex-wrap gap-2">
+          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={step}>Jalankan satu giliran</button>
+          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={runWaiting}>Jalankan hingga berhenti</button>
+        </div>}
+        {next?.status === "running" && <p>Giliran masih berjalan. Periksa status lagi tanpa mengirim ulang.</p>}
+        {next?.status === "uncertain" && <div className="space-y-2">
+          <p>Hasil belum pasti. Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya, meskipun status sudah diperiksa. Mencoba ulang dapat menyebabkan panggilan dan biaya ganda.</p>
+          <p>Melewati giliran tidak membatalkan panggilan lama; menjalankan giliran berikutnya dapat berjalan bersamaan dengannya. Periksa riwayat sebelum memilih.</p>
+          <div className="flex gap-2">
+            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={() => resolve("retry")}>Izinkan coba lagi</button>
+            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={() => resolve("skip")}>Lewati giliran</button>
+          </div>
+        </div>}
+      </section>);
+
   return (
     <main className="mx-auto max-w-3xl space-y-4 p-4 text-sm">
       <h1 className="text-xl font-semibold">Uji lokal antrean kolaborasi</h1>
@@ -458,26 +481,7 @@ export function LocalQueuePanel() {
         <p>Hasil mode lama belum pasti. Periksa gate dan riwayat; provider mungkin masih berjalan.</p>
         <button className="rounded border px-3 py-2 disabled:opacity-50" type="button" disabled={busy} onClick={clearLegacyPending}>Periksa dan hapus penanda mode lama</button>
       </div>}
-      {queue && <section className="space-y-2 rounded border p-3" aria-label="Status antrean">
-        <p>Antrean: {queue.status === "active" ? "aktif" : "selesai"}</p>
-        <ol className="list-inside list-decimal">
-          {queue.turns.map((turn) => <li key={turn.ordinal}>{name(turn.characterId)}: {labels[turn.status]}{turn.failureReason ? ` (${turn.failureReason})` : ""}</li>)}
-        </ol>
-        {queue.status === "completed" && !queue.continuityFinalized && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={finalize}>Selesaikan kesinambungan</button>}
-        {next?.status === "waiting" && <div className="flex flex-wrap gap-2">
-          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={step}>Jalankan satu giliran</button>
-          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={runWaiting}>Jalankan hingga berhenti</button>
-        </div>}
-        {next?.status === "running" && <p>Giliran masih berjalan. Periksa status lagi tanpa mengirim ulang.</p>}
-        {next?.status === "uncertain" && <div className="space-y-2">
-          <p>Hasil belum pasti. Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya, meskipun status sudah diperiksa. Mencoba ulang dapat menyebabkan panggilan dan biaya ganda.</p>
-          <p>Melewati giliran tidak membatalkan panggilan lama; menjalankan giliran berikutnya dapat berjalan bersamaan dengannya. Periksa riwayat sebelum memilih.</p>
-          <div className="flex gap-2">
-            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={() => resolve("retry")}>Izinkan coba lagi</button>
-            <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={() => resolve("skip")}>Lewati giliran</button>
-          </div>
-        </div>}
-      </section>}
+      {!chatView && queueControls}
       {roomId && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy} onClick={() => setChatView((value) => !value)}>{chatView ? "Tutup tampilan chat uji" : "Buka tampilan chat uji"}</button>}
       {!chatView && <section className="space-y-2 rounded border p-3" aria-label="Riwayat ruang uji">
         <h2 className="font-semibold">Riwayat terbaru</h2>
@@ -500,7 +504,7 @@ export function LocalQueuePanel() {
           sceneCanonical={room.sceneCanonical === true}
           members={room.members.map((member) => ({ ...member, avatarUrl: member.avatarUrl ?? null, shortBio: member.shortBio ?? "" }))}
           messages={messages.map((item) => ({ ...item, roomId, role: item.role === "user" ? "user" : "assistant", characterId: "characterId" in item && typeof item.characterId === "string" ? item.characterId : null, imageUrl: item.imageUrl ?? null, createdAt: "createdAt" in item && typeof item.createdAt === "string" ? item.createdAt : "" })) as BrainstormMessage[]}
-          notice={notice} hasOlder={false} onLoadOlder={() => {}} isTyping={busy || needsCheck || deletionPending || Boolean(queue && !queue.continuityFinalized)}
+          notice={notice} collaborationStatus={queueControls} hasOlder={false} onLoadOlder={() => {}} isTyping={busy || needsCheck || deletionPending || Boolean(queue && !queue.continuityFinalized)}
           typingLabel={busy ? "Memproses uji lokal" : "Periksa status di atas"} characters={[]}
           onBack={() => setChatView(false)} onClear={() => mutateRoom("clear_history")}
           onDeleteRoom={() => mutateRoom("delete_room")} onSend={sendDraft}

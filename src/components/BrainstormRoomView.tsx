@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useMemo } from "react";
+import { useEffect, useRef, useState, useMemo, type ReactNode } from "react";
 import Image from "next/image";
 import { isSupportedDocumentFile } from "@/lib/chatAttachmentTypes";
 import type {
@@ -41,6 +41,7 @@ export function BrainstormRoomView({
   members,
   messages,
   notice,
+  collaborationStatus,
   hasOlder,
   onLoadOlder,
   isTyping,
@@ -63,6 +64,8 @@ export function BrainstormRoomView({
   members: { characterId: string; name: string; avatarUrl: string | null; shortBio: string }[];
   messages: BrainstormMessage[];
   notice?: string;
+  /** Optional inline status supplied by the caller; no network actions here. */
+  collaborationStatus?: ReactNode;
   hasOlder: boolean;
   onLoadOlder: () => void;
   isTyping: boolean;
@@ -105,7 +108,7 @@ export function BrainstormRoomView({
   useEffect(() => {
     const el = scrollRef.current;
     if (el && atBottom) el.scrollTop = el.scrollHeight;
-  }, [messages, isTyping, atBottom]);
+  }, [messages, isTyping, atBottom, collaborationStatus]);
 
   useEffect(() => {
     if (!imagePreview) return;
@@ -375,6 +378,7 @@ export function BrainstormRoomView({
                 </div>
               );
             })}
+            {collaborationStatus}
             {isTyping && (
               <div className="flex justify-start">
                 <div className="flex items-center gap-1 rounded-2xl rounded-bl-sm bg-bubble-in px-4 py-3 shadow-sm" style={bubblePaint(bubbleStyle, "in")}>
