@@ -12,6 +12,7 @@ import { recoverLocalMissingMemoryRevision } from '../src/lib/collaborationQueue
 // This destructive fixture is ONLY for a freshly created, isolated local DB.
 const enabled = process.env.COLLABORATION_QUEUE_HTTP_TEST === '1';
 const revisionTest = process.env.LOCAL_QUEUE_HTTP_REVISION_TEST === '1';
+const routeTest = process.env.LOCAL_QUEUE_HTTP_DELETE_ROUTE_TEST === '1';
 const dbUrl = process.env.LOCAL_QUEUE_HTTP_DATABASE_URL;
 const origin = process.env.LOCAL_QUEUE_HTTP_ORIGIN;
 if (enabled) {
@@ -234,11 +235,38 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [mentionRoom]);
     }
 
+    // Exercise the actual DELETE routes only with the extra local-only flag.
+    // The normal app never sends this experimental expected-account header.
+    const routeDelete = async (target, cookie = auth, expected = userId, requestOrigin = origin) => {
+      const response = await fetch(target, { method: 'DELETE', headers: { ...(cookie ? { cookie } : {}), ...(requestOrigin ? { origin: requestOrigin } : {}), ...(expected ? { 'x-local-expected-user-id': expected } : {}) }, signal: AbortSignal.timeout(30000) });
+      return { status: response.status, json: await response.json() };
+    };
+    if (routeTest) {
+      const idleRoom = randomUUID(), idleMessage = randomUUID();
+      await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [idleRoom, userId]);
+      await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','dummy delete')", [idleMessage, idleRoom]);
+      const history = `${origin}/api/brainstorm/${idleRoom}/messages`, room = `${origin}/api/brainstorm/${idleRoom}`;
+      assert.equal((await routeDelete(history, auth, userId, 'http://evil.example')).status, 403);
+      assert.equal((await routeDelete(history, null)).status, 404);
+      assert.equal((await routeDelete(history, auth, null)).status, 409);
+      assert.equal((await routeDelete(history, auth, otherUserId)).status, 409);
+      assert.equal((await routeDelete(history, `aisherly_session=${otherToken}`, otherUserId)).status, 404);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [idleRoom])).rows[0].n, 1);
+      assert.deepEqual(await routeDelete(history), { status: 200, json: { ok: true } });
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [idleRoom])).rows[0].n, 0);
+      assert.deepEqual(await routeDelete(room), { status: 200, json: { ok: true } });
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [idleRoom])).rows[0].n, 0);
+    }
+
     // Simulated fenced legacy operation blocks a new queued message at the API.
     const gateId = randomUUID(), secret = randomUUID();
     const mutationUrl = `${origin}/api/brainstorm/${roomId}/idle-mutations`;
     const gateUrl = `${origin}/api/brainstorm/${roomId}/legacy-writer`;
     await db.query('INSERT INTO collaboration_legacy_writers(room_id,gate_id,token) VALUES($1,$2,$3)', [roomId, gateId, secret]);
+    if (routeTest) {
+      assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}/messages`)).status, 409);
+      assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}`)).status, 409);
+    }
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all bentrok' })).status, 409);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
     assert.equal((await http('POST', { action: 'clear_history', confirm: true }, auth, mutationUrl)).status, 409);
@@ -398,6 +426,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { ...create, content: '@all berubah' })).status, 409);
     assert.equal((await http('GET', null, auth, `${origin}/api/brainstorm/${otherRoomId}/queue?jobId=${jobId}`)).status, 404);
     assert.deepEqual((await http('GET')).json.queue.turns.map((t) => t.status), ['waiting', 'waiting']);
+    if (routeTest) {
+      assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}/messages`)).status, 409);
+      assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}`)).status, 409);
+    }
     // Local opt-in disables the old writer and destructive history actions,
     // so they cannot overlap a queued job while integration is unfinished.
     assert.equal((await http('POST', { content: '@all duplicate' }, auth, `${origin}/api/brainstorm/${roomId}/chat`)).status, 409);
