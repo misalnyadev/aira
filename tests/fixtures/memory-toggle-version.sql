@@ -14,3 +14,5 @@ END;
 $$;
 CREATE TRIGGER test_memory_toggle_revision AFTER UPDATE OF memory_enabled ON characters
 FOR EACH ROW EXECUTE FUNCTION test_record_memory_toggle();
+-- The local fixture must also record writes made with replica trigger mode.
+ALTER TABLE characters ENABLE ALWAYS TRIGGER test_memory_toggle_revision;

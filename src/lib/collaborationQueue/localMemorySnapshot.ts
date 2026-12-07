@@ -21,7 +21,7 @@ export async function readLocalGuardedMemory(client: QueueClient, input: {
     ) m ON true
     WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true AND coalesce(v.revision,0)::text=$3
       AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid='characters'::regclass AND t.tgname='test_memory_toggle_revision'
-        AND t.tgenabled IN ('O','A') AND t.tgfoid='test_record_memory_toggle()'::regprocedure)
+        AND t.tgenabled='A' AND t.tgfoid='test_record_memory_toggle()'::regprocedure)
     ORDER BY m.occurred_at DESC NULLS LAST`, [input.characterId, input.userId, input.revision, input.excludeRoomId]);
   if (!result.rows.length) return null;
   const entries: ContinuityMemoryEntry[] = result.rows.filter((row) => row.occurred_at !== null).map((row) => ({
