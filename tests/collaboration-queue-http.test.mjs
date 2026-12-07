@@ -769,11 +769,48 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal((await http('POST', { action: 'create', jobId: missingJob, content: '@Sherly uji revisi hilang' }, auth, fiveBase)).status, 200);
       const oldVersion = (await db.query('DELETE FROM test_memory_toggle_versions WHERE character_id=$1 RETURNING revision::text AS revision', [ids[0]])).rows[0].revision;
       try {
+        assert.equal((await http('PATCH', { memoryEnabled: false }, auth, `${origin}/api/characters/${ids[0]}`)).status, 200);
+        assert.equal((await db.query('SELECT memory_enabled FROM characters WHERE id=$1', [ids[0]])).rows[0].memory_enabled, false);
+        assert.equal((await http('PATCH', { memoryEnabled: true }, auth, `${origin}/api/characters/${ids[0]}`)).status, 200);
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM test_memory_toggle_versions WHERE character_id=$1', [ids[0]])).rows[0].n, 0);
         assert.equal((await fiveClient.step(otherRoomId, missingJob, 0, 0)).result.kind, 'uncertain');
         assert.equal(providerCalls, beforeMissing);
-      } finally { await db.query('INSERT INTO test_memory_toggle_versions(character_id,revision) VALUES($1,$2)', [ids[0], oldVersion]); }
+      } finally {
+        // Fixture cleanup only; restoring an old revision is NOT a safe repair.
+        await db.query('INSERT INTO test_memory_toggle_versions(character_id,revision) VALUES($1,$2)', [ids[0], oldVersion]);
+      }
       assert.equal((await fiveClient.resolve(otherRoomId, missingJob, 0, 'skip', 1)).changed, true);
       assert.equal((await fiveClient.finalize(otherRoomId, missingJob)).result.kind, 'finalized');
+
+      // Also remove the revision while an earlier request is already in flight.
+      // Its first dispatch cannot be recalled, but no correction may follow.
+      const inflightJob = randomUUID(), beforeInflight = providerCalls;
+      assert.equal((await http('POST', { action: 'create', jobId: inflightJob, content: '@Sherly uji revisi hilang saat request' }, auth, fiveBase)).status, 200);
+      replyOverrideCall = beforeInflight + 1; replyOverrideText = '[Arka]: jawaban salah';
+      const inflightStarted = new Promise((resolve) => { markCalled = resolve; });
+      holdNext = true;
+      const inflight = fiveClient.step(otherRoomId, inflightJob, 0, 0);
+      let timeout, removedVersion;
+      try {
+        await Promise.race([inflightStarted, new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('mock provider not reached')), 20000); })]);
+        removedVersion = (await db.query('DELETE FROM test_memory_toggle_versions WHERE character_id=$1 RETURNING revision::text AS revision', [ids[0]])).rows[0].revision;
+        assert.equal((await http('PATCH', { memoryEnabled: false }, auth, `${origin}/api/characters/${ids[0]}`)).status, 200);
+        assert.equal((await http('PATCH', { memoryEnabled: true }, auth, `${origin}/api/characters/${ids[0]}`)).status, 200);
+        heldResponse(); heldResponse = undefined;
+        assert.equal((await inflight).result.kind, 'uncertain');
+        assert.equal(providerCalls, beforeInflight + 1);
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [inflightJob])).rows[0].n, 0);
+        assert.equal((await fiveClient.resolve(otherRoomId, inflightJob, 0, 'retry', 1)).changed, true);
+        assert.equal((await fiveClient.step(otherRoomId, inflightJob, 0, 1)).result.kind, 'uncertain');
+        assert.equal(providerCalls, beforeInflight + 1, 'retry remains quarantined while revision is missing');
+        assert.equal((await fiveClient.resolve(otherRoomId, inflightJob, 0, 'skip', 2)).changed, true);
+        assert.equal((await fiveClient.finalize(otherRoomId, inflightJob)).result.kind, 'finalized');
+      } finally {
+        clearTimeout(timeout);
+        if (heldResponse) { heldResponse(); heldResponse = undefined; }
+        replyOverrideCall = null;
+        if (removedVersion) await db.query('INSERT INTO test_memory_toggle_versions(character_id,revision) VALUES($1,$2)', [ids[0], removedVersion]);
+      }
     }
     const beforeNoMention = providerCalls;
     // A message without a mention is saved without starting any talent.
