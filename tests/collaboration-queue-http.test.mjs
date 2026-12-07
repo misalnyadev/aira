@@ -406,6 +406,9 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1", [roomId])).rows[0].n, 1);
     // Different synthetic personal memories let us verify each talent's toggle
     // through the real prompt sent to the local mock provider.
+    // Team notes are separate from personal memory and must not reach the
+    // queued prompt regardless of either participant's memory toggle.
+    await db.query("UPDATE characters SET team_role='TEAM_ROLE_SENTINEL', shared_team_memory='TEAM_NOTE_SENTINEL' WHERE id=ANY($1::uuid[])", [ids]);
     const memorySourceId = randomUUID();
     await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','sumber ingatan dummy')", [memorySourceId, otherRoomId]);
     for (const [index, characterId] of ids.entries()) {
@@ -442,6 +445,12 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.match(firstPrompt, /BOOK_ENABLED_SENTINEL/);
     assert.doesNotMatch(firstPrompt, /MEMORY_DISABLED_SENTINEL|BOOK_DISABLED_SENTINEL/);
     assert.doesNotMatch(secondPrompt, /MEMORY_DISABLED_SENTINEL|BOOK_DISABLED_SENTINEL|MEMORY_ENABLED_SENTINEL|BOOK_ENABLED_SENTINEL/);
+    assert.doesNotMatch(firstPrompt, /TEAM_ROLE_SENTINEL|TEAM_NOTE_SENTINEL|MEMORI UTAMA TIM 1/);
+    assert.doesNotMatch(secondPrompt, /TEAM_ROLE_SENTINEL|TEAM_NOTE_SENTINEL|MEMORI UTAMA TIM 1/);
+    assert.match(firstPrompt, /Sherly/); assert.match(firstPrompt, /Arka/);
+    assert.match(secondPrompt, /Sherly/); assert.match(secondPrompt, /Arka/);
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM characters WHERE id=ANY($1::uuid[]) AND shared_team_memory='TEAM_NOTE_SENTINEL'", [ids])).rows[0].n, 2);
+    await db.query("UPDATE characters SET team_role='',shared_team_memory='' WHERE id=ANY($1::uuid[])", [ids]);
     await db.query('DELETE FROM brainstorm_messages WHERE id=$1', [memorySourceId]);
     await db.query("UPDATE characters SET memory_summary='' WHERE id=ANY($1::uuid[])", [ids]);
     const done = await http('GET', null, auth, `${base}?jobId=${jobId}`);
