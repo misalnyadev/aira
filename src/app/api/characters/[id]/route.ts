@@ -1,4 +1,5 @@
 import { localQueueApiEnabled } from "@/lib/collaborationQueue/localGate";
+import { localFencedDeleteRoute } from "@/lib/collaborationQueue/localFencedDeleteRoute";
 import { NextResponse } from "next/server";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
@@ -435,7 +436,10 @@ export async function PATCH(req: Request, context: { params: Promise<{ id: strin
 }
 
 export async function DELETE(_req: Request, context: { params: Promise<{ id: string }> }) {
-  if (localQueueApiEnabled(process.env)) return NextResponse.json({ error: "Aksi lama dinonaktifkan selama uji antrean lokal." }, { status: 409 });
+  if (localQueueApiEnabled(process.env)) {
+    const { id } = await context.params;
+    return localFencedDeleteRoute(_req, id, "character");
+  }
   await ensureDb();
 
   const user = await requireUser();

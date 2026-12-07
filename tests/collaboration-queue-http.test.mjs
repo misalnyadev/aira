@@ -241,6 +241,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       const response = await fetch(target, { method: 'DELETE', headers: { ...(cookie ? { cookie } : {}), ...(requestOrigin ? { origin: requestOrigin } : {}), ...(expected ? { 'x-local-expected-user-id': expected } : {}) }, signal: AbortSignal.timeout(30000) });
       return { status: response.status, json: await response.json() };
     };
+    if (!routeTest) {
+      assert.equal((await routeDelete(`${origin}/api/characters/${ids[0]}`)).status, 409, 'missing route flag keeps the original local fence');
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM characters WHERE id=$1', [ids[0]])).rows[0].n, 1);
+    }
     if (routeTest) {
       const idleRoom = randomUUID(), idleMessage = randomUUID();
       await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [idleRoom, userId]);
@@ -258,6 +262,26 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_rooms WHERE id=$1', [idleRoom])).rows[0].n, 0);
     }
 
+    const deleteRouteCharacter = randomUUID();
+    if (routeTest) {
+      await db.query("INSERT INTO characters(id,user_id,name) VALUES($1,$2,'Route deletion dummy')", [deleteRouteCharacter, userId]);
+      for (const room of [roomId, otherRoomId]) await db.query('INSERT INTO brainstorm_room_members(id,room_id,character_id) VALUES($1,$2,$3)', [randomUUID(), room, deleteRouteCharacter]);
+      const characterRoute = `${origin}/api/characters/${deleteRouteCharacter}`;
+      assert.equal((await routeDelete(characterRoute, auth, userId, 'http://evil.example')).status, 403);
+      assert.equal((await routeDelete(characterRoute, null)).status, 404);
+      assert.equal((await routeDelete(characterRoute, auth, null)).status, 409);
+      assert.equal((await routeDelete(characterRoute, auth, otherUserId)).status, 409);
+      assert.equal((await routeDelete(characterRoute, `aisherly_session=${otherToken}`, otherUserId)).status, 404);
+      // Owner membership change in progress must block deletion, even when all
+      // currently visible rooms are idle.
+      await db.query('BEGIN');
+      try {
+        await db.query('SELECT pg_advisory_xact_lock(1095320138, hashtext($1))', [userId]);
+        assert.equal((await routeDelete(characterRoute)).status, 409);
+      } finally { await db.query('ROLLBACK'); }
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_room_members WHERE character_id=$1', [deleteRouteCharacter])).rows[0].n, 2);
+    }
+
     // Simulated fenced legacy operation blocks a new queued message at the API.
     const gateId = randomUUID(), secret = randomUUID();
     const mutationUrl = `${origin}/api/brainstorm/${roomId}/idle-mutations`;
@@ -266,6 +290,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     if (routeTest) {
       assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}/messages`)).status, 409);
       assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}`)).status, 409);
+      assert.equal((await routeDelete(`${origin}/api/characters/${deleteRouteCharacter}`)).status, 409);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_room_members WHERE character_id=$1', [deleteRouteCharacter])).rows[0].n, 2);
     }
     assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all bentrok' })).status, 409);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1', [roomId])).rows[0].n, 0);
@@ -302,6 +328,11 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(JSON.stringify(receipt.json).includes(secret), false);
     assert.equal((await http('POST', { gateId, confirmProviderMayStillRun: true }, auth, gateUrl)).status, 409);
     assert.equal((await http('GET', null, auth, gateUrl)).json.gate, null);
+    if (routeTest) {
+      assert.deepEqual(await routeDelete(`${origin}/api/characters/${deleteRouteCharacter}`), { status: 200, json: { ok: true } });
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM characters WHERE id=$1', [deleteRouteCharacter])).rows[0].n, 0);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_room_members WHERE character_id=$1', [deleteRouteCharacter])).rows[0].n, 0);
+    }
     assert.equal(providerCalls, 0);
 
     // Real local HTTP and PostgreSQL behind a React/jsdom panel (not a real browser).
@@ -429,6 +460,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     if (routeTest) {
       assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}/messages`)).status, 409);
       assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}`)).status, 409);
+      assert.equal((await routeDelete(`${origin}/api/characters/${ids[0]}`)).status, 409);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM characters WHERE id=$1', [ids[0]])).rows[0].n, 1);
     }
     // Local opt-in disables the old writer and destructive history actions,
     // so they cannot overlap a queued job while integration is unfinished.
