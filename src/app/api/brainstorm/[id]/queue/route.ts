@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { asc, eq, sql } from "drizzle-orm";
+import { asc, eq, getTableColumns, sql } from "drizzle-orm";
 import { db, pool } from "@/db";
 import { brainstormRoomMembers, brainstormRooms, characters } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
@@ -9,6 +9,7 @@ import { buildTeamMemoryContext } from "@/lib/teamMemory";
 import { readImageAsBase64 } from "@/lib/uploads";
 import { createQueue, findQueueReplay, findActiveQueue, readQueueStatus, resolveUncertainTurn, finalizeQueueContinuity, type QueueClient } from "@/lib/collaborationQueue/store";
 import { processQueuedTurn } from "@/lib/collaborationQueue/worker";
+import { readLocalGuardedMemory } from "@/lib/collaborationQueue/localMemorySnapshot";
 import { localQueueApiEnabled, localQueueSameOrigin } from "@/lib/collaborationQueue/localGate";
 
 export const dynamic = "force-dynamic";
@@ -35,7 +36,7 @@ async function loadRoom(userId: string, roomId: string) {
   const mode: "scene" | "brainstorm" = room.mode;
   if (revisionExperimentEnabled()) {
     // Character data and revision must come from the same SQL snapshot.
-    const rows = await db.select({ character: characters,
+    const rows = await db.select({ character: { ...getTableColumns(characters), memorySummary: sql<string>`''::text` },
       revision: sql<string | null>`CASE WHEN EXISTS (SELECT 1 FROM pg_trigger t
         WHERE t.tgrelid='characters'::regclass AND t.tgname='test_memory_toggle_revision'
           AND t.tgenabled IN ('O','A') AND t.tgfoid='test_record_memory_toggle()'::regprocedure)
@@ -140,7 +141,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
               AND t.tgenabled IN ('O','A') AND t.tgfoid='test_record_memory_toggle()'::regprocedure)`, [characterId, ownerId, revision]);
         return result.rows.length === 1;
       }) : undefined;
-    const result = await processQueuedTurn(id, user.id, { withClient, loadRoom, loadImage: readImageAsBase64, memoryRevisionGuard,
+    const guardedMemoryReader = revisionExperimentEnabled()
+      ? (input: Parameters<typeof readLocalGuardedMemory>[1]) => withClient((client) => readLocalGuardedMemory(client, input))
+      : undefined;
+    const result = await processQueuedTurn(id, user.id, { withClient, loadRoom, loadImage: readImageAsBase64, memoryRevisionGuard, guardedMemoryReader,
       turnDeps: { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext, generateBubbles } },
       { ordinal: body.ordinal, uncertaintyVersion: body.uncertaintyVersion });
     return NextResponse.json({ result });

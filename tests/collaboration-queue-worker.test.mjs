@@ -525,3 +525,26 @@ test('opted-in revision guard fails closed for missing snapshot or database erro
     } finally { await db.close(); }
   }
 });
+
+test('guarded memory read denial or error pauses before generator without leaking details', async () => {
+  for (const mode of ['denied', 'error']) {
+    const { db, id, userId, deps, calls } = await setup();
+    try {
+      await db.exec('CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid,memory_enabled boolean NOT NULL)');
+      const loadRoom = deps.loadRoom;
+      deps.loadRoom = async (...args) => {
+        const room = await loadRoom(...args), characterId = room.members[0].id;
+        await db.query('INSERT INTO characters VALUES($1,$2,true)', [characterId, userId]);
+        return { ...room, members: room.members.map((member, index) => index === 0 ? { ...member, memoryEnabled: true } : member), memoryRevisions: { [characterId]: '0' } };
+      };
+      deps.memoryRevisionGuard = async () => true;
+      deps.guardedMemoryReader = async () => { if (mode === 'error') throw new Error('private detail'); return null; };
+      let builds = 0;
+      deps.turnDeps.buildMemoryExtrasForTurn = async () => { builds++; return {}; };
+      const result = await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 });
+      assert.equal(result.kind, 'uncertain');
+      assert.doesNotMatch(JSON.stringify(result), /private/);
+      assert.equal(calls.length, 0); assert.equal(builds, 0);
+    } finally { await db.close(); }
+  }
+});

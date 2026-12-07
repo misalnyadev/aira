@@ -26,6 +26,8 @@ type Dependencies = {
   loadImage(imageUrl: string, userId: string): Promise<TurnInput["image"]>;
   /** Optional isolated-local prototype; never supplied by live chat. */
   memoryRevisionGuard?: (userId: string, characterId: string, revision: string) => Promise<boolean>;
+  /** Local-only guarded memory loader; null means authorization/revision denied. */
+  guardedMemoryReader?: (input: { userId: string; characterId: string; excludeRoomId: string; revision: string }) => Promise<{ memorySummary: string; continuityMemoryBlock: string } | null>;
   turnDeps: TurnDeps;
 };
 
@@ -95,8 +97,18 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
       setStage: (next) => { stage.current = next; } }, {
         ...deps.turnDeps,
         buildMemoryExtrasForTurn: async (args) => {
-          if (!await memoryStillEnabled()) return undefined;
-          return deps.turnDeps.buildMemoryExtrasForTurn(args);
+          if (!await memoryStillEnabled()) {
+            if (deps.guardedMemoryReader) throw new ProviderPreflightError(false);
+            return undefined;
+          }
+          if (!deps.guardedMemoryReader) return deps.turnDeps.buildMemoryExtrasForTurn(args);
+          const revision = room.memoryRevisions?.[character.id];
+          if (!deps.memoryRevisionGuard || typeof revision !== "string") throw new ProviderPreflightError(false);
+          let snapshot;
+          try { snapshot = await deps.guardedMemoryReader({ userId, characterId: character.id, excludeRoomId: context.roomId, revision }); }
+          catch { throw new ProviderPreflightError(false); }
+          if (!snapshot) throw new ProviderPreflightError(false);
+          return deps.turnDeps.buildMemoryExtrasForTurn({ ...args, personalMemorySnapshot: snapshot });
         },
         generateBubbles: async (input) => {
           // Preflight each identity attempt; this is not atomic with the provider call.
@@ -115,6 +127,10 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
       });
   } catch (error) {
     if (error instanceof StaleClaimError || (error instanceof ProviderPreflightError && error.claimLost)) return { kind: "stale" as const, ordinal: claim.ordinal };
+    if (error instanceof ProviderPreflightError) {
+      const saved = await deps.withClient((client) => markTurnUncertain(client, key));
+      return { kind: saved ? "uncertain" as const : "stale" as const, ordinal: claim.ordinal };
+    }
     const category = stage.current === "generation" ? safeFailureCategory(error) : "unknown";
     // A timeout, connection/server failure, empty response or unknown error
     // cannot establish whether the paid call produced a result. Pause instead
