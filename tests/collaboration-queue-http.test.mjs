@@ -754,15 +754,17 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.doesNotMatch(JSON.stringify(providerBodies[beforeRevision + 1].messages), /SYNTHETIC_REVISION_OLD/);
       assert.equal((await fiveClient.finalize(otherRoomId, revisionJob)).result.kind, 'finalized');
       await db.query("UPDATE characters SET memory_summary='' WHERE id=$1", [ids[0]]);
-      const invalidJob = randomUUID(), beforeInvalid = providerCalls;
-      assert.equal((await http('POST', { action: 'create', jobId: invalidJob, content: '@Sherly uji trigger mati' }, auth, fiveBase)).status, 200);
-      await db.query('ALTER TABLE characters DISABLE TRIGGER test_memory_toggle_revision');
-      try {
-        assert.equal((await fiveClient.step(otherRoomId, invalidJob, 0, 0)).result.kind, 'uncertain');
-        assert.equal(providerCalls, beforeInvalid);
-      } finally { await db.query('ALTER TABLE characters ENABLE TRIGGER test_memory_toggle_revision'); }
-      assert.equal((await fiveClient.resolve(otherRoomId, invalidJob, 0, 'skip', 1)).changed, true);
-      assert.equal((await fiveClient.finalize(otherRoomId, invalidJob)).result.kind, 'finalized');
+      for (const mode of ['DISABLE', 'ENABLE']) {
+        const invalidJob = randomUUID(), beforeInvalid = providerCalls;
+        assert.equal((await http('POST', { action: 'create', jobId: invalidJob, content: '@Sherly uji trigger' }, auth, fiveBase)).status, 200);
+        await db.query(`ALTER TABLE characters ${mode} TRIGGER test_memory_toggle_revision`);
+        try {
+          assert.equal((await fiveClient.step(otherRoomId, invalidJob, 0, 0)).result.kind, 'uncertain');
+          assert.equal(providerCalls, beforeInvalid);
+        } finally { await db.query('ALTER TABLE characters ENABLE ALWAYS TRIGGER test_memory_toggle_revision'); }
+        assert.equal((await fiveClient.resolve(otherRoomId, invalidJob, 0, 'skip', 1)).changed, true);
+        assert.equal((await fiveClient.finalize(otherRoomId, invalidJob)).result.kind, 'finalized');
+      }
     }
     const beforeNoMention = providerCalls;
     // A message without a mention is saved without starting any talent.

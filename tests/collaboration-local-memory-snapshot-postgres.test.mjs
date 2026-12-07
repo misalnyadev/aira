@@ -46,7 +46,7 @@ test('guarded local memory reader preserves formatting and rejects stale snapsho
     assert.equal(await readLocalGuardedMemory(db, { ...input, revision: '1' }), null);
     await db.query('ALTER TABLE characters DISABLE TRIGGER test_memory_toggle_revision');
     assert.equal(await readLocalGuardedMemory(db, input), null, 'disabled trigger must fail closed');
-    await db.query('ALTER TABLE characters ENABLE TRIGGER test_memory_toggle_revision');
+    await db.query('ALTER TABLE characters ENABLE ALWAYS TRIGGER test_memory_toggle_revision');
     await db.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [characterId]);
     assert.equal(await readLocalGuardedMemory(db, input), null);
     await db.query("UPDATE characters SET memory_enabled=true,memory_summary='BOOK_NEW' WHERE id=$1", [characterId]);
@@ -74,4 +74,44 @@ Gunakan riwayat ini sebagai kesinambungan karakter, bukan sebagai adegan yang se
 - Reka Adegan berstatus bagian cerita utama boleh dianggap terjadi dalam kesinambungan cerita.
 - Sebut waktu atau ringkasan secara alami bila relevan; jangan membacakan daftar ini tanpa diminta.
 === AKHIR MEMORI LINTAS MODE ===`);
+});
+
+test('local always trigger tracks replica-mode toggle, while altered trigger remains a tampering risk', { skip: !url, timeout: 20000 }, async () => {
+  const pool = new pg.Pool({ connectionString: url, max: 1 });
+  const schema = `queue_test_${randomUUID().replaceAll('-', '')}`;
+  const db = await pool.connect();
+  try {
+    await db.query(`CREATE SCHEMA "${schema}"`);
+    await db.query(`SET search_path TO "${schema}", pg_catalog`);
+    await db.query(`CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid NOT NULL,memory_enabled boolean NOT NULL,memory_summary text NOT NULL);
+      CREATE TABLE character_continuity_memories(id uuid PRIMARY KEY,user_id uuid NOT NULL,character_id uuid NOT NULL,source_room_id uuid NOT NULL,
+        source_mode text NOT NULL,continuity_status text NOT NULL,title text NOT NULL,summary text NOT NULL,occurred_at timestamptz NOT NULL);`);
+    await db.query(await readFile(new URL('./fixtures/memory-toggle-version.sql', import.meta.url), 'utf8'));
+    const userId = randomUUID(), characterId = randomUUID(), excludeRoomId = randomUUID();
+    await db.query("INSERT INTO characters VALUES($1,$2,true,'DUMMY')", [characterId, userId]);
+    const read = (revision) => readLocalGuardedMemory(db, { userId, characterId, excludeRoomId, revision });
+    assert.ok(await read('0'));
+    // Test superuser can set replica mode; ordinary application users may not.
+    await db.query("SET session_replication_role = 'replica'");
+    await db.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [characterId]);
+    await db.query('UPDATE characters SET memory_enabled=true WHERE id=$1', [characterId]);
+    await db.query("SET session_replication_role = 'origin'");
+    assert.equal(await read('0'), null);
+    assert.ok(await read('2'));
+    // An origin-only trigger is now refused, even before replica writes.
+    await db.query('ALTER TABLE characters ENABLE TRIGGER test_memory_toggle_revision');
+    assert.equal(await read('2'), null);
+    // A privileged actor can still downgrade, write, then restore the trigger;
+    // its current catalog state alone cannot attest to past integrity.
+    await db.query("SET session_replication_role = 'replica'");
+    await db.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [characterId]);
+    await db.query('UPDATE characters SET memory_enabled=true WHERE id=$1', [characterId]);
+    await db.query("SET session_replication_role = 'origin'");
+    await db.query('ALTER TABLE characters ENABLE ALWAYS TRIGGER test_memory_toggle_revision');
+    assert.ok(await read('2'), 'restoring the trigger cannot reveal a bypass that already happened');
+  } finally {
+    await db.query("SET session_replication_role = 'origin'").catch(() => {});
+    await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    db.release(); await pool.end();
+  }
 });

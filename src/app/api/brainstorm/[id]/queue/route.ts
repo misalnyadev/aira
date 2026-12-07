@@ -39,7 +39,7 @@ async function loadRoom(userId: string, roomId: string) {
     const rows = await db.select({ character: { ...getTableColumns(characters), memorySummary: sql<string>`''::text` },
       revision: sql<string | null>`CASE WHEN EXISTS (SELECT 1 FROM pg_trigger t
         WHERE t.tgrelid='characters'::regclass AND t.tgname='test_memory_toggle_revision'
-          AND t.tgenabled IN ('O','A') AND t.tgfoid='test_record_memory_toggle()'::regprocedure)
+          AND t.tgenabled='A' AND t.tgfoid='test_record_memory_toggle()'::regprocedure)
         THEN coalesce((select revision from test_memory_toggle_versions where character_id=${characters.id}),0)::text ELSE NULL END` })
       .from(brainstormRoomMembers).innerJoin(characters, eq(characters.id, brainstormRoomMembers.characterId))
       .where(eq(brainstormRoomMembers.roomId, roomId)).orderBy(asc(brainstormRoomMembers.createdAt));
@@ -138,7 +138,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         const result = await client.query(`SELECT 1 FROM characters c LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id
           WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true AND coalesce(v.revision,0)::text=$3
             AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid='characters'::regclass AND t.tgname='test_memory_toggle_revision'
-              AND t.tgenabled IN ('O','A') AND t.tgfoid='test_record_memory_toggle()'::regprocedure)`, [characterId, ownerId, revision]);
+              AND t.tgenabled='A' AND t.tgfoid='test_record_memory_toggle()'::regprocedure)`, [characterId, ownerId, revision]);
         return result.rows.length === 1;
       }) : undefined;
     const guardedMemoryReader = revisionExperimentEnabled()
