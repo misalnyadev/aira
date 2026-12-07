@@ -19,3 +19,8 @@ export function localQueueSameOrigin(requestUrl: string, origin: string | null, 
     return parsedOrigin.origin === origin && parsedOrigin.origin === new URL(`${protocol}//${host}`).origin;
   } catch { return false; }
 }
+
+/** Additional opt-in for invoking fenced prototypes through existing DELETE routes. */
+export function localQueueDeleteRouteExperimentEnabled(env: NodeJS.ProcessEnv): boolean {
+  return localQueueApiEnabled(env) && env.COLLABORATION_QUEUE_DELETE_ROUTE_TEST === "1";
+}

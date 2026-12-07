@@ -1,4 +1,5 @@
 import { localQueueApiEnabled } from "@/lib/collaborationQueue/localGate";
+import { localFencedDeleteRoute } from "@/lib/collaborationQueue/localFencedDeleteRoute";
 import { NextResponse } from "next/server";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
@@ -75,7 +76,10 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
 export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
   // Only the disposable local queue test mode blocks the legacy writer.
   // Production and ordinary development never enter this branch.
-  if (localQueueApiEnabled(process.env)) return NextResponse.json({ error: "Aksi lama dinonaktifkan selama uji antrean lokal." }, { status: 409 });
+  if (localQueueApiEnabled(process.env)) {
+    const { id } = await ctx.params;
+    return localFencedDeleteRoute(req, id, "history");
+  }
   await ensureDb();
   const user = await requireUser();
   if (!user) return NextResponse.json({ error: "Kamu belum masuk." }, { status: 401 });
