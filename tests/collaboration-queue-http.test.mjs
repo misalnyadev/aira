@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import pg from 'pg';
 import { localQueueClient } from '../src/lib/collaborationQueue/localClient.ts';
 import { runLocalQueue } from '../src/lib/collaborationQueue/localRunner.ts';
+import { recoverLocalMissingMemoryRevision } from '../src/lib/collaborationQueue/localMemoryRevisionRecovery.ts';
 
 // This destructive fixture is ONLY for a freshly created, isolated local DB.
 const enabled = process.env.COLLABORATION_QUEUE_HTTP_TEST === '1';
@@ -776,10 +777,13 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
         assert.equal((await fiveClient.step(otherRoomId, missingJob, 0, 0)).result.kind, 'uncertain');
         assert.equal(providerCalls, beforeMissing);
       } finally {
-        // Fixture cleanup only; restoring an old revision is NOT a safe repair.
-        await db.query('INSERT INTO test_memory_toggle_versions(character_id,revision) VALUES($1,$2)', [ids[0], oldVersion]);
+        // Direct fixture-only recovery: no HTTP endpoint is exposed.
+        const recovered = await recoverLocalMissingMemoryRevision(db, { userId, characterId: ids[0] });
+        assert.ok(recovered && recovered !== oldVersion);
       }
-      assert.equal((await fiveClient.resolve(otherRoomId, missingJob, 0, 'skip', 1)).changed, true);
+      assert.equal((await fiveClient.resolve(otherRoomId, missingJob, 0, 'retry', 1)).changed, true);
+      assert.equal((await fiveClient.step(otherRoomId, missingJob, 0, 1)).result.kind, 'succeeded');
+      assert.equal(providerCalls, beforeMissing + 1);
       assert.equal((await fiveClient.finalize(otherRoomId, missingJob)).result.kind, 'finalized');
 
       // Also remove the revision while an earlier request is already in flight.
@@ -809,7 +813,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
         clearTimeout(timeout);
         if (heldResponse) { heldResponse(); heldResponse = undefined; }
         replyOverrideCall = null;
-        if (removedVersion) await db.query('INSERT INTO test_memory_toggle_versions(character_id,revision) VALUES($1,$2)', [ids[0], removedVersion]);
+        if (removedVersion) {
+          const recovered = await recoverLocalMissingMemoryRevision(db, { userId, characterId: ids[0] });
+          assert.ok(recovered && recovered !== removedVersion);
+        }
       }
     }
     const beforeNoMention = providerCalls;
@@ -1295,7 +1302,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query('DELETE FROM characters WHERE id=ANY($1::uuid[])', [[...ids, ...extraIds, uiCharacterId]]);
       await db.query('DELETE FROM api_providers WHERE id=$1', [providerId]);
       await db.query('DELETE FROM users WHERE id=$1 OR id=$2', [userId, otherUserId]);
-      if (revisionSchemaCreated) await db.query('DROP TRIGGER test_memory_toggle_revision ON characters; DROP TRIGGER test_memory_toggle_initialize ON characters; DROP FUNCTION test_record_memory_toggle(); DROP FUNCTION test_initialize_memory_toggle(); DROP TABLE test_memory_toggle_versions');
+      if (revisionSchemaCreated) await db.query('DROP TRIGGER test_memory_toggle_revision ON characters; DROP TRIGGER test_memory_toggle_initialize ON characters; DROP FUNCTION test_record_memory_toggle(); DROP FUNCTION test_initialize_memory_toggle(); DROP TABLE test_memory_toggle_versions; DROP SEQUENCE test_memory_recovery_versions');
       await db.query('DROP TABLE collaboration_legacy_resolutions, collaboration_room_creation_requests, collaboration_turn_messages, collaboration_turns, collaboration_job_participants, collaboration_legacy_bubbles, collaboration_legacy_participants, collaboration_legacy_writers, collaboration_jobs');
     }
     await db.end();
