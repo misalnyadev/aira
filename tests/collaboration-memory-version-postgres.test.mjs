@@ -108,3 +108,50 @@ test('isolated prototype serializes toggle writers and needs fresh read snapshot
     a.release(); b.release(); c.release(); await pool.end();
   }
 });
+
+test('isolated guarded memory read uses one fresh snapshot and owner scope', { skip: !url, timeout: 20000 }, async () => {
+  const pool = new pg.Pool({ connectionString: url, max: 2 });
+  const schema = `queue_test_${randomUUID().replaceAll('-', '')}`;
+  const reader = await pool.connect(), writer = await pool.connect();
+  try {
+    await reader.query(`CREATE SCHEMA "${schema}"`);
+    for (const client of [reader, writer]) await client.query(`SET search_path TO "${schema}", pg_catalog`);
+    await reader.query(`CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid NOT NULL,memory_enabled boolean NOT NULL,memory_summary text NOT NULL);
+      CREATE TABLE test_continuity(id uuid PRIMARY KEY,user_id uuid NOT NULL,character_id uuid NOT NULL,source_room_id uuid NOT NULL,
+        summary text NOT NULL,occurred_at timestamptz NOT NULL);`);
+    await reader.query(await readFile(new URL('./fixtures/memory-toggle-version.sql', import.meta.url), 'utf8'));
+    const guardedRead = await readFile(new URL('./fixtures/memory-toggle-guarded-read.sql', import.meta.url), 'utf8');
+    const owner = randomUUID(), stranger = randomUUID(), character = randomUUID(), otherCharacter = randomUUID(), room = randomUUID(), excludedRoom = randomUUID();
+    await reader.query("INSERT INTO characters VALUES($1,$2,true,'BOOK_DUMMY'),($3,$2,true,'OTHER_BOOK')", [character, owner, otherCharacter]);
+    for (let i = 0; i < 10; i++) {
+      await reader.query(`INSERT INTO test_continuity VALUES($1,$2,$3,$4,$5,now()+$6*interval '1 second')`,
+        [randomUUID(), owner, character, room, `MEMORY_${i}`, i]);
+    }
+    await reader.query(`INSERT INTO test_continuity VALUES($1,$2,$3,$4,'EXCLUDED_ROOM',now()),
+      ($5,$6,$3,$7,'FOREIGN_OWNER',now()),($8,$2,$9,$7,'OTHER_CHARACTER',now())`,
+      [randomUUID(), owner, character, excludedRoom, randomUUID(), stranger, room, randomUUID(), otherCharacter]);
+    const read = (client, user, revision = '0') => client.query(guardedRead, [character, user, revision, excludedRoom]);
+    const allowed = await read(reader, owner);
+    assert.equal(allowed.rows.length, 8);
+    assert.ok(allowed.rows.every((row) => row.memory_summary === 'BOOK_DUMMY'));
+    assert.deepEqual(allowed.rows.map((row) => row.continuity_summary), Array.from({ length: 8 }, (_, i) => `MEMORY_${9 - i}`));
+    assert.equal((await read(reader, stranger)).rows.length, 0);
+    assert.equal((await read(reader, owner, '1')).rows.length, 0);
+    await writer.query('BEGIN');
+    await writer.query('UPDATE characters SET memory_enabled=false WHERE id=$1', [character]);
+    assert.equal((await read(reader, owner)).rows.length, 8, 'uncommitted toggle does not affect the statement snapshot');
+    await writer.query('COMMIT');
+    assert.equal((await read(reader, owner)).rows.length, 0, 'committed off state returns no memory');
+    await writer.query("UPDATE characters SET memory_enabled=true,memory_summary='BOOK_NEW' WHERE id=$1", [character]);
+    assert.equal((await read(reader, owner)).rows.length, 0, 'old revision remains invalid after off-on');
+    const fresh = await read(reader, owner, '2');
+    assert.equal(fresh.rows.length, 8);
+    assert.ok(fresh.rows.every((row) => row.memory_summary === 'BOOK_NEW'));
+    await reader.query('DELETE FROM test_continuity WHERE character_id=$1', [character]);
+    assert.deepEqual((await read(reader, owner, '2')).rows, [{ memory_summary: 'BOOK_NEW', continuity_summary: null }]);
+  } finally {
+    await writer.query('ROLLBACK').catch(() => {});
+    await reader.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    reader.release(); writer.release(); await pool.end();
+  }
+});
