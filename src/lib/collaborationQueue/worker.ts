@@ -14,6 +14,8 @@ type RoomSettings = {
   sceneCanonical: boolean;
   profile: TurnInput["profile"];
   autoFallback: boolean;
+  /** Optional isolated prototype: revisions captured in the same snapshot as members. */
+  memoryRevisions?: Record<string, string>;
 };
 type Dependencies = {
   /** Acquire a dedicated client, await fn and release it, including on failure. */
@@ -22,6 +24,8 @@ type Dependencies = {
   loadRoom(userId: string, roomId: string): Promise<RoomSettings | null>;
   /** Must enforce media ownership and return null if the source image is inaccessible. */
   loadImage(imageUrl: string, userId: string): Promise<TurnInput["image"]>;
+  /** Optional test-only prototype; the real local route does not supply this. */
+  memoryRevisionGuard?: (userId: string, characterId: string, revision: string) => Promise<boolean>;
   turnDeps: TurnDeps;
 };
 
@@ -69,7 +73,14 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
   // The room is a snapshot. If memory was enabled there, recheck before
   // reading personal memory and before every generator/provider request.
   // A check is not atomic with the subsequent read or network send.
-  const memoryStillEnabled = () => deps.withClient((client) => isCharacterMemoryEnabled(client, userId, character.id));
+  const memoryStillEnabled = async () => {
+    if (!await deps.withClient((client) => isCharacterMemoryEnabled(client, userId, character.id))) return false;
+    if (!deps.memoryRevisionGuard) return true;
+    const revision = room.memoryRevisions?.[character.id];
+    // An opted-in but incomplete snapshot must not fall back to a boolean check.
+    if (revision === undefined) return false;
+    return deps.memoryRevisionGuard(userId, character.id, revision);
+  };
   const preflight = async () => {
     if (!await deps.withClient((client) => isClaimActive(client, key))) return false;
     if (character.memoryEnabled && !await memoryStillEnabled()) throw new ProviderPreflightError(false);

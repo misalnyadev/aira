@@ -501,3 +501,27 @@ test('off then on between checks is indistinguishable from unchanged toggle', as
     assert.equal(calls[0].memoryExtras.memorySummary, 'synthetic old memory');
   } finally { await db.close(); }
 });
+
+test('opted-in revision guard fails closed for missing snapshot or database error', async () => {
+  for (const mode of ['missing', 'error']) {
+    const { db, id, userId, deps, calls } = await setup();
+    try {
+      await db.exec('CREATE TABLE characters(id uuid PRIMARY KEY,user_id uuid,memory_enabled boolean NOT NULL)');
+      const loadRoom = deps.loadRoom;
+      let checks = 0, memoryReads = 0;
+      deps.loadRoom = async (...args) => {
+        const room = await loadRoom(...args);
+        const characterId = room.members[0].id;
+        await db.query('INSERT INTO characters VALUES($1,$2,true)', [characterId, userId]);
+        return { ...room, members: room.members.map((member, index) => index === 0 ? { ...member, memoryEnabled: true } : member),
+          memoryRevisions: mode === 'missing' ? {} : { [characterId]: '0' } };
+      };
+      deps.memoryRevisionGuard = async () => { checks++; throw new Error('private DB detail'); };
+      deps.turnDeps.buildMemoryExtrasForTurn = async () => { memoryReads++; return { memorySummary: 'dummy' }; };
+      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'uncertain', mode);
+      assert.equal(memoryReads, 0);
+      assert.equal(calls.length, 0);
+      assert.equal(checks, mode === 'missing' ? 0 : 2);
+    } finally { await db.close(); }
+  }
+});

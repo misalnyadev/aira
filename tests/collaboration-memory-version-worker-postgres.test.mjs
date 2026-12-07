@@ -35,7 +35,7 @@ test('isolated revision harness blocks old identity correction after toggle off-
       try { await client.query(`SET search_path TO "${schema}", pg_catalog`); return await fn(client); }
       finally { client.release(); }
     };
-    let snapshotVersion, calls = 0, notifyFirst;
+    let calls = 0, notifyFirst;
     const firstCalled = new Promise((resolve) => { notifyFirst = resolve; });
     const firstHeld = new Promise((resolve) => { releaseFirst = resolve; });
     const prompts = [];
@@ -46,21 +46,22 @@ test('isolated revision harness blocks old identity correction after toggle off-
           FROM characters c LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id WHERE c.user_id=$1 ORDER BY c.name`, [userId]));
         const members = rows.rows.map((c) => ({ id: c.id, name: c.name, memoryEnabled: c.memory_enabled, memorySummary: c.memory_summary,
           gender: '', personality: '', shortBio: '', providerId: null }));
-        snapshotVersion = rows.rows.find((c) => c.id === characterId).revision;
-        return { members, mode: 'scene', sceneCanonical: false, profile: null, autoFallback: false };
+        const memoryRevisions = Object.fromEntries(rows.rows.map((c) => [c.id, c.revision]));
+        return { members, memoryRevisions, mode: 'scene', sceneCanonical: false, profile: null, autoFallback: false };
       },
       loadImage: async () => null,
+      memoryRevisionGuard: async (owner, character, revision) => {
+        const result = await withClient((client) => client.query(`SELECT 1 FROM characters c LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id
+          WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true AND coalesce(v.revision,0)::text=$3`, [character, owner, revision]));
+        return result.rows.length === 1;
+      },
       turnDeps: {
         pickProviderCandidates: async () => [{ id: 'dummy' }],
         buildMemoryExtrasForTurn: async ({ character }) => ({ memorySummary: character.memorySummary }),
         buildTeamMemoryContext: async () => '',
-        // Harness only: inject candidate revision check before dummy dispatch.
-        // The application worker does NOT yet implement this check.
+        // Dummy dispatch invokes the worker's opt-in provider preflight.
         generateBubbles: async (args) => {
           if (!await args.beforeProviderRequest()) throw new ProviderPreflightError(true);
-          const valid = await withClient((client) => client.query(`SELECT 1 FROM characters c LEFT JOIN test_memory_toggle_versions v ON v.character_id=c.id
-            WHERE c.id=$1 AND c.user_id=$2 AND c.memory_enabled=true AND coalesce(v.revision,0)::text=$3`, [characterId, userId, snapshotVersion]));
-          if (!valid.rows.length) throw new ProviderPreflightError(false);
           calls++; prompts.push(args.memoryExtras.memorySummary);
           if (calls === 1) { notifyFirst(); await firstHeld; return { bubbles: ['[Arka]: wrong'], fallbackUsed: false, keyRotated: false }; }
           return { bubbles: ['[Sherly]: fresh'], fallbackUsed: false, keyRotated: false };
