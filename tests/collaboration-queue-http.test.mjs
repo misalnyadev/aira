@@ -662,8 +662,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await fiveClient.status(otherRoomId, fiveJob)).continuityFinalized, false);
     assert.equal((await fiveClient.finalize(otherRoomId, fiveJob)).result.kind, 'finalized');
 
-    // Characterize a real settings API update after loadRoom has taken its
-    // snapshot, while the worker is blocked on provider selection.
+    // Disable memory after loadRoom takes a snapshot while provider selection
+    // is blocked: the old attempt stops; an explicit retry uses the new setting.
     const toggleJob = randomUUID(), beforeToggle = providerCalls;
     await db.query("UPDATE characters SET memory_enabled=true,memory_summary='SYNTHETIC_TOGGLE_RACE_MARKER' WHERE id=$1", [ids[0]]);
     assert.equal((await http('POST', { action: 'create', jobId: toggleJob, content: '@Sherly uji toggle' }, auth, fiveBase)).status, 200);
@@ -685,16 +685,19 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal(toggleResponse.status, 200);
       assert.equal((await db.query('SELECT memory_enabled FROM characters WHERE id=$1', [ids[0]])).rows[0].memory_enabled, false);
     } finally { await db.query('COMMIT'); }
-    assert.equal((await toggleWorker).result.kind, 'succeeded');
+    assert.equal((await toggleWorker).result.kind, 'uncertain');
+    assert.equal(providerCalls, beforeToggle);
+    assert.equal((await fiveClient.resolve(otherRoomId, toggleJob, 0, 'retry', 1)).changed, true);
+    assert.equal((await fiveClient.step(otherRoomId, toggleJob, 0, 1)).result.kind, 'succeeded');
     assert.equal(providerCalls, beforeToggle + 1);
-    assert.match(JSON.stringify(providerBodies[beforeToggle].messages), /SYNTHETIC_TOGGLE_RACE_MARKER/);
+    assert.doesNotMatch(JSON.stringify(providerBodies[beforeToggle].messages), /SYNTHETIC_TOGGLE_RACE_MARKER/);
     assert.equal((await fiveClient.finalize(otherRoomId, toggleJob)).result.kind, 'finalized');
     assert.equal((await db.query(`SELECT count(*)::int AS n FROM character_continuity_memories m
       JOIN collaboration_jobs j ON j.user_message_id=m.source_message_id WHERE j.id=$1 AND m.character_id=$2`, [toggleJob, ids[0]])).rows[0].n, 0);
     await db.query("UPDATE characters SET memory_enabled=true,memory_summary='' WHERE id=$1", [ids[0]]);
 
-    // A response that needs identity correction causes a second request after
-    // the toggle is disabled; both calls currently reuse the original prompt.
+    // If memory is switched off while a response is held, do not send the
+    // subsequent identity correction with the old prompt.
     const correctionToggleJob = randomUUID(), beforeCorrectionToggle = providerCalls;
     await db.query("UPDATE characters SET memory_summary='SYNTHETIC_CORRECTION_TOGGLE_MARKER' WHERE id=$1", [ids[0]]);
     assert.equal((await http('POST', { action: 'create', jobId: correctionToggleJob, content: '@Sherly uji toggle koreksi' }, auth, fiveBase)).status, 200);
@@ -708,11 +711,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('PATCH', { memoryEnabled: false }, auth, `${origin}/api/characters/${ids[0]}`)).status, 200);
     assert.equal((await db.query('SELECT memory_enabled FROM characters WHERE id=$1', [ids[0]])).rows[0].memory_enabled, false);
     heldResponse(); heldResponse = undefined;
-    assert.equal((await correctionWorker).result.kind, 'succeeded');
-    assert.equal(providerCalls, beforeCorrectionToggle + 2);
-    for (const body of providerBodies.slice(beforeCorrectionToggle, beforeCorrectionToggle + 2)) {
-      assert.match(JSON.stringify(body.messages), /SYNTHETIC_CORRECTION_TOGGLE_MARKER/);
-    }
+    assert.equal((await correctionWorker).result.kind, 'uncertain');
+    assert.equal(providerCalls, beforeCorrectionToggle + 1);
+    assert.match(JSON.stringify(providerBodies[beforeCorrectionToggle].messages), /SYNTHETIC_CORRECTION_TOGGLE_MARKER/);
+    assert.equal((await fiveClient.resolve(otherRoomId, correctionToggleJob, 0, 'skip', 1)).changed, true);
     assert.equal((await fiveClient.finalize(otherRoomId, correctionToggleJob)).result.kind, 'finalized');
     assert.equal((await db.query(`SELECT count(*)::int AS n FROM character_continuity_memories m
       JOIN collaboration_jobs j ON j.user_message_id=m.source_message_id WHERE j.id=$1 AND m.character_id=$2`, [correctionToggleJob, ids[0]])).rows[0].n, 0);
@@ -725,7 +727,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     const noMention = await fiveClient.status(otherRoomId, noMentionJob);
     assert.equal(noMention.status, 'completed');
     assert.deepEqual(noMention.turns, []);
-    assert.equal(providerCalls, beforeCorrectionToggle + 2);
+    assert.equal(providerCalls, beforeCorrectionToggle + 1);
     assert.equal((await fiveClient.finalize(otherRoomId, noMentionJob)).result.kind, 'finalized');
 
     // A definite provider failure for the third talent does not block the remaining turns.

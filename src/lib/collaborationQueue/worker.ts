@@ -1,6 +1,6 @@
 import { ProviderPreflightError } from "../ai/providerPreflight";
 import { queuedUserPrompt } from "./userPrompt";
-import { claimNextTurn, finishTurn, healClaimedProviderModel, isClaimActive, markTurnUncertain, promoteClaimedProviderKey, readClaimContext, type QueueClient } from "./store";
+import { claimNextTurn, finishTurn, healClaimedProviderModel, isClaimActive, isCharacterMemoryEnabled, markTurnUncertain, promoteClaimedProviderKey, readClaimContext, type QueueClient } from "./store";
 import { generateCollaborationTurn } from "../collaborationTurn";
 import { isAmbiguousGenerationFailure, safeFailureCategory } from "../collaborationReplySafety";
 import type { Character } from "../chatEngine";
@@ -66,6 +66,15 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
     history.push({ role: "user", content: promptText });
     for (const reply of context.replies) history.push({ role: "assistant", content: `[${memberName(reply.character_id)}]: ${reply.content}` });
   }
+  // The room is a snapshot. If memory was enabled there, recheck before
+  // reading personal memory and before every generator/provider request.
+  // A check is not atomic with the subsequent read or network send.
+  const memoryStillEnabled = () => deps.withClient((client) => isCharacterMemoryEnabled(client, userId, character.id));
+  const preflight = async () => {
+    if (!await deps.withClient((client) => isClaimActive(client, key))) return false;
+    if (character.memoryEnabled && !await memoryStillEnabled()) throw new ProviderPreflightError(false);
+    return true;
+  };
   const stage: { current: "provider-selection" | "context" | "generation" | "save" } = { current: "provider-selection" };
   let turn: Awaited<ReturnType<typeof generateCollaborationTurn>>;
   try {
@@ -74,11 +83,15 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
       promptText, image, history, profile: room.profile, autoFallback: room.autoFallback, stopOnAmbiguousError: true,
       setStage: (next) => { stage.current = next; } }, {
         ...deps.turnDeps,
+        buildMemoryExtrasForTurn: async (args) => {
+          if (!await memoryStillEnabled()) return undefined;
+          return deps.turnDeps.buildMemoryExtrasForTurn(args);
+        },
         generateBubbles: async (input) => {
           // Preflight each identity attempt; this is not atomic with the provider call.
-          if (!await deps.withClient((client) => isClaimActive(client, key))) throw new StaleClaimError();
+          if (!await preflight()) throw new StaleClaimError();
           return deps.turnDeps.generateBubbles({ ...input,
-            beforeProviderRequest: () => deps.withClient((client) => isClaimActive(client, key)),
+            beforeProviderRequest: preflight,
             promoteProviderKey: (promotion) => deps.withClient((client) => promoteClaimedProviderKey(client, { ...key, ...promotion })),
             healProviderModel: ({ candidate, character, deadModel, replacement }) => deps.withClient((client) => healClaimedProviderModel(client, {
               ...key, providerId: candidate.id, providerType: candidate.type, providerBaseUrl: candidate.baseUrl,

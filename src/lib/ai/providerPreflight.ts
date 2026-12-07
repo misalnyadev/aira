@@ -9,6 +9,9 @@ export async function checkProviderPreflight(check?: () => Promise<boolean>): Pr
   if (!check) return;
   let active: boolean;
   try { active = await check(); }
-  catch { throw new ProviderPreflightError(false); }
+  catch (error) {
+    if (error instanceof ProviderPreflightError) throw error;
+    throw new ProviderPreflightError(false);
+  }
   if (!active) throw new ProviderPreflightError(true);
 }
