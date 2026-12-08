@@ -392,7 +392,7 @@ export function LocalQueuePanel() {
     if (!roomId || !queue || next?.status !== "uncertain" || needsCheck || deletionPending || busyRef.current) return;
     if (choice === "retry" && !window.confirm("Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya. Retry dapat menyebabkan panggilan dan biaya ganda, bahkan setelah status diperiksa. Izinkan retry?")) return;
     void perform(async () => {
-      const result = await client.resolve(roomId, queue.jobId, next.ordinal, choice, next.uncertaintyVersion);
+      const result = await client.resolve(roomId, queue.jobId, next.ordinal, choice, next.uncertaintyVersion, choice === "retry");
       const status = await client.status(roomId, queue.jobId);
       await loadMessages(roomId);
       setQueue(status);

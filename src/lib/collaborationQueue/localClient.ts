@@ -29,8 +29,9 @@ export function localQueueClient(fetcher: Fetcher) {
     create(roomId: string, jobId: string, content: string, attachment?: { imageUrl?: string | null; attachmentName?: string | null; attachmentText?: string | null }) { return post(roomId, { action: "create", jobId, content, ...attachment }); },
     step(roomId: string, jobId: string, ordinal: number, uncertaintyVersion: number) { return post(roomId, { action: "step", jobId, ordinal, uncertaintyVersion }); },
     finalize(roomId: string, jobId: string) { return post(roomId, { action: "finalize", jobId }); },
-    resolve(roomId: string, jobId: string, ordinal: number, choice: "retry" | "skip", uncertaintyVersion: number) {
-      return post(roomId, { action: "resolve", jobId, ordinal, choice, uncertaintyVersion });
+    resolve(roomId: string, jobId: string, ordinal: number, choice: "retry" | "skip", uncertaintyVersion: number, confirmProviderMayStillRun?: boolean) {
+      return post(roomId, { action: "resolve", jobId, ordinal, choice, uncertaintyVersion,
+        ...(choice === "retry" && confirmProviderMayStillRun === true ? { confirmProviderMayStillRun: true } : {}) });
     },
   };
 }

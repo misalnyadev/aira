@@ -45,3 +45,16 @@ test('create forwards uploaded attachment data in a single request', async () =>
   assert.equal(calls, 1);
   assert.deepEqual(body, { action: 'create', jobId: 'job', content: '@all', attachmentName: 'ref.txt', attachmentText: 'isi uji' });
 });
+
+test('retry confirmation is never invented by the client', async () => {
+  const bodies = [];
+  const client = localQueueClient(async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return Response.json({ changed: false });
+  });
+  await client.resolve('room', 'job', 0, 'retry', 1);
+  await client.resolve('room', 'job', 0, 'retry', 1, false);
+  await client.resolve('room', 'job', 0, 'retry', 1, true);
+  await client.resolve('room', 'job', 0, 'skip', 1, true);
+  assert.deepEqual(bodies.map(body => body.confirmProviderMayStillRun), [undefined, undefined, true, undefined]);
+});

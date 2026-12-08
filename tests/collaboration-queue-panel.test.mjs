@@ -66,6 +66,8 @@ test('local panel recovers after disconnected create/step without automatic prov
       if (body.action === 'finalize') { queue.continuityFinalized = true; return Response.json({ result: { kind: 'finalized' } }); }
       if (body.action === 'resolve') {
         resolveCalls++;
+        if (body.choice === 'retry') assert.equal(body.confirmProviderMayStillRun, true);
+        else assert.equal('confirmProviderMayStillRun' in body, false);
         const turn = queue.turns[body.ordinal];
         const changed = turn.status === 'uncertain' && turn.uncertaintyVersion === body.uncertaintyVersion;
         if (changed) turn.status = body.choice === 'skip' ? 'skipped' : 'waiting';
