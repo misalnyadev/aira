@@ -538,7 +538,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(uncertain.status, 'uncertain');
     assert.equal(providerCalls, 2);
     assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'skip', uncertaintyVersion: uncertain.uncertaintyVersion })).json.changed, true);
-    assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'retry', uncertaintyVersion: uncertain.uncertaintyVersion })).json.changed, false);
+    assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'retry', uncertaintyVersion: uncertain.uncertaintyVersion, confirmProviderMayStillRun: true })).json.changed, false);
     assert.equal((await http('POST', { action: 'step', jobId: recoveryId, ordinal: 1, uncertaintyVersion: 0 })).json.result.kind, 'succeeded');
     assert.equal(providerCalls, 3);
     assert.match(JSON.stringify(providerBodies[2].messages), /Isi file/);
@@ -684,7 +684,14 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     await db.query("UPDATE collaboration_turns SET status='running',claim_id=$2,lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [retryJob, randomUUID()]);
     const retryStatus = await client.status(roomId, retryJob);
     assert.equal(retryStatus.turns[0].status, 'uncertain');
-    assert.equal((await client.resolve(roomId, retryJob, 0, 'retry', retryStatus.turns[0].uncertaintyVersion)).changed, true);
+    const resolveRetry = { action: 'resolve', jobId: retryJob, ordinal: 0, choice: 'retry', uncertaintyVersion: retryStatus.turns[0].uncertaintyVersion };
+    for (const confirmation of [undefined, false, 'true', 1]) {
+      const response = await http('POST', { ...resolveRetry, ...(confirmation !== undefined ? { confirmProviderMayStillRun: confirmation } : {}) });
+      assert.equal(response.status, 400);
+      assert.equal((await client.status(roomId, retryJob)).turns[0].status, 'uncertain');
+      assert.equal(providerCalls, 9);
+    }
+    assert.equal((await client.resolve(roomId, retryJob, 0, 'retry', retryStatus.turns[0].uncertaintyVersion, true)).changed, true);
     assert.equal((await client.step(roomId, retryJob, 0, 0)).result.kind, 'stale');
     assert.equal(providerCalls, 9);
     assert.equal((await client.step(roomId, retryJob, 0, 1)).result.kind, 'succeeded');
@@ -767,7 +774,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     } finally { await db.query('COMMIT'); }
     assert.equal((await toggleWorker).result.kind, 'uncertain');
     assert.equal(providerCalls, beforeToggle);
-    assert.equal((await fiveClient.resolve(otherRoomId, toggleJob, 0, 'retry', 1)).changed, true);
+    assert.equal((await fiveClient.resolve(otherRoomId, toggleJob, 0, 'retry', 1, true)).changed, true);
     assert.equal((await fiveClient.step(otherRoomId, toggleJob, 0, 1)).result.kind, 'succeeded');
     assert.equal(providerCalls, beforeToggle + 1);
     assert.doesNotMatch(JSON.stringify(providerBodies[beforeToggle].messages), /SYNTHETIC_TOGGLE_RACE_MARKER/);
@@ -821,7 +828,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal((await pending).result.kind, 'uncertain');
       assert.equal(providerCalls, beforeRevision + 1);
       assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [revisionJob])).rows[0].n, 0);
-      assert.equal((await fiveClient.resolve(otherRoomId, revisionJob, 0, 'retry', 1)).changed, true);
+      assert.equal((await fiveClient.resolve(otherRoomId, revisionJob, 0, 'retry', 1, true)).changed, true);
       replyOverrideCall = null;
       assert.equal((await fiveClient.step(otherRoomId, revisionJob, 0, 1)).result.kind, 'succeeded');
       assert.equal(providerCalls, beforeRevision + 2);
@@ -855,7 +862,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
         const recovered = await recoverLocalMissingMemoryRevision(db, { userId, characterId: ids[0] });
         assert.ok(recovered && recovered !== oldVersion);
       }
-      assert.equal((await fiveClient.resolve(otherRoomId, missingJob, 0, 'retry', 1)).changed, true);
+      assert.equal((await fiveClient.resolve(otherRoomId, missingJob, 0, 'retry', 1, true)).changed, true);
       assert.equal((await fiveClient.step(otherRoomId, missingJob, 0, 1)).result.kind, 'succeeded');
       assert.equal(providerCalls, beforeMissing + 1);
       assert.equal((await fiveClient.finalize(otherRoomId, missingJob)).result.kind, 'finalized');
@@ -878,7 +885,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
         assert.equal((await inflight).result.kind, 'uncertain');
         assert.equal(providerCalls, beforeInflight + 1);
         assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [inflightJob])).rows[0].n, 0);
-        assert.equal((await fiveClient.resolve(otherRoomId, inflightJob, 0, 'retry', 1)).changed, true);
+        assert.equal((await fiveClient.resolve(otherRoomId, inflightJob, 0, 'retry', 1, true)).changed, true);
         assert.equal((await fiveClient.step(otherRoomId, inflightJob, 0, 1)).result.kind, 'uncertain');
         assert.equal(providerCalls, beforeInflight + 1, 'retry remains quarantined while revision is missing');
         assert.equal((await fiveClient.resolve(otherRoomId, inflightJob, 0, 'skip', 2)).changed, true);
@@ -1071,7 +1078,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       assert.equal(status.turns[0].status, 'uncertain');
       assert.equal(status.turns[0].uncertaintyVersion, 1);
       assert.equal(providerCalls, beforeReplaced + 1);
-      assert.equal((await fiveClient.resolve(otherRoomId, replacedJob, 0, 'retry', 1)).changed, true);
+      assert.equal((await fiveClient.resolve(otherRoomId, replacedJob, 0, 'retry', 1, true)).changed, true);
       assert.equal((await fiveClient.step(otherRoomId, replacedJob, 0, 1)).result.kind, 'succeeded');
       assert.equal(providerCalls, beforeReplaced + 2);
       heldResponse(); heldResponse = undefined;
@@ -1080,7 +1087,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       const saved = await db.query(`SELECT m.content FROM collaboration_turn_messages l
         JOIN brainstorm_messages m ON m.id=l.message_id WHERE l.job_id=$1`, [replacedJob]);
       assert.deepEqual(saved.rows.map((row) => row.content), [`Jawaban contoh nomor ${beforeReplaced + 2}.`]);
-      assert.equal((await fiveClient.resolve(otherRoomId, replacedJob, 0, 'retry', 1)).changed, false);
+      assert.equal((await fiveClient.resolve(otherRoomId, replacedJob, 0, 'retry', 1, true)).changed, false);
       assert.equal((await fiveClient.finalize(otherRoomId, replacedJob)).result.kind, 'finalized');
       failProviderCall = null;
     }
@@ -1100,7 +1107,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [stalePromotionJob]);
     const promotionState = await fiveClient.status(otherRoomId, stalePromotionJob);
     assert.equal(promotionState.turns[0].status, 'uncertain');
-    assert.equal((await fiveClient.resolve(otherRoomId, stalePromotionJob, 0, 'retry', 1)).changed, true);
+    assert.equal((await fiveClient.resolve(otherRoomId, stalePromotionJob, 0, 'retry', 1, true)).changed, true);
     assert.equal((await fiveClient.step(otherRoomId, stalePromotionJob, 0, 1)).result.kind, 'succeeded');
     assert.equal((await db.query('SELECT api_key FROM api_providers WHERE id=$1', [providerId])).rows[0].api_key, 'dummy-primary');
     heldResponse(); heldResponse = undefined;

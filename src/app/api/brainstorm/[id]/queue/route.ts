@@ -129,6 +129,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       if (!Number.isSafeInteger(body.ordinal) || body.ordinal < 0 || !Number.isSafeInteger(body.uncertaintyVersion) || body.uncertaintyVersion < 1 || (body.choice !== "retry" && body.choice !== "skip")) {
         return NextResponse.json({ error: "Pilihan pemulihan tidak valid." }, { status: 400 });
       }
+      if (body.choice === "retry" && body.confirmProviderMayStillRun !== true) {
+        return NextResponse.json({ error: "Konfirmasi risiko panggilan dan biaya ganda diperlukan sebelum mengizinkan retry." }, { status: 400 });
+      }
       const changed = await withClient((client) => resolveUncertainTurn(client, id, user.id, body.ordinal, body.choice, body.uncertaintyVersion));
       return NextResponse.json({ changed });
     }
