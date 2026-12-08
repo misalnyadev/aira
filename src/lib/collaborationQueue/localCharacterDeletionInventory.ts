@@ -13,6 +13,11 @@ export function deleteIdleCharacterWithInventory(
 ) {
   return deleteIdleCharacter(client, characterId, userId, {
     captureInventory: async (tx, id, owner) => {
+      // Lock every current message, even those without an image, before taking
+      // the snapshot. NOWAIT avoids waiting behind an editor holding a row.
+      // This relies on normal validated FK enforcement to prevent new messages
+      // from joining the locked character; it is not a production guarantee.
+      await tx.query("SELECT id FROM messages WHERE character_id=$1 ORDER BY id FOR UPDATE NOWAIT", [id]);
       // The character row and all known rooms are already locked by the caller.
       // No FK to characters: the receipt must survive the cascade.
       await tx.query(`INSERT INTO local_character_delete_inventory_test
