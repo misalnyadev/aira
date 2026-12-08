@@ -15,7 +15,12 @@ export async function tryLockOwnerMembership(client: QueueClient, userId: string
  * safe to call from the real route until every membership writer cooperates.
  * NOWAIT prevents a character/room lock-order inversion from hanging workers.
  */
-export async function deleteIdleCharacter(client: QueueClient, characterId: string, userId: string) {
+export async function deleteIdleCharacter(
+  client: QueueClient,
+  characterId: string,
+  userId: string,
+  options?: { captureInventory?: (client: QueueClient, characterId: string, userId: string) => Promise<void> },
+) {
   await client.query("BEGIN");
   try {
     if (!await tryLockOwnerMembership(client, userId)) {
@@ -35,6 +40,9 @@ export async function deleteIdleCharacter(client: QueueClient, characterId: stri
     if (active.rows.length) { await client.query("ROLLBACK"); return { kind: "room_active" as const }; }
     const locked = await client.query("SELECT id FROM characters WHERE id=$1 AND user_id=$2 FOR UPDATE NOWAIT", [characterId, userId]);
     if (!locked.rows.length) throw new Error("Character not found");
+    // Only experimental callers can supply a transaction-local inventory writer.
+    // Failure must roll back deletion; no external I/O belongs in this callback.
+    if (options?.captureInventory) await options.captureInventory(client, characterId, userId);
     await client.query("DELETE FROM characters WHERE id=$1 AND user_id=$2", [characterId, userId]);
     await client.query("COMMIT");
     return { kind: "deleted" as const };
