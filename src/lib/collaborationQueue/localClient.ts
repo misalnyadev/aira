@@ -12,6 +12,29 @@ type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
 export class LocalQueueClientError extends Error {
   constructor(public readonly status: number, public readonly code: "context_integrity" | null = null) { super("Permintaan antrean belum berhasil. Periksa status dan riwayat sebelum mengulang."); }
 }
+// A successful HTTP status is not proof that a queue is absent or finalized.
+// Validate the safety-relevant status fields before the panel uses them.
+function validStatus(value: unknown, roomId: string, jobId?: string): value is LocalQueueStatus {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const q = value as Record<string, unknown>;
+  if (typeof q.jobId !== "string" || !q.jobId || (jobId && q.jobId !== jobId) ||
+      q.roomId !== roomId || typeof q.userMessageId !== "string" || !q.userMessageId ||
+      (q.status !== "active" && q.status !== "completed") || typeof q.continuityFinalized !== "boolean" ||
+      (q.contextIntegrity !== null && q.contextIntegrity !== "consistent" && q.contextIntegrity !== "inconsistent") ||
+      !Array.isArray(q.turns)) return false;
+  if ((q.continuityFinalized && q.status !== "completed") ||
+      ((q.status === "active" || q.continuityFinalized) ? q.contextIntegrity !== null : q.contextIntegrity === null)) return false;
+  return q.turns.every((turn: unknown) => {
+    if (!turn || typeof turn !== "object" || Array.isArray(turn)) return false;
+    const t = turn as Record<string, unknown>;
+    return Number.isSafeInteger(t.ordinal) && (t.ordinal as number) >= 0 &&
+      typeof t.characterId === "string" && Boolean(t.characterId) &&
+      ["waiting", "running", "succeeded", "failed", "uncertain", "skipped"].includes(t.status as string) &&
+      (t.failureReason === null || typeof t.failureReason === "string") &&
+      (t.uncertaintyReason === null || t.uncertaintyReason === "unresolved" || t.uncertaintyReason === "context_invalid") &&
+      Number.isSafeInteger(t.uncertaintyVersion) && (t.uncertaintyVersion as number) >= 0;
+  });
+}
 export function localQueueClient(fetcher: Fetcher) {
   const url = (roomId: string) => `/api/brainstorm/${encodeURIComponent(roomId)}/queue`;
   async function request(path: string, init?: RequestInit, recognizeIntegrity = false) {
@@ -31,7 +54,12 @@ export function localQueueClient(fetcher: Fetcher) {
   return {
     async status(roomId: string, jobId?: string): Promise<LocalQueueStatus | null> {
       const suffix = jobId ? `?jobId=${encodeURIComponent(jobId)}` : "";
-      return (await request(`${url(roomId)}${suffix}`, { cache: "no-store" })).queue ?? null;
+      const body: unknown = await request(`${url(roomId)}${suffix}`, { cache: "no-store" });
+      if (!body || typeof body !== "object" || Array.isArray(body) || !("queue" in body)) throw new LocalQueueClientError(200);
+      const queue = (body as { queue: unknown }).queue;
+      if (queue === null && !jobId) return null;
+      if (!validStatus(queue, roomId, jobId)) throw new LocalQueueClientError(200);
+      return queue;
     },
     create(roomId: string, jobId: string, content: string, attachment?: { imageUrl?: string | null; attachmentName?: string | null; attachmentText?: string | null }) { return post(roomId, { action: "create", jobId, content, ...attachment }); },
     step(roomId: string, jobId: string, ordinal: number, uncertaintyVersion: number) { return post(roomId, { action: "step", jobId, ordinal, uncertaintyVersion }); },

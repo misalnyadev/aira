@@ -20,8 +20,8 @@ test('local panel recovers after disconnected create/step without automatic prov
   const { LocalQueuePanel } = await import('../src/app/dev/collaboration-queue/panel.tsx');
   let queue = null;
   let createCalls = 0, stepCalls = 0, resolveCalls = 0, uploadCalls = 0, lastCreate;
-  let uploadFailure = false, integrityFailure = true, finalizeCalls = 0;
-  let failCreate = true, failStep = true, hideQueue = false, raceNextCreate = false;
+  let uploadFailure = false, integrityFailure = true, finalizeCalls = 0, statusCalls = 0;
+  let failCreate = true, failStep = true, hideQueue = false, raceNextCreate = false, malformedStatus = false;
   const messages = [];
   const rooms = [{ id: 'room-1', title: 'Ruang contoh', members: [{ characterId: 'one', name: 'Sherly' }, { characterId: 'two', name: 'Arka' }] }];
   globalThis.fetch = async (path, init = {}) => {
@@ -39,14 +39,14 @@ test('local panel recovers after disconnected create/step without automatic prov
         lastCreate = body;
         if (raceNextCreate) {
           raceNextCreate = false;
-          queue = { jobId: 'another-job', roomId: 'room-1', userMessageId: 'external', status: 'active', continuityFinalized: false, turns: [
-            { ordinal: 0, characterId: 'one', status: 'waiting', failureReason: null, uncertaintyVersion: 0 },
+          queue = { jobId: 'another-job', roomId: 'room-1', userMessageId: 'external', status: 'active', continuityFinalized: false, contextIntegrity: null, turns: [
+            { ordinal: 0, characterId: 'one', status: 'waiting', failureReason: null, uncertaintyReason: null, uncertaintyVersion: 0 },
           ] };
           return Response.json({ error: 'queue active' }, { status: 409 });
         }
-        queue = { jobId: body.jobId, roomId: 'room-1', userMessageId: 'msg-1', status: 'active', continuityFinalized: false, turns: [
-          { ordinal: 0, characterId: 'one', status: 'waiting', failureReason: null, uncertaintyVersion: 0 },
-          { ordinal: 1, characterId: 'two', status: 'waiting', failureReason: null, uncertaintyVersion: 0 },
+        queue = { jobId: body.jobId, roomId: 'room-1', userMessageId: 'msg-1', status: 'active', continuityFinalized: false, contextIntegrity: null, turns: [
+          { ordinal: 0, characterId: 'one', status: 'waiting', failureReason: null, uncertaintyReason: null, uncertaintyVersion: 0 },
+          { ordinal: 1, characterId: 'two', status: 'waiting', failureReason: null, uncertaintyReason: null, uncertaintyVersion: 0 },
         ] };
         messages.push({ id: `msg-${createCalls}`, role: 'user', content: body.content, attachmentName: body.attachmentName });
         if (failCreate) { failCreate = false; throw new Error('lost after commit'); }
@@ -63,7 +63,7 @@ test('local panel recovers after disconnected create/step without automatic prov
         if (failStep) { failStep = false; throw new Error('lost after saving reply'); }
         return Response.json({ result: { kind: 'succeeded' } });
       }
-      if (body.action === 'finalize') { finalizeCalls++; if (integrityFailure) { integrityFailure = false; queue.contextIntegrity = 'inconsistent'; return Response.json({ code: 'QUEUE_CONTEXT_INTEGRITY', error: 'private test error' }, { status: 409 }); } queue.continuityFinalized = true; return Response.json({ result: { kind: 'finalized' } }); }
+      if (body.action === 'finalize') { finalizeCalls++; if (integrityFailure) { integrityFailure = false; queue.contextIntegrity = 'inconsistent'; return Response.json({ code: 'QUEUE_CONTEXT_INTEGRITY', error: 'private test error' }, { status: 409 }); } queue.continuityFinalized = true; queue.contextIntegrity = null; return Response.json({ result: { kind: 'finalized' } }); }
       if (body.action === 'resolve') {
         resolveCalls++;
         if (body.choice === 'retry') assert.equal(body.confirmProviderMayStillRun, true);
@@ -76,7 +76,9 @@ test('local panel recovers after disconnected create/step without automatic prov
       throw new Error('unexpected action');
     }
     if (path.includes('/queue')) {
+      statusCalls++;
       const query = new URL(path, 'http://localhost:3000').searchParams.get('jobId');
+      if (malformedStatus) return Response.json({});
       if (hideQueue && !query) return Response.json({ queue: null });
       return query && query !== queue?.jobId ? new Response('{}', { status: 404 }) : Response.json({ queue });
     }
@@ -100,6 +102,16 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.equal(stepCalls, 0);
     assert.equal(screen.getByRole('button', { name: 'Simpan pesan uji' }).disabled, true);
     assert.equal(dom.window.sessionStorage.getItem('local-queue-job:room-1'), queue.jobId);
+    malformedStatus = true;
+    const beforeMalformed = statusCalls;
+    click('Periksa antrean aktif');
+    await waitFor(() => assert.equal(statusCalls, beforeMalformed + 1));
+    await waitFor(() => assert.equal(screen.getByRole('button', { name: 'Periksa antrean aktif' }).disabled, false));
+    await screen.findByText(/Koneksi atau permintaan gagal/);
+    assert.equal(screen.getByRole('button', { name: 'Simpan pesan uji' }).disabled, true);
+    assert.equal(createCalls, 1);
+    assert.equal(stepCalls, 0);
+    malformedStatus = false;
     hideQueue = true;
     click('Periksa antrean aktif');
     await screen.findByText(/ID terakhir belum terkonfirmasi/);
