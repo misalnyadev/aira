@@ -39,18 +39,31 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
   const claim = await deps.withClient((client) => claimNextTurn(client, jobId, userId, 120, expected));
   if (claim.kind !== "claimed") return claim;
   const key = { jobId, userId, ordinal: claim.ordinal, claimId: claim.claimId };
-  const context = await deps.withClient((client) => readClaimContext(client, key));
+  // Before generation has begun, a preparation error cannot have started a
+  // provider request from this claim. Still fence the failure write: a newer
+  // claim may have taken over, and a DB failure leaves recovery conservative.
+  const preparationFailed = async () => {
+    const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed", reason: "unknown" } }));
+    return { kind: saved ? "failed" as const : "stale" as const, ordinal: claim.ordinal, reason: "unknown" as const };
+  };
+  let context: Awaited<ReturnType<typeof readClaimContext>>;
+  try { context = await deps.withClient((client) => readClaimContext(client, key)); }
+  catch { return preparationFailed(); }
   if (!context || context.characterId !== claim.characterId) return { kind: "stale" as const, ordinal: claim.ordinal };
 
   // These potentially slow operations run outside the claim/read transactions.
-  const room = await deps.loadRoom(userId, context.roomId);
+  let room: RoomSettings | null;
+  try { room = await deps.loadRoom(userId, context.roomId); }
+  catch { return preparationFailed(); }
   const character = room?.members.find((member) => member.id === claim.characterId);
   if (!room || !character) {
     const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed", reason: "member_unavailable" } }));
     return { kind: saved ? "failed" as const : "stale" as const, ordinal: claim.ordinal, reason: "member_unavailable" as const };
   }
   const source = context.source;
-  const image = source.image_url ? await deps.loadImage(source.image_url, userId) : null;
+  let image: TurnInput["image"] = null;
+  try { if (source.image_url) image = await deps.loadImage(source.image_url, userId); }
+  catch { return preparationFailed(); }
   if (source.image_url && !image) {
     const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome: { kind: "failed", reason: "image_unavailable" } }));
     return { kind: saved ? "failed" as const : "stale" as const, ordinal: claim.ordinal, reason: "image_unavailable" as const };
