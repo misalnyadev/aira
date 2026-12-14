@@ -579,6 +579,16 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { action: 'step', jobId, ordinal: 1, uncertaintyVersion: 0 })).json.result.kind, 'uncertain');
     assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.turns[1].uncertaintyReason, 'context_invalid');
     assert.equal(providerCalls, 1);
+    for (const choice of ['retry', 'skip']) {
+      const blocked = await http('POST', { action: 'resolve', jobId, ordinal: 1, choice, uncertaintyVersion: 1, ...(choice === 'retry' ? { confirmProviderMayStillRun: true } : {}) });
+      assert.equal(blocked.status, 409);
+      assert.equal(blocked.json.code, 'QUEUE_CONTEXT_INTEGRITY');
+      assert.equal(providerCalls, 1);
+    }
+    const stillUncertain = (await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.turns[1];
+    assert.equal(stillUncertain.status, 'uncertain');
+    assert.equal(stillUncertain.uncertaintyVersion, 1);
+    assert.equal(stillUncertain.uncertaintyReason, 'context_invalid');
     await db.query("UPDATE brainstorm_messages SET role='assistant' WHERE id=$1", [priorReplyId]);
     assert.equal((await http('POST', { action: 'resolve', jobId, ordinal: 1, choice: 'retry', uncertaintyVersion: 1, confirmProviderMayStillRun: true })).json.changed, true);
     assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.turns[1].uncertaintyReason, null);

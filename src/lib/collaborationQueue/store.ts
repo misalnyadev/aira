@@ -278,6 +278,9 @@ export async function resolveUncertainTurn(client: QueueClient, jobId: string, u
     await requireTurnSequence(client, jobId, job.expected_turn_count, job.expected_turn_hash);
     await requireQueueSource(client, job);
     await readQueueHistory(client, job);
+    // A retry or skip cannot repair damaged committed replies. Check all
+    // successful turns, as the local status and finalizer do.
+    await readValidatedReplies(client, jobId, job.room_id, null);
     const result = await client.query("UPDATE collaboration_turns SET status=$3,uncertainty_reason=NULL WHERE job_id=$1 AND ordinal=$2 AND status='uncertain' AND uncertainty_version=$4 RETURNING ordinal", [jobId, ordinal, action === "retry" ? "waiting" : "skipped", uncertaintyVersion]);
     if (!result.rows.length) return false;
     const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [jobId]);

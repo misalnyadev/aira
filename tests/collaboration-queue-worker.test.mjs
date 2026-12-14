@@ -677,13 +677,40 @@ test('inconsistent committed previous replies pause before the next provider cal
       assert.equal(status.turns[1].uncertaintyReason, 'context_invalid');
       assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 1 })).kind, 'uncertain');
       assert.equal(calls.length, 1);
-      if (corruption === 'missing-last') {
-        assert.equal(await resolveUncertainTurn(db, id, userId, 1, 'retry', 1), true);
-        assert.equal((await readQueueStatus(db, id, userId)).turns[1].uncertaintyReason, null);
-        assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 1 })).kind, 'uncertain');
-        assert.equal((await readQueueStatus(db, id, userId)).turns[1].uncertaintyReason, 'context_invalid');
-        assert.equal(calls.length, 1);
+      for (const action of ['retry', 'skip']) {
+        await assert.rejects(resolveUncertainTurn(db, id, userId, 1, action, 1), /Queue context integrity check failed/);
       }
+      const unchanged = await readQueueStatus(db, id, userId);
+      assert.equal(unchanged.turns[1].status, 'uncertain');
+      assert.equal(unchanged.turns[1].uncertaintyVersion, 1);
+      assert.equal(unchanged.turns[1].uncertaintyReason, 'context_invalid');
+      assert.equal(calls.length, 1);
+    } finally { await db.close(); }
+  }
+});
+
+test('recovery remains fenced until damaged replies are restored, for retry and skip', async () => {
+  for (const action of ['retry', 'skip']) {
+    const { db, id, userId, deps, calls } = await setup();
+    try {
+      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+      const message = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0', [id])).rows[0].message_id;
+      await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [message]);
+      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'uncertain');
+      await assert.rejects(resolveUncertainTurn(db, id, userId, 1, action, 1), /Queue context integrity check failed/);
+      await assert.rejects(resolveUncertainTurn(db, id, randomUUID(), 1, action, 1), /Queue not found/);
+      const brokenClient = { query: async (text, values) => {
+        if (text.includes('t.character_id AS expected_character_id')) throw new Error('private db failure');
+        return db.query(text, values);
+      } };
+      await assert.rejects(resolveUncertainTurn(brokenClient, id, userId, 1, action, 1), /private db failure/);
+      assert.equal((await readQueueStatus(db, id, userId)).turns[1].status, 'uncertain');
+      assert.equal(calls.length, 1);
+      await db.query("UPDATE brainstorm_messages SET role='assistant' WHERE id=$1", [message]);
+      assert.equal(await resolveUncertainTurn(db, id, userId, 1, action, 2), false);
+      assert.equal(await resolveUncertainTurn(db, id, userId, 1, action, 1), true);
+      assert.equal((await readQueueStatus(db, id, userId)).turns[1].status, action === 'retry' ? 'waiting' : 'skipped');
+      assert.equal(calls.length, 1);
     } finally { await db.close(); }
   }
 });
