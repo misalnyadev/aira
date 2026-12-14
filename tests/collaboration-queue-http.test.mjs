@@ -438,6 +438,25 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator); else delete globalThis.navigator;
     }
 
+    // A separate dummy room verifies creation-time history selection, including
+    // a legacy bubble timestamp in the future and a later backdated insert.
+    const historyRoom = randomUUID(), futurePrior = randomUUID(), lateBackdated = randomUUID(), historyJob = randomUUID();
+    await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [historyRoom, userId]);
+    for (const characterId of ids) await db.query('INSERT INTO brainstorm_room_members(id,room_id,character_id,created_at) VALUES($1,$2,$3,clock_timestamp())', [randomUUID(), historyRoom, characterId]);
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,character_id,content,created_at) VALUES($1,$2,'assistant',$3,'future prior',clock_timestamp()+interval '1 second')", [futurePrior, historyRoom, ids[0]]);
+    const historyBase = `${origin}/api/brainstorm/${historyRoom}/queue`;
+    assert.equal((await http('POST', { action: 'create', jobId: historyJob, content: '@all history' }, auth, historyBase)).status, 200);
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content,created_at) VALUES($1,$2,'user','late backdated',clock_timestamp()-interval '2 minutes')", [lateBackdated, historyRoom]);
+    assert.deepEqual((await db.query('SELECT history_snapshot_ids FROM collaboration_jobs WHERE id=$1', [historyJob])).rows[0].history_snapshot_ids, [futurePrior]);
+    const historyStatus = await http('GET', null, auth, `${historyBase}?jobId=${historyJob}`);
+    assert.equal(historyStatus.json.queue.contextIntegrity, null);
+    assert.equal('history_snapshot_ids' in historyStatus.json.queue, false);
+    await db.query('DELETE FROM brainstorm_messages WHERE id=$1', [futurePrior]);
+    assert.equal((await http('GET', null, auth, `${historyBase}?jobId=${historyJob}`)).json.queue.contextIntegrity, 'inconsistent');
+    assert.equal((await http('POST', { action: 'step', jobId: historyJob, ordinal: 0, uncertaintyVersion: 0 }, auth, historyBase)).status, 409);
+    assert.equal(providerCalls, 0);
+    await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [historyRoom]);
+
     // Exercise the existing upload route and document extraction before queue creation.
     const docForm = new FormData();
     docForm.append('file', new File(['dokumen contoh'], 'ref.txt', { type: 'text/plain' }));

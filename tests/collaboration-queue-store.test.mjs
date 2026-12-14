@@ -187,3 +187,45 @@ test('a stale step cannot claim the next turn or a newer retry attempt', async (
     assert.equal(second.kind, 'claimed');
   } finally { await db.close(); }
 });
+
+test('creation-time history IDs include future-dated existing rows and exclude later backdated rows', async () => {
+  const { db, input } = await setup();
+  try {
+    const old = randomUUID(), future = randomUUID(), late = randomUUID();
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content,created_at) VALUES($1,$2,'user','old',clock_timestamp()-interval '1 minute'),($3,$2,'assistant','future existing',clock_timestamp()+interval '1 second')", [old, input.roomId, future]);
+    await createQueue(db, input);
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content,created_at) VALUES($1,$2,'user','late backdated',clock_timestamp()-interval '2 minutes')", [late, input.roomId]);
+    const first = await claimNextTurn(db, input.id, input.userId);
+    const ctx = await readClaimContext(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: first.claimId });
+    assert.deepEqual(ctx.prior.map(row => row.id), [old, future]);
+    assert.deepEqual(ctx.prior.map(row => row.content), ['old', 'future existing']);
+    assert.equal(ctx.prior.some(row => row.id === late), false);
+    await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: first.claimId, outcome: { kind: 'success', bubbles: [{ content: 'reply', emotion: null }] } });
+    const second = await claimNextTurn(db, input.id, input.userId);
+    const later = await readClaimContext(db, { jobId: input.id, userId: input.userId, ordinal: 1, claimId: second.claimId });
+    assert.deepEqual(later.prior.map(row => row.id), [old, future]);
+    assert.equal(later.replies[0].content, 'reply');
+  } finally { await db.close(); }
+});
+
+test('deleted or moved snapshotted history blocks an active queue without altering user data', async () => {
+  for (const change of ['deleted', 'moved']) {
+    const { db, input } = await setup();
+    try {
+      const priorId = randomUUID();
+      await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','history original')", [priorId, input.roomId]);
+      await createQueue(db, input);
+      if (change === 'deleted') await db.query('DELETE FROM brainstorm_messages WHERE id=$1', [priorId]);
+      else {
+        const other = randomUUID();
+        await db.query("INSERT INTO brainstorm_rooms VALUES($1,$2,'scene')", [other, input.userId]);
+        await db.query('UPDATE brainstorm_messages SET room_id=$2 WHERE id=$1', [priorId, other]);
+      }
+      assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'inconsistent');
+      assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'inconsistent');
+      await assert.rejects(claimNextTurn(db, input.id, input.userId), /Queue context integrity/);
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM collaboration_turns WHERE job_id=$1 AND status='running'", [input.id])).rows[0].n, 0);
+      assert.equal((await db.query('SELECT status FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].status, 'active');
+    } finally { await db.close(); }
+  }
+});

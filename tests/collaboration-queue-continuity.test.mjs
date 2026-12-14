@@ -237,3 +237,21 @@ test('changed original source blocks completed continuity even when replies are 
     assert.equal((await finalizeQueueContinuity(db, input.id, input.userId)).kind, 'finalized');
   } finally { await db.close(); }
 });
+
+test('missing snapshotted prior history blocks continuity even if replies remain', async () => {
+  const { db, input } = await setup();
+  try {
+    // Recreate the dummy job only, so this history exists before queue creation.
+    await db.query('DELETE FROM collaboration_jobs WHERE id=$1', [input.id]);
+    const priorId = randomUUID();
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','prior example')", [priorId, input.roomId]);
+    const next = { ...input, id: randomUUID() };
+    await createQueue(db, next);
+    await complete(db, next);
+    await db.query('DELETE FROM brainstorm_messages WHERE id=$1', [priorId]);
+    assert.equal((await readQueueStatus(db, next.id, next.userId)).contextIntegrity, 'inconsistent');
+    await assert.rejects(finalizeQueueContinuity(db, next.id, next.userId), error => error instanceof QueueContextIntegrityError);
+    assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [next.id])).rows[0].continuity_finalized_at, null);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
+  } finally { await db.close(); }
+});
