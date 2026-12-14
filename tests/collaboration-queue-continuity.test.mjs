@@ -138,6 +138,11 @@ test('status reports no integrity verdict for active jobs and fails closed on DB
   const { db, input } = await setup();
   try {
     assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, null);
+    const activeFailure = { query: async (text, values) => {
+      if (text.includes('t.character_id AS expected_character_id')) throw new Error('private active failure');
+      return db.query(text, values);
+    } };
+    await assert.rejects(readQueueStatus(activeFailure, input.id, input.userId), /private active failure/);
     await complete(db, input);
     const failing = { query: async (text, values) => {
       if (text.includes('t.character_id AS expected_character_id')) throw new Error('private database failure');
