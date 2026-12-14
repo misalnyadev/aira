@@ -1511,6 +1511,44 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     }
 
 
+    // Hold a real HTTP mock response while the source changes. The returned
+    // response must not become a bubble or trigger another paid attempt.
+    const saveRoom = randomUUID(), saveJob = randomUUID();
+    const saveBase = `${origin}/api/brainstorm/${saveRoom}/queue`;
+    try {
+      await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [saveRoom, userId]);
+      await db.query('INSERT INTO brainstorm_room_members(id,room_id,character_id) VALUES($1,$2,$3)', [randomUUID(), saveRoom, ids[0]]);
+      assert.equal((await http('POST', { action: 'create', jobId: saveJob, content: '@Sherly simpan aman' }, auth, saveBase)).status, 200);
+      const sourceId = (await db.query('SELECT user_message_id FROM collaboration_jobs WHERE id=$1', [saveJob])).rows[0].user_message_id;
+      const beforeSave = providerCalls;
+      const waiting = new Promise(resolve => { markCalled = resolve; });
+      holdNext = true;
+      const pendingSave = http('POST', { action: 'step', jobId: saveJob, ordinal: 0, uncertaintyVersion: 0 }, auth, saveBase);
+      let timer;
+      try { await Promise.race([waiting, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('mock provider not reached')), 20000); })]); }
+      finally { clearTimeout(timer); }
+      await db.query("UPDATE brainstorm_messages SET content='changed during provider' WHERE id=$1", [sourceId]);
+      heldResponse(); heldResponse = undefined;
+      assert.equal((await pendingSave).json.result.kind, 'uncertain');
+      assert.equal(providerCalls, beforeSave + 1);
+      const paused = (await http('GET', null, auth, `${saveBase}?jobId=${saveJob}`)).json.queue;
+      assert.equal(paused.contextIntegrity, 'inconsistent');
+      assert.equal(paused.turns[0].uncertaintyReason, 'context_invalid');
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [saveJob])).rows[0].n, 0);
+      for (const choice of ['retry', 'skip']) {
+        const blocked = await http('POST', { action: 'resolve', jobId: saveJob, ordinal: 0, choice, uncertaintyVersion: 1, ...(choice === 'retry' ? { confirmProviderMayStillRun: true } : {}) }, auth, saveBase);
+        assert.equal(blocked.status, 409);
+      }
+      assert.equal(providerCalls, beforeSave + 1);
+      await db.query("UPDATE brainstorm_messages SET content='@Sherly simpan aman' WHERE id=$1", [sourceId]);
+      assert.equal((await http('POST', { action: 'resolve', jobId: saveJob, ordinal: 0, choice: 'skip', uncertaintyVersion: 1 }, auth, saveBase)).json.changed, true);
+      assert.equal(providerCalls, beforeSave + 1);
+    } finally {
+      if (heldResponse) { heldResponse(); heldResponse = undefined; }
+      await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [saveRoom]);
+    }
+
+
   } finally {
     if (uploadedFilePath) await unlink(uploadedFilePath).catch((error) => { if (error.code !== 'ENOENT') throw error; });
     if (heldResponse) heldResponse();

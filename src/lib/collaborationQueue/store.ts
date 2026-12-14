@@ -242,6 +242,17 @@ export async function finishTurn(client: QueueClient, input: {
     // Lock before evaluating the lease: UPDATE can otherwise wait on the row
     // after checking its predicate and complete after the lease has expired.
     await client.query('SELECT ordinal FROM collaboration_turns WHERE job_id=$1 AND ordinal=$2 FOR UPDATE', [input.jobId, input.ordinal]);
+    if (input.outcome.kind === "success") {
+      // Do not perform validation on a stale claim; recheck the lease in the
+      // eventual UPDATE too, because these reads may themselves take time.
+      const current = await client.query(`SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND ordinal=$2
+        AND claim_id=$3 AND status='running' AND lease_until > clock_timestamp()`, [input.jobId, input.ordinal, input.claimId]);
+      if (!current.rows.length) return false;
+      await requireTurnSequence(client, input.jobId, job.expected_turn_count, job.expected_turn_hash);
+      await requireQueueSource(client, job);
+      await readQueueHistory(client, job);
+      await readValidatedReplies(client, input.jobId, job.room_id, input.ordinal);
+    }
     const bubbles = input.outcome.kind === "success" ? input.outcome.bubbles.map((bubble) => ({ ...bubble, id: randomUUID() })) : null;
     const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL,failure_reason=$5,bubble_count=$6,bubble_hash=$7
       WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running' AND lease_until > clock_timestamp() RETURNING character_id`,
