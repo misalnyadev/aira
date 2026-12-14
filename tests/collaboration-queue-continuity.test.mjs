@@ -205,3 +205,20 @@ test('missing selected turn rows block finalization, including complete loss', a
     } finally { await db.close(); }
   }
 });
+
+test('changed identity of a failed turn blocks finalization without relying on bubbles', async () => {
+  const { db, input } = await setup();
+  try {
+    for (let i = 0; i < 2; i++) {
+      const claim = await claimNextTurn(db, input.id, input.userId);
+      await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: i, claimId: claim.claimId, outcome: { kind: 'failed' } });
+    }
+    await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=1', [input.id, randomUUID()]);
+    const status = await readQueueStatus(db, input.id, input.userId);
+    assert.deepEqual(status.turns.map(t => t.status), ['failed', 'failed']);
+    assert.equal(status.contextIntegrity, 'inconsistent');
+    await assert.rejects(finalizeQueueContinuity(db, input.id, input.userId), error => error instanceof QueueContextIntegrityError);
+    assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].continuity_finalized_at, null);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
+  } finally { await db.close(); }
+});

@@ -473,6 +473,15 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     // Fixture restoration is not an application repair operation.
     await db.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status) VALUES($1,1,$2,'waiting')", [jobId, missingTurn.character_id]);
     assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, null);
+    // Same count and ordinals with a substituted identity must also fail.
+    await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=1', [jobId, randomUUID()]);
+    const wrongIdentity = await http('GET', null, auth, `${base}?jobId=${jobId}`);
+    assert.equal(wrongIdentity.json.queue.contextIntegrity, 'inconsistent');
+    assert.equal('expected_turn_hash' in wrongIdentity.json.queue, false);
+    assert.equal((await http('POST', { action: 'step', jobId, ordinal: 0, uncertaintyVersion: 0 })).status, 409);
+    assert.equal(providerCalls, 0);
+    await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=1', [jobId, missingTurn.character_id]);
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, null);
     // A false completed marker must not finalize unfinished turns either.
     await db.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [jobId]);
     assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, 'inconsistent');

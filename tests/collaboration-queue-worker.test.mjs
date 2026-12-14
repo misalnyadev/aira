@@ -734,3 +734,42 @@ test('a turn lost after claim pauses that claim before provider preparation', as
     assert.equal(calls.length, 0);
   } finally { await db.close(); }
 });
+
+test('substituting or swapping identities with count and ordinals intact blocks generation', async () => {
+  for (const corruption of ['substitute', 'swap']) {
+    const { db, id, userId, deps, calls } = await setup();
+    try {
+      const before = (await db.query('SELECT ordinal,character_id FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal', [id])).rows;
+      if (corruption === 'substitute') await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=0', [id, randomUUID()]);
+      else {
+        await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=0', [id, randomUUID()]);
+        await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=1', [id, before[0].character_id]);
+        await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=0', [id, before[1].character_id]);
+      }
+      const status = await readQueueStatus(db, id, userId);
+      assert.equal(status.contextIntegrity, 'inconsistent');
+      assert.deepEqual(status.turns.map(t => t.ordinal), [0, 1]);
+      await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), /Queue context integrity/);
+      assert.equal(calls.length, 0);
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM collaboration_turns WHERE job_id=$1 AND status='running'", [id])).rows[0].n, 0);
+    } finally { await db.close(); }
+  }
+});
+
+test('identity substitution after a claim pauses before loading the provider', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    let invokes = 0;
+    const original = deps.withClient;
+    deps.withClient = async fn => {
+      if (++invokes === 2) await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=1', [id, randomUUID()]);
+      return original(fn);
+    };
+    assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 0 });
+    const status = await readQueueStatus(db, id, userId);
+    assert.equal(status.contextIntegrity, 'inconsistent');
+    assert.equal(status.turns[0].uncertaintyReason, 'context_invalid');
+    for (const choice of ['skip', 'retry']) await assert.rejects(resolveUncertainTurn(db, id, userId, 0, choice, status.turns[0].uncertaintyVersion), /Queue context integrity/);
+    assert.equal(calls.length, 0);
+  } finally { await db.close(); }
+});
