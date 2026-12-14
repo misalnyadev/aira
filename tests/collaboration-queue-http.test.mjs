@@ -1551,6 +1551,28 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
       await db.query("UPDATE brainstorm_messages SET content='@Sherly simpan aman' WHERE id=$1", [sourceId]);
       assert.equal((await http('POST', { action: 'resolve', jobId: saveJob, ordinal: 0, choice: 'skip', uncertaintyVersion: 1 }, auth, saveBase)).json.changed, true);
       assert.equal(providerCalls, beforeSave + 1);
+      assert.equal((await http('POST', { action: 'finalize', jobId: saveJob }, auth, saveBase)).status, 200);
+
+      // The first provider response contains another member's label. If source
+      // changes while it is held, identity correction must not call it again.
+      await db.query('INSERT INTO brainstorm_room_members(id,room_id,character_id) VALUES($1,$2,$3)', [randomUUID(), saveRoom, ids[1]]);
+      const correctionJob = randomUUID(), beforeCorrection = providerCalls;
+      assert.equal((await http('POST', { action: 'create', jobId: correctionJob, content: '@Sherly koreksi aman' }, auth, saveBase)).status, 200);
+      const correctionSource = (await db.query('SELECT user_message_id FROM collaboration_jobs WHERE id=$1', [correctionJob])).rows[0].user_message_id;
+      replyOverrideCall = beforeCorrection + 1; replyOverrideText = '[Arka]: identitas salah';
+      const correctionWaiting = new Promise(resolve => { markCalled = resolve; });
+      holdNext = true;
+      const pendingCorrection = http('POST', { action: 'step', jobId: correctionJob, ordinal: 0, uncertaintyVersion: 0 }, auth, saveBase);
+      try { await Promise.race([correctionWaiting, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('mock provider not reached')), 20000); })]); }
+      finally { clearTimeout(timer); }
+      await db.query("UPDATE brainstorm_messages SET content='changed before correction' WHERE id=$1", [correctionSource]);
+      heldResponse(); heldResponse = undefined;
+      assert.equal((await pendingCorrection).json.result.kind, 'uncertain');
+      assert.equal(providerCalls, beforeCorrection + 1);
+      const correctionStatus = (await http('GET', null, auth, `${saveBase}?jobId=${correctionJob}`)).json.queue;
+      assert.equal(correctionStatus.turns[0].uncertaintyReason, 'context_invalid');
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [correctionJob])).rows[0].n, 0);
+      replyOverrideCall = null;
     } finally {
       if (heldResponse) { heldResponse(); heldResponse = undefined; }
       await db.query('DELETE FROM brainstorm_rooms WHERE id=$1', [saveRoom]);

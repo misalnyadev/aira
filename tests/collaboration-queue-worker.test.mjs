@@ -1005,3 +1005,60 @@ test('reply validation database error rolls back claim without a provider call',
     assert.equal(turn.uncertainty_version, 0);
   } finally { await db.close(); }
 });
+
+test('context changed during provider selection prevents the first generator request', async () => {
+  for (const kind of ['source', 'history', 'turn']) {
+    const prior = randomUUID();
+    const { db, id, userId, deps, calls } = await setup({ seedHistory: async (db, roomId) => {
+      await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','before')", [prior, roomId]);
+    } });
+    try {
+      deps.turnDeps.pickProviderCandidates = async () => {
+        if (kind === 'source') await db.query("UPDATE brainstorm_messages SET content='changed' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [id]);
+        if (kind === 'history') await db.query("UPDATE brainstorm_messages SET content='changed' WHERE id=$1", [prior]);
+        if (kind === 'turn') await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=1', [id, randomUUID()]);
+        return [{ id: 'provider' }];
+      };
+      assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 0 });
+      const status = await readQueueStatus(db, id, userId);
+      assert.equal(status.contextIntegrity, 'inconsistent');
+      assert.equal(status.turns[0].uncertaintyReason, 'context_invalid');
+      assert.equal(calls.length, 0);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [id])).rows[0].n, 0);
+    } finally { await db.close(); }
+  }
+});
+
+test('identity correction is not sent if context changes after first provider response', async () => {
+  const { db, id, userId, deps } = await setup();
+  try {
+    let calls = 0;
+    deps.turnDeps.generateBubbles = async () => {
+      calls++;
+      await db.query("UPDATE brainstorm_messages SET content='changed' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [id]);
+      return { bubbles: ['[Arka]: wrong identity'], fallbackUsed: false, keyRotated: false };
+    };
+    assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 0 });
+    assert.equal(calls, 1);
+    assert.equal((await readQueueStatus(db, id, userId)).turns[0].uncertaintyReason, 'context_invalid');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [id])).rows[0].n, 0);
+  } finally { await db.close(); }
+});
+
+test('provider adapter preflight preserves context failure before an additional request', async () => {
+  const { db, id, userId, deps } = await setup();
+  try {
+    let requests = 0;
+    deps.turnDeps.generateBubbles = async args => {
+      await checkProviderPreflight(args.beforeProviderRequest);
+      requests++;
+      await db.query("UPDATE brainstorm_messages SET content='changed' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [id]);
+      await checkProviderPreflight(args.beforeProviderRequest);
+      requests++;
+      return { bubbles: ['unreachable'], fallbackUsed: false, keyRotated: false };
+    };
+    assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 0 });
+    assert.equal(requests, 1);
+    assert.equal((await readQueueStatus(db, id, userId)).turns[0].uncertaintyReason, 'context_invalid');
+  } finally { await db.close(); }
+});
