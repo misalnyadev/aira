@@ -78,3 +78,20 @@ test('a committed failure continues to the next waiting turn, with at most five 
   assert.equal(calls, 5);
   assert.deepEqual(f.queue.turns.map((t) => t.status), ['failed', 'succeeded', 'succeeded', 'succeeded', 'succeeded']);
 });
+
+
+test('integrity warning blocks the runner before or between provider steps', async () => {
+  const before = fixture();
+  before.queue.contextIntegrity = 'inconsistent';
+  assert.equal(await runLocalQueue(before.client, 'r', 'j', options), 'blocked');
+  assert.equal(before.steps, 0);
+  const between = fixture();
+  const original = between.client.step;
+  between.client.step = async (...args) => {
+    const result = await original(...args);
+    between.queue.contextIntegrity = 'inconsistent';
+    return result;
+  };
+  assert.equal(await runLocalQueue(between.client, 'r', 'j', options), 'blocked');
+  assert.equal(between.steps, 1);
+});

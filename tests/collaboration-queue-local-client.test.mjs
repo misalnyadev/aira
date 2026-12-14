@@ -92,3 +92,11 @@ test('status rejects missing, malformed or mismatched success data without retry
   const present = localQueueClient(async () => Response.json({ queue: valid }));
   assert.deepEqual(await present.status('room', 'job'), valid);
 });
+
+
+test('active status permits only null or an inconsistent warning, never a positive verdict', async () => {
+  const valid = { jobId: 'job', roomId: 'room', userMessageId: 'msg', status: 'active', continuityFinalized: false, contextIntegrity: 'inconsistent', turns: [] };
+  assert.equal((await localQueueClient(async () => Response.json({ queue: valid })).status('room', 'job')).contextIntegrity, 'inconsistent');
+  const wrong = localQueueClient(async () => Response.json({ queue: { ...valid, contextIntegrity: 'consistent' } }));
+  await assert.rejects(wrong.status('room', 'job'), LocalQueueClientError);
+});

@@ -17,6 +17,7 @@ export async function runLocalQueue(client: RunnerClient, roomId: string, jobId:
     if (!options.shouldContinue()) return "stopped" as const;
     if (!status || status.jobId !== jobId || status.roomId !== roomId) return "unavailable" as const;
     options.onStatus(status);
+    if (status.contextIntegrity === "inconsistent") return "blocked" as const;
     if (status.status === "completed") return "completed" as const;
     const next = status.turns.find((turn) => !terminal.has(turn.status));
     if (!next || next.status !== "waiting" || steps >= 5) return "blocked" as const;
@@ -30,6 +31,7 @@ export async function runLocalQueue(client: RunnerClient, roomId: string, jobId:
     if (!options.shouldContinue()) return "stopped" as const;
     if (!updated || updated.jobId !== jobId || updated.roomId !== roomId) return "unavailable" as const;
     options.onStatus(updated);
+    if (updated.contextIntegrity === "inconsistent") return "blocked" as const;
     const finished = updated.turns.find((turn) => turn.ordinal === next.ordinal && turn.characterId === next.characterId);
     if (!finished || !terminal.has(finished.status)) return "blocked" as const;
   }
