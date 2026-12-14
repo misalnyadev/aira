@@ -1,6 +1,6 @@
 import { ProviderPreflightError } from "../ai/providerPreflight";
 import { queuedUserPrompt } from "./userPrompt";
-import { claimNextTurn, finishTurn, healClaimedProviderModel, isClaimActive, isCharacterMemoryEnabled, markTurnUncertain, promoteClaimedProviderKey, readClaimContext, type QueueClient } from "./store";
+import { QueueContextIntegrityError, claimNextTurn, finishTurn, healClaimedProviderModel, isClaimActive, isCharacterMemoryEnabled, markTurnUncertain, promoteClaimedProviderKey, readClaimContext, type QueueClient } from "./store";
 import { generateCollaborationTurn } from "../collaborationTurn";
 import { isAmbiguousGenerationFailure, safeFailureCategory } from "../collaborationReplySafety";
 import type { Character } from "../chatEngine";
@@ -48,7 +48,13 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
   };
   let context: Awaited<ReturnType<typeof readClaimContext>>;
   try { context = await deps.withClient((client) => readClaimContext(client, key)); }
-  catch { return preparationFailed(); }
+  catch (error) {
+    if (error instanceof QueueContextIntegrityError) {
+      const saved = await deps.withClient((client) => markTurnUncertain(client, key));
+      return { kind: saved ? "uncertain" as const : "stale" as const, ordinal: claim.ordinal };
+    }
+    return preparationFailed();
+  }
   if (!context || context.characterId !== claim.characterId) return { kind: "stale" as const, ordinal: claim.ordinal };
 
   // These potentially slow operations run outside the claim/read transactions.
