@@ -525,6 +525,17 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('GET')).json.queue.continuityFinalized, false);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);
     assert.equal((await http('POST', { action: 'clear_history', confirm: true }, auth, mutationUrl)).status, 409);
+    // Corrupt only a dummy role, check that finalization fails closed, then
+    // restore the fixture to continue the ordinary successful test.
+    const replyId = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0 AND bubble_index=0', [jobId])).rows[0].message_id;
+    await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [replyId]);
+    const blockedFinalization = await http('POST', { action: 'finalize', jobId });
+    assert.equal(blockedFinalization.status, 409);
+    assert.match(blockedFinalization.json.error, /tidak lengkap atau tidak sesuai/);
+    assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [jobId])).rows[0].continuity_finalized_at, null);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);
+    assert.equal(providerCalls, 2);
+    await db.query("UPDATE brainstorm_messages SET role='assistant' WHERE id=$1", [replyId]);
     assert.equal((await http('POST', { action: 'finalize', jobId })).json.result.kind, 'finalized');
     assert.deepEqual((await db.query('SELECT character_id FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows.map((r) => r.character_id), [ids[0]]);
     assert.equal((await http('POST', { action: 'finalize', jobId })).json.result.kind, 'already_finalized');

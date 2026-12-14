@@ -282,6 +282,38 @@ export async function isClaimActive(client: QueueClient, input: { jobId: string;
   return result.rows.length > 0;
 }
 
+/** Caller holds the job lock; validates and returns replies from one statement snapshot. */
+async function readValidatedReplies(client: QueueClient, jobId: string, roomId: string, beforeOrdinal: number | null, includeNames = false) {
+  // Fetch validation inputs and replies in one statement/snapshot. An inner
+  // join would silently drop a succeeded turn whose message/link was lost.
+  const replies = await client.query(`SELECT t.ordinal, t.character_id AS expected_character_id, t.bubble_count,
+      l.bubble_index, m.id, m.room_id, m.role, m.character_id, m.content, m.emotion, m.created_at
+      ${includeNames ? ', c.name AS character_name' : ''}
+    FROM collaboration_turns t
+    LEFT JOIN collaboration_turn_messages l ON l.job_id=t.job_id AND l.ordinal=t.ordinal
+    LEFT JOIN brainstorm_messages m ON m.id=l.message_id
+    ${includeNames ? 'LEFT JOIN characters c ON c.id=m.character_id' : ''}
+    WHERE t.job_id=$1 AND ($2::integer IS NULL OR t.ordinal<$2) AND t.status='succeeded'
+    ORDER BY t.ordinal,l.bubble_index`, [jobId, beforeOrdinal]);
+  let previousOrdinal = -1;
+  let expectedBubbleIndex = 0;
+  let expectedCount = 0;
+  for (const reply of replies.rows) {
+    if (reply.ordinal !== previousOrdinal) {
+      if (previousOrdinal !== -1 && expectedBubbleIndex !== expectedCount) throw new QueueContextIntegrityError();
+      previousOrdinal = reply.ordinal;
+      expectedBubbleIndex = 0;
+      expectedCount = reply.bubble_count;
+      if (!Number.isSafeInteger(expectedCount) || expectedCount < 1) throw new QueueContextIntegrityError();
+    }
+    if (reply.bubble_count !== expectedCount || reply.bubble_index !== expectedBubbleIndex++ || !reply.id || reply.room_id !== roomId ||
+        reply.role !== "assistant" || reply.character_id !== reply.expected_character_id ||
+        typeof reply.content !== "string" || !reply.content.trim()) throw new QueueContextIntegrityError();
+  }
+  if (previousOrdinal !== -1 && expectedBubbleIndex !== expectedCount) throw new QueueContextIntegrityError();
+  return replies.rows;
+}
+
 /**
  * Load a claimed turn's source and ordered context. This is a preparation
  * primitive, not an API: callers still validate the room, member and media.
@@ -307,34 +339,10 @@ export async function readClaimContext(client: QueueClient, input: {
       FROM brainstorm_messages WHERE room_id=$1 AND (created_at,id) <
         (SELECT created_at,id FROM brainstorm_messages WHERE id=$2 AND room_id=$1)
       ORDER BY created_at DESC,id DESC LIMIT 119`, [job.room_id, claimed.rows[0].user_message_id]);
-    // Fetch validation inputs and replies in one statement/snapshot. An inner
-    // join would silently drop a succeeded turn whose message/link was lost.
-    const replies = await client.query(`SELECT t.ordinal, t.character_id AS expected_character_id, t.bubble_count,
-        l.bubble_index, m.id, m.room_id, m.role, m.character_id, m.content, m.emotion, m.created_at
-      FROM collaboration_turns t
-      LEFT JOIN collaboration_turn_messages l ON l.job_id=t.job_id AND l.ordinal=t.ordinal
-      LEFT JOIN brainstorm_messages m ON m.id=l.message_id
-      WHERE t.job_id=$1 AND t.ordinal<$2 AND t.status='succeeded'
-      ORDER BY t.ordinal,l.bubble_index`, [input.jobId, input.ordinal]);
-    let previousOrdinal = -1;
-    let expectedBubbleIndex = 0;
-    let expectedCount = 0;
-    for (const reply of replies.rows) {
-      if (reply.ordinal !== previousOrdinal) {
-        if (previousOrdinal !== -1 && expectedBubbleIndex !== expectedCount) throw new QueueContextIntegrityError();
-        previousOrdinal = reply.ordinal;
-        expectedBubbleIndex = 0;
-        expectedCount = reply.bubble_count;
-        if (!Number.isSafeInteger(expectedCount) || expectedCount < 1) throw new QueueContextIntegrityError();
-      }
-      if (reply.bubble_count !== expectedCount || reply.bubble_index !== expectedBubbleIndex++ || !reply.id || reply.room_id !== job.room_id ||
-          reply.role !== "assistant" || reply.character_id !== reply.expected_character_id ||
-          typeof reply.content !== "string" || !reply.content.trim()) throw new QueueContextIntegrityError();
-    }
-    if (previousOrdinal !== -1 && expectedBubbleIndex !== expectedCount) throw new QueueContextIntegrityError();
+    const replies = await readValidatedReplies(client, input.jobId, job.room_id, input.ordinal);
     const count = await client.query("SELECT count(*)::int AS total FROM collaboration_turns WHERE job_id=$1", [input.jobId]);
     return { roomId: job.room_id, characterId: claimed.rows[0].character_id as string,
-      total: count.rows[0].total as number, source: source.rows[0], prior: prior.rows.reverse(), replies: replies.rows };
+      total: count.rows[0].total as number, source: source.rows[0], prior: prior.rows.reverse(), replies };
   });
 }
 
@@ -381,14 +389,11 @@ export async function finalizeQueueContinuity(client: QueueClient, jobId: string
     // at creation, so newly added members do not receive this room memory.
     const participants = await client.query(`SELECT c.id,c.name,c.memory_enabled FROM collaboration_job_participants p
       JOIN characters c ON c.id=p.character_id WHERE p.job_id=$1 AND c.user_id=$2 ORDER BY c.id FOR SHARE OF c`, [jobId, userId]);
-    const replies = await client.query(`SELECT m.character_id,c.name AS character_name,m.content
-      FROM collaboration_turn_messages l JOIN collaboration_turns t ON t.job_id=l.job_id AND t.ordinal=l.ordinal
-      JOIN brainstorm_messages m ON m.id=l.message_id LEFT JOIN characters c ON c.id=m.character_id
-      WHERE l.job_id=$1 AND t.status='succeeded' AND m.room_id=$2 ORDER BY l.ordinal,l.bubble_index`, [jobId, job.room_id]);
+    const replies = await readValidatedReplies(client, jobId, job.room_id, null, true);
     const enabled = participants.rows.filter((row) => row.memory_enabled === true);
-    if (enabled.length && replies.rows.length) {
+    if (enabled.length && replies.length) {
       const text = queuedUserPrompt({ content: source.content, imageUrl: source.image_url, attachmentName: source.attachment_name, attachmentText: source.attachment_text });
-      const summary = buildRoomContinuitySummary(text, Boolean(source.image_url), replies.rows.map((row) => ({
+      const summary = buildRoomContinuitySummary(text, Boolean(source.image_url), replies.map((row) => ({
         characterId: row.character_id, characterName: row.character_name, content: row.content,
       })));
       const status = source.mode === "brainstorm" ? "planning" : source.scene_canonical ? "canon" : "practice";
