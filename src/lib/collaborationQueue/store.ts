@@ -50,6 +50,15 @@ function turnSequenceHash(ids: string[]) {
   return createHash("sha256").update(JSON.stringify(ids)).digest("hex");
 }
 
+type QueueSource = { id: string; room_id: string; role: string; content: string; image_url: string | null;
+  attachment_name: string | null; attachment_text: string | null; created_at: Date };
+// A consistency fingerprint, not a secret or a signature. It does not cover
+// external bytes at image_url or previously existing room history.
+function sourceHash(source: Pick<QueueSource, "id" | "room_id" | "content" | "image_url" | "attachment_name" | "attachment_text">) {
+  return createHash("sha256").update(JSON.stringify([source.id.toLowerCase(), source.room_id.toLowerCase(), source.content,
+    source.image_url, source.attachment_name, source.attachment_text])).digest("hex");
+}
+
 async function existingQueue(client: QueueClient, input: Input, fingerprint: string) {
   const result = await client.query("SELECT id, room_id, user_message_id, payload_hash FROM collaboration_jobs WHERE id=$1", [input.id]);
   if (!result.rows.length) return null;
@@ -103,7 +112,10 @@ export async function createQueue(client: QueueClient, input: Input) {
     const messageId = randomUUID();
     await client.query(`INSERT INTO brainstorm_messages (id, room_id, role, content, image_url, attachment_name, attachment_text)
       VALUES ($1,$2,'user',$3,$4,$5,$6)`, [messageId, input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText]);
-    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status,expected_turn_count,expected_turn_hash) VALUES($1,$2,$3,$4,$5,$6,$7)", [input.id, input.roomId, messageId, fingerprint, selectedIds.length ? "active" : "completed", selectedIds.length, turnSequenceHash(selectedIds)]);
+    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status,expected_turn_count,expected_turn_hash,expected_source_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8)", [input.id, input.roomId, messageId, fingerprint, selectedIds.length ? "active" : "completed", selectedIds.length, turnSequenceHash(selectedIds), sourceHash({
+        id: messageId, room_id: input.roomId, content: input.content, image_url: input.imageUrl,
+        attachment_name: input.attachmentName, attachment_text: input.attachmentText,
+      })]);
     for (const member of members.rows) {
       await client.query("INSERT INTO collaboration_job_participants(job_id,character_id) VALUES($1,$2)", [input.id, member.character_id]);
     }
@@ -115,10 +127,10 @@ export async function createQueue(client: QueueClient, input: Input) {
 }
 
 async function lockJob(client: QueueClient, jobId: string, userId: string) {
-  const job = await client.query(`SELECT j.id, j.room_id, j.status, j.continuity_finalized_at, j.expected_turn_count, j.expected_turn_hash FROM collaboration_jobs j
+  const job = await client.query(`SELECT j.id, j.room_id, j.user_message_id, j.status, j.continuity_finalized_at, j.expected_turn_count, j.expected_turn_hash, j.expected_source_hash FROM collaboration_jobs j
     JOIN brainstorm_rooms r ON r.id=j.room_id WHERE j.id=$1 AND r.user_id=$2 FOR UPDATE OF j`, [jobId, userId]);
   if (!job.rows.length) throw new Error("Queue not found");
-  return job.rows[0] as { id: string; room_id: string; status: string; continuity_finalized_at: Date | null; expected_turn_count: number; expected_turn_hash: string };
+  return job.rows[0] as { id: string; room_id: string; user_message_id: string; status: string; continuity_finalized_at: Date | null; expected_turn_count: number; expected_turn_hash: string; expected_source_hash: string };
 }
 
 // A bounded snapshot of ordered IDs detects accidental substitutions, not a
@@ -134,6 +146,14 @@ async function requireTurnSequence(client: QueueClient, jobId: string, expected:
   if (!validTurnSequence(turns.rows as { ordinal: number; character_id: string }[], expected, hash)) throw new QueueContextIntegrityError();
 }
 
+async function requireQueueSource(client: QueueClient, job: { room_id: string; user_message_id: string; expected_source_hash: string }) {
+  const result = await client.query(`SELECT id,room_id,role,content,image_url,attachment_name,attachment_text,created_at
+    FROM brainstorm_messages WHERE id=$1 AND room_id=$2 AND role='user'`, [job.user_message_id, job.room_id]);
+  const source = result.rows[0] as QueueSource | undefined;
+  if (!source || typeof source.content !== "string" || sourceHash(source) !== job.expected_source_hash) throw new QueueContextIntegrityError();
+  return source;
+}
+
 /** Claims only the first unfinished turn; a timed-out claim is never automatically retried. */
 export async function claimNextTurn(client: QueueClient, jobId: string, userId: string, leaseSeconds = 120, expected?: { ordinal: number; uncertaintyVersion: number }) {
   if (!Number.isInteger(leaseSeconds) || leaseSeconds < 90 || leaseSeconds > 600) throw new Error("Invalid lease");
@@ -141,6 +161,7 @@ export async function claimNextTurn(client: QueueClient, jobId: string, userId: 
     const job = await lockJob(client, jobId, userId);
     if (job.status === "completed") return { kind: "done" as const };
     await requireTurnSequence(client, jobId, job.expected_turn_count, job.expected_turn_hash);
+    await requireQueueSource(client, job);
     await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL, uncertainty_reason='unresolved', uncertainty_version=uncertainty_version+1
       WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
     const turns = await client.query(`SELECT ordinal, character_id, status, uncertainty_version FROM collaboration_turns WHERE job_id=$1
@@ -216,6 +237,7 @@ export async function resolveUncertainTurn(client: QueueClient, jobId: string, u
   return inTransaction(client, async () => {
     const job = await lockJob(client, jobId, userId);
     await requireTurnSequence(client, jobId, job.expected_turn_count, job.expected_turn_hash);
+    await requireQueueSource(client, job);
     const result = await client.query("UPDATE collaboration_turns SET status=$3,uncertainty_reason=NULL WHERE job_id=$1 AND ordinal=$2 AND status='uncertain' AND uncertainty_version=$4 RETURNING ordinal", [jobId, ordinal, action === "retry" ? "waiting" : "skipped", uncertaintyVersion]);
     if (!result.rows.length) return false;
     const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [jobId]);
@@ -354,10 +376,7 @@ export async function readClaimContext(client: QueueClient, input: {
       [input.jobId, input.ordinal, input.claimId]);
     if (!claimed.rows.length) return null;
     await requireTurnSequence(client, input.jobId, job.expected_turn_count, job.expected_turn_hash);
-    const source = await client.query(`SELECT id, content, image_url, attachment_name, attachment_text, created_at
-      FROM brainstorm_messages WHERE id=$1 AND room_id=$2 AND role='user'`,
-      [claimed.rows[0].user_message_id, job.room_id]);
-    if (!source.rows.length) throw new Error("Queue source message not found");
+    const source = await requireQueueSource(client, job);
     const prior = await client.query(`SELECT id, role, character_id, content, image_url, attachment_name, attachment_text, created_at
       FROM brainstorm_messages WHERE room_id=$1 AND (created_at,id) <
         (SELECT created_at,id FROM brainstorm_messages WHERE id=$2 AND room_id=$1)
@@ -365,7 +384,7 @@ export async function readClaimContext(client: QueueClient, input: {
     const replies = await readValidatedReplies(client, input.jobId, job.room_id, input.ordinal);
     const count = await client.query("SELECT count(*)::int AS total FROM collaboration_turns WHERE job_id=$1", [input.jobId]);
     return { roomId: job.room_id, characterId: claimed.rows[0].character_id as string,
-      total: count.rows[0].total as number, source: source.rows[0], prior: prior.rows.reverse(), replies };
+      total: count.rows[0].total as number, source, prior: prior.rows.reverse(), replies };
   });
 }
 
@@ -375,26 +394,31 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
     const job = await lockJob(client, jobId, userId);
     await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL, uncertainty_reason='unresolved',
       uncertainty_version=uncertainty_version+1 WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
-    const source = await client.query("SELECT user_message_id FROM collaboration_jobs WHERE id=$1", [jobId]);
     const turns = await client.query(`SELECT ordinal,character_id,status,failure_reason,uncertainty_reason,uncertainty_version
       FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal`, [jobId]);
     // Advisory snapshot for the owner, not an authorization or repair. The
     // finalizer independently validates again in its own transaction.
-    // Active jobs only report a negative verdict for a changed turn sequence;
+    // Active jobs only report a negative verdict for a changed source or turn sequence;
     // null does not assert that prior replies or future writes are valid.
     let contextIntegrity: "consistent" | "inconsistent" | null = null;
-    if (job.status === "active" && !validTurnSequence(turns.rows as { ordinal: number; character_id: string }[], job.expected_turn_count, job.expected_turn_hash)) contextIntegrity = "inconsistent";
+    if (job.status === "active") {
+      try {
+        if (!validTurnSequence(turns.rows as { ordinal: number; character_id: string }[], job.expected_turn_count, job.expected_turn_hash)) throw new QueueContextIntegrityError();
+        await requireQueueSource(client, job);
+      } catch (error) { if (error instanceof QueueContextIntegrityError) contextIntegrity = "inconsistent"; else throw error; }
+    }
     if (job.status === "completed" && !job.continuity_finalized_at) {
       try {
         if (!validTurnSequence(turns.rows as { ordinal: number; character_id: string }[], job.expected_turn_count, job.expected_turn_hash) ||
             turns.rows.some((turn) => !["succeeded", "failed", "skipped"].includes(turn.status))) throw new QueueContextIntegrityError();
+        await requireQueueSource(client, job);
         await readValidatedReplies(client, jobId, job.room_id, null);
         contextIntegrity = "consistent";
       }
       catch (error) { if (error instanceof QueueContextIntegrityError) contextIntegrity = "inconsistent"; else throw error; }
     }
     return {
-      jobId: job.id, roomId: job.room_id, userMessageId: source.rows[0].user_message_id as string,
+      jobId: job.id, roomId: job.room_id, userMessageId: job.user_message_id,
       status: job.status as "active" | "completed", continuityFinalized: Boolean(job.continuity_finalized_at), contextIntegrity,
       turns: turns.rows.map((row) => ({ ordinal: row.ordinal as number, characterId: row.character_id as string,
         status: row.status as string, failureReason: row.failure_reason as QueueFailureReason | null,
@@ -417,6 +441,7 @@ export async function finalizeQueueContinuity(client: QueueClient, jobId: string
     if (job.status !== "completed") return { kind: "pending" as const };
     if (job.continuity_finalized_at) return { kind: "already_finalized" as const };
     await requireTurnSequence(client, jobId, job.expected_turn_count, job.expected_turn_hash);
+    await requireQueueSource(client, job);
     // The job marker alone is not proof that every selected turn finished.
     // All cooperating queue writers hold the job lock before changing turns.
     const unfinished = await client.query(`SELECT 1 FROM collaboration_turns
@@ -426,8 +451,9 @@ export async function finalizeQueueContinuity(client: QueueClient, jobId: string
       m.attachment_name,m.attachment_text,m.created_at FROM collaboration_jobs j
       JOIN brainstorm_rooms r ON r.id=j.room_id JOIN brainstorm_messages m ON m.id=j.user_message_id
       WHERE j.id=$1 AND r.user_id=$2 AND m.room_id=r.id AND m.role='user'`, [jobId, userId]);
-    if (!rows.rows.length) throw new Error("Queue source message not found");
+    if (!rows.rows.length) throw new QueueContextIntegrityError();
     const source = rows.rows[0];
+    if (typeof source.content !== "string" || sourceHash({ ...source, room_id: job.room_id }) !== job.expected_source_hash) throw new QueueContextIntegrityError();
     if (source.mode !== "scene" && source.mode !== "brainstorm") throw new Error("Invalid room mode");
     // Lock current toggle rows while deciding and writing. Snapshot participants
     // at creation, so newly added members do not receive this room memory.
