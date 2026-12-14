@@ -500,7 +500,17 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { action: 'step', jobId })).status, 400);
     assert.equal((await http('POST', { action: 'step', jobId, ordinal: 0, uncertaintyVersion: 0 })).json.result.kind, 'stale');
     assert.equal(providerCalls, 1);
-    assert.equal((await http('POST', { action: 'step', jobId, ordinal: 1, uncertaintyVersion: 0 })).json.result.kind, 'succeeded');
+    // A dummy prior reply becomes inconsistent. The following talent must not
+    // call the provider, and the owner-scoped status explains why it stopped.
+    const priorReplyId = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0 AND bubble_index=0', [jobId])).rows[0].message_id;
+    await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [priorReplyId]);
+    assert.equal((await http('POST', { action: 'step', jobId, ordinal: 1, uncertaintyVersion: 0 })).json.result.kind, 'uncertain');
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.turns[1].uncertaintyReason, 'context_invalid');
+    assert.equal(providerCalls, 1);
+    await db.query("UPDATE brainstorm_messages SET role='assistant' WHERE id=$1", [priorReplyId]);
+    assert.equal((await http('POST', { action: 'resolve', jobId, ordinal: 1, choice: 'retry', uncertaintyVersion: 1, confirmProviderMayStillRun: true })).json.changed, true);
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.turns[1].uncertaintyReason, null);
+    assert.equal((await http('POST', { action: 'step', jobId, ordinal: 1, uncertaintyVersion: 1 })).json.result.kind, 'succeeded');
     assert.equal(providerCalls, 2);
     assert.match(JSON.stringify(providerBodies[1].messages), /Jawaban contoh nomor 1/);
     assert.match(JSON.stringify(providerBodies[1].messages), /dokumen contoh/);

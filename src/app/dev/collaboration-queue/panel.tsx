@@ -414,6 +414,7 @@ export function LocalQueuePanel() {
         </div>}
         {next?.status === "running" && <p>Giliran masih berjalan. Periksa status lagi tanpa mengirim ulang.</p>}
         {next?.status === "uncertain" && <div className="space-y-2">
+          {next.uncertaintyReason === "context_invalid" && <p>Riwayat jawaban sebelumnya tidak lengkap atau tidak sesuai. Retry atau melewati giliran tidak memperbaiki riwayat; periksa dulu sebelum melanjutkan.</p>}
           <p>Hasil belum pasti. Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya, meskipun status sudah diperiksa. Mencoba ulang dapat menyebabkan panggilan dan biaya ganda.</p>
           <p>Melewati giliran tidak membatalkan panggilan lama; menjalankan giliran berikutnya dapat berjalan bersamaan dengannya. Periksa riwayat sebelum memilih.</p>
           <div className="flex gap-2">

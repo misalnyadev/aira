@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { createQueue, claimNextTurn, resolveUncertainTurn, markTurnUncertain, promoteClaimedProviderKey, healClaimedProviderModel } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, resolveUncertainTurn, readQueueStatus, markTurnUncertain, promoteClaimedProviderKey, healClaimedProviderModel } from '../src/lib/collaborationQueue/store.ts';
 import { processQueuedTurn } from '../src/lib/collaborationQueue/worker.ts';
 import { AiProviderError } from '../src/lib/ai/types.ts';
 import { generateGeminiReply } from '../src/lib/ai/gemini.ts';
@@ -672,9 +672,18 @@ test('inconsistent committed previous replies pause before the next provider cal
       if (corruption === 'blank') await db.query("UPDATE brainstorm_messages SET content=' ' WHERE id=$1", [links[0].message_id]);
       assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 1 });
       assert.equal(calls.length, 1, corruption);
-      assert.equal((await db.query('SELECT status FROM collaboration_turns WHERE job_id=$1 AND ordinal=1', [id])).rows[0].status, 'uncertain');
+      const status = await readQueueStatus(db, id, userId);
+      assert.equal(status.turns[1].status, 'uncertain');
+      assert.equal(status.turns[1].uncertaintyReason, 'context_invalid');
       assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 1 })).kind, 'uncertain');
       assert.equal(calls.length, 1);
+      if (corruption === 'missing-last') {
+        assert.equal(await resolveUncertainTurn(db, id, userId, 1, 'retry', 1), true);
+        assert.equal((await readQueueStatus(db, id, userId)).turns[1].uncertaintyReason, null);
+        assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 1 })).kind, 'uncertain');
+        assert.equal((await readQueueStatus(db, id, userId)).turns[1].uncertaintyReason, 'context_invalid');
+        assert.equal(calls.length, 1);
+      }
     } finally { await db.close(); }
   }
 });

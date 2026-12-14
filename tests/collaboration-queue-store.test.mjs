@@ -137,6 +137,7 @@ test('status recovery is owner-scoped and never claims or exposes secrets', asyn
     const uncertain = await readQueueStatus(db, input.id, input.userId);
     assert.equal(uncertain.turns[0].status, 'uncertain');
     assert.equal(uncertain.turns[0].uncertaintyVersion, 1);
+    assert.equal(uncertain.turns[0].uncertaintyReason, 'unresolved');
     assert.equal((await readQueueStatus(db, input.id, input.userId)).turns[0].uncertaintyVersion, 1);
     assert.equal(await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: first.claimId, outcome: { kind: 'failed' } }), false);
     assert.equal(await resolveUncertainTurn(db, input.id, input.userId, 0, 'retry', 1), true);
