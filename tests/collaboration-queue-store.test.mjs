@@ -249,3 +249,22 @@ test('prior message field changes fail closed while original history is preserve
     } finally { await db.close(); }
   }
 });
+
+test('active job with no unfinished turns cannot complete with damaged replies', async () => {
+  const { db, input } = await setup();
+  try {
+    await createQueue(db, input);
+    for (let ordinal = 0; ordinal < 2; ordinal++) {
+      const claim = await claimNextTurn(db, input.id, input.userId);
+      await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal, claimId: claim.claimId,
+        outcome: { kind: 'success', bubbles: [{ content: `original ${ordinal}`, emotion: null }] } });
+    }
+    await db.query("UPDATE collaboration_jobs SET status='active' WHERE id=$1", [input.id]);
+    const message = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0', [input.id])).rows[0].message_id;
+    await db.query("UPDATE brainstorm_messages SET content='edited valid text' WHERE id=$1", [message]);
+    await assert.rejects(claimNextTurn(db, input.id, input.userId), /Queue context integrity/);
+    assert.equal((await db.query('SELECT status FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].status, 'active');
+    await db.query("UPDATE brainstorm_messages SET content='original 0' WHERE id=$1", [message]);
+    assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'done');
+  } finally { await db.close(); }
+});

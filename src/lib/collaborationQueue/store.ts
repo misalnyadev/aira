@@ -217,12 +217,16 @@ export async function claimNextTurn(client: QueueClient, jobId: string, userId: 
     const turns = await client.query(`SELECT ordinal, character_id, status, uncertainty_version FROM collaboration_turns WHERE job_id=$1
       AND status NOT IN ('succeeded','failed','skipped') ORDER BY ordinal LIMIT 1`, [jobId]);
     if (!turns.rows.length) {
+      await readValidatedReplies(client, jobId, job.room_id, null);
       await client.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [jobId]);
       return { kind: "done" as const };
     }
     const turn = turns.rows[0];
     if (expected && (turn.ordinal !== expected.ordinal || turn.uncertainty_version !== expected.uncertaintyVersion)) return { kind: "stale" as const };
     if (turn.status !== "waiting") return { kind: turn.status as "running" | "uncertain", ordinal: turn.ordinal as number };
+    // Detect already damaged replies before creating a claim; no provider has
+    // been called, so a waiting turn need not become artificially uncertain.
+    await readValidatedReplies(client, jobId, job.room_id, null);
     const claimId = randomUUID();
     await client.query(`UPDATE collaboration_turns SET status='running',claim_id=$3,lease_until=clock_timestamp()+($4 * interval '1 second') WHERE job_id=$1 AND ordinal=$2`, [jobId, turn.ordinal, claimId, leaseSeconds]);
     return { kind: "claimed" as const, ordinal: turn.ordinal as number, characterId: turn.character_id as string, claimId };

@@ -582,7 +582,15 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(providerCalls, 1);
     await db.query("UPDATE brainstorm_messages SET content='Jawaban contoh nomor 1.' WHERE id=$1", [priorReplyId]);
     await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [priorReplyId]);
-    assert.equal((await http('POST', { action: 'step', jobId, ordinal: 1, uncertaintyVersion: 0 })).json.result.kind, 'uncertain');
+    const blockedClaim = await http('POST', { action: 'step', jobId, ordinal: 1, uncertaintyVersion: 0 });
+    assert.equal(blockedClaim.status, 409);
+    assert.equal(blockedClaim.json.code, 'QUEUE_CONTEXT_INTEGRITY');
+    const waitingTurn = (await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.turns[1];
+    assert.equal(waitingTurn.status, 'waiting');
+    assert.equal(waitingTurn.uncertaintyVersion, 0);
+    // A separate dummy uncertainty simulates a context change after claim;
+    // direct recovery must still reject damaged replies.
+    await db.query("UPDATE collaboration_turns SET status='uncertain',uncertainty_reason='context_invalid',uncertainty_version=1 WHERE job_id=$1 AND ordinal=1", [jobId]);
     assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.turns[1].uncertaintyReason, 'context_invalid');
     assert.equal(providerCalls, 1);
     for (const choice of ['retry', 'skip']) {
