@@ -166,8 +166,10 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.equal(stepCalls, 2);
     queue.turns[0].status = 'uncertain';
     queue.turns[0].uncertaintyVersion = 2;
+    queue.turns[0].uncertaintyReason = 'context_invalid';
     click('Periksa ID terakhir');
     await screen.findByText(/Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya/);
+    assert.ok(screen.getByText(/Retry atau melewati giliran tidak memperbaiki riwayat/));
     click('Lewati giliran');
     await screen.findAllByText(/Pilihan dicatat/);
     assert.equal(resolveCalls, 2);

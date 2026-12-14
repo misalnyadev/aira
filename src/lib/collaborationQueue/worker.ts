@@ -50,7 +50,7 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
   try { context = await deps.withClient((client) => readClaimContext(client, key)); }
   catch (error) {
     if (error instanceof QueueContextIntegrityError) {
-      const saved = await deps.withClient((client) => markTurnUncertain(client, key));
+      const saved = await deps.withClient((client) => markTurnUncertain(client, { ...key, reason: "context_invalid" }));
       return { kind: saved ? "uncertain" as const : "stale" as const, ordinal: claim.ordinal };
     }
     return preparationFailed();

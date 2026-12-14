@@ -5,7 +5,7 @@ export type LocalQueueStatus = {
   userMessageId: string;
   status: "active" | "completed";
   continuityFinalized: boolean;
-  turns: { ordinal: number; characterId: string; status: "waiting" | "running" | "succeeded" | "failed" | "uncertain" | "skipped"; failureReason: string | null; uncertaintyVersion: number }[];
+  turns: { ordinal: number; characterId: string; status: "waiting" | "running" | "succeeded" | "failed" | "uncertain" | "skipped"; failureReason: string | null; uncertaintyReason: "unresolved" | "context_invalid" | null; uncertaintyVersion: number }[];
 };
 type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
 export class LocalQueueClientError extends Error {

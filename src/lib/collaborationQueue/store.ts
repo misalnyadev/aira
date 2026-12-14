@@ -122,7 +122,7 @@ export async function claimNextTurn(client: QueueClient, jobId: string, userId: 
   return inTransaction(client, async () => {
     const job = await lockJob(client, jobId, userId);
     if (job.status === "completed") return { kind: "done" as const };
-    await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL, uncertainty_version=uncertainty_version+1
+    await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL, uncertainty_reason='unresolved', uncertainty_version=uncertainty_version+1
       WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
     const turns = await client.query(`SELECT ordinal, character_id, status, uncertainty_version FROM collaboration_turns WHERE job_id=$1
       AND status NOT IN ('succeeded','failed','skipped') ORDER BY ordinal LIMIT 1`, [jobId]);
@@ -176,14 +176,16 @@ export async function finishTurn(client: QueueClient, input: {
 }
 
 /** Fence an ambiguous provider outcome; never allow a stale or expired claim to change a turn. */
-export async function markTurnUncertain(client: QueueClient, input: { jobId: string; userId: string; ordinal: number; claimId: string }) {
+export async function markTurnUncertain(client: QueueClient, input: { jobId: string; userId: string; ordinal: number; claimId: string; reason?: "unresolved" | "context_invalid" }) {
+  const reason = input.reason ?? "unresolved";
+  if (reason !== "unresolved" && reason !== "context_invalid") throw new Error("Invalid uncertainty reason");
   return inTransaction(client, async () => {
     await lockJob(client, input.jobId, input.userId);
     // Evaluate expiry only after any wait for the turn row lock.
     await client.query('SELECT ordinal FROM collaboration_turns WHERE job_id=$1 AND ordinal=$2 FOR UPDATE', [input.jobId, input.ordinal]);
     const result = await client.query(`UPDATE collaboration_turns SET status='uncertain',claim_id=NULL,lease_until=NULL,
-      uncertainty_version=uncertainty_version+1 WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running'
-      AND lease_until > clock_timestamp() RETURNING ordinal`, [input.jobId, input.ordinal, input.claimId]);
+      uncertainty_reason=$4,uncertainty_version=uncertainty_version+1 WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running'
+      AND lease_until > clock_timestamp() RETURNING ordinal`, [input.jobId, input.ordinal, input.claimId, reason]);
     return result.rows.length > 0;
   });
 }
@@ -194,7 +196,7 @@ export async function resolveUncertainTurn(client: QueueClient, jobId: string, u
   if (action !== "retry" && action !== "skip") throw new Error("Invalid recovery action");
   return inTransaction(client, async () => {
     await lockJob(client, jobId, userId);
-    const result = await client.query("UPDATE collaboration_turns SET status=$3 WHERE job_id=$1 AND ordinal=$2 AND status='uncertain' AND uncertainty_version=$4 RETURNING ordinal", [jobId, ordinal, action === "retry" ? "waiting" : "skipped", uncertaintyVersion]);
+    const result = await client.query("UPDATE collaboration_turns SET status=$3,uncertainty_reason=NULL WHERE job_id=$1 AND ordinal=$2 AND status='uncertain' AND uncertainty_version=$4 RETURNING ordinal", [jobId, ordinal, action === "retry" ? "waiting" : "skipped", uncertaintyVersion]);
     if (!result.rows.length) return false;
     const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [jobId]);
     if (!remaining.rows.length) await client.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [jobId]);
@@ -350,17 +352,17 @@ export async function readClaimContext(client: QueueClient, input: {
 export async function readQueueStatus(client: QueueClient, jobId: string, userId: string) {
   return inTransaction(client, async () => {
     const job = await lockJob(client, jobId, userId);
-    await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL,
+    await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL, uncertainty_reason='unresolved',
       uncertainty_version=uncertainty_version+1 WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
     const source = await client.query("SELECT user_message_id FROM collaboration_jobs WHERE id=$1", [jobId]);
-    const turns = await client.query(`SELECT ordinal,character_id,status,failure_reason,uncertainty_version
+    const turns = await client.query(`SELECT ordinal,character_id,status,failure_reason,uncertainty_reason,uncertainty_version
       FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal`, [jobId]);
     return {
       jobId: job.id, roomId: job.room_id, userMessageId: source.rows[0].user_message_id as string,
       status: job.status as "active" | "completed", continuityFinalized: Boolean(job.continuity_finalized_at),
       turns: turns.rows.map((row) => ({ ordinal: row.ordinal as number, characterId: row.character_id as string,
         status: row.status as string, failureReason: row.failure_reason as QueueFailureReason | null,
-        uncertaintyVersion: row.uncertainty_version as number })),
+        uncertaintyReason: row.uncertainty_reason as "unresolved" | "context_invalid" | null, uncertaintyVersion: row.uncertainty_version as number })),
     };
   });
 }
