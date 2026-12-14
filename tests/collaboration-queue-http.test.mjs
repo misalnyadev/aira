@@ -541,6 +541,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [replyId]);
     const blockedFinalization = await http('POST', { action: 'finalize', jobId });
     assert.equal(blockedFinalization.status, 409);
+    assert.equal(blockedFinalization.json.code, 'QUEUE_CONTEXT_INTEGRITY');
     assert.match(blockedFinalization.json.error, /tidak lengkap atau tidak sesuai/);
     assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [jobId])).rows[0].continuity_finalized_at, null);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);

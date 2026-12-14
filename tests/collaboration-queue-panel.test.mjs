@@ -20,7 +20,7 @@ test('local panel recovers after disconnected create/step without automatic prov
   const { LocalQueuePanel } = await import('../src/app/dev/collaboration-queue/panel.tsx');
   let queue = null;
   let createCalls = 0, stepCalls = 0, resolveCalls = 0, uploadCalls = 0, lastCreate;
-  let uploadFailure = false;
+  let uploadFailure = false, integrityFailure = true, finalizeCalls = 0;
   let failCreate = true, failStep = true, hideQueue = false, raceNextCreate = false;
   const messages = [];
   const rooms = [{ id: 'room-1', title: 'Ruang contoh', members: [{ characterId: 'one', name: 'Sherly' }, { characterId: 'two', name: 'Arka' }] }];
@@ -63,7 +63,7 @@ test('local panel recovers after disconnected create/step without automatic prov
         if (failStep) { failStep = false; throw new Error('lost after saving reply'); }
         return Response.json({ result: { kind: 'succeeded' } });
       }
-      if (body.action === 'finalize') { queue.continuityFinalized = true; return Response.json({ result: { kind: 'finalized' } }); }
+      if (body.action === 'finalize') { finalizeCalls++; if (integrityFailure) { integrityFailure = false; return Response.json({ code: 'QUEUE_CONTEXT_INTEGRITY', error: 'private test error' }, { status: 409 }); } queue.continuityFinalized = true; return Response.json({ result: { kind: 'finalized' } }); }
       if (body.action === 'resolve') {
         resolveCalls++;
         if (body.choice === 'retry') assert.equal(body.confirmProviderMayStillRun, true);
@@ -132,7 +132,20 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.equal(stepCalls, 2);
     assert.equal(createCalls, 1);
     click('Selesaikan kesinambungan');
+    await screen.findAllByText(/Finalisasi tertahan karena jawaban sebelumnya tidak lengkap/);
+    assert.equal(finalizeCalls, 1);
+    assert.equal(stepCalls, 2);
+    assert.equal(createCalls, 1);
+    assert.equal(queue.continuityFinalized, false);
+    assert.equal(screen.getByRole('button', { name: 'Selesaikan kesinambungan' }).disabled, true);
+    assert.equal(within(chat).getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
+    assert.equal(screen.queryByText(/private test error/), null);
+    click('Periksa ID terakhir');
+    await waitFor(() => assert.equal(screen.getByRole('button', { name: 'Selesaikan kesinambungan' }).disabled, false));
+    assert.equal(finalizeCalls, 1);
+    click('Selesaikan kesinambungan');
     await screen.findAllByText(/Kesinambungan diproses/);
+    assert.equal(finalizeCalls, 2);
     click('Tutup tampilan chat uji');
 
     fireEvent.change(screen.getByRole('textbox', { name: 'Pesan uji' }), { target: { value: '@all tes lagi' } });

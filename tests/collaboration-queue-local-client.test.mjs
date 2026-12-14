@@ -58,3 +58,17 @@ test('retry confirmation is never invented by the client', async () => {
   await client.resolve('room', 'job', 0, 'skip', 1, true);
   assert.deepEqual(bodies.map(body => body.confirmProviderMayStillRun), [undefined, undefined, true, undefined]);
 });
+
+test('only fixed finalization integrity code is recognized; raw errors stay private', async () => {
+  for (const [status, body, expected] of [
+    [409, { code: 'QUEUE_CONTEXT_INTEGRITY', error: 'private text' }, 'context_integrity'],
+    [409, { code: 'OTHER', error: 'private text' }, null],
+    [500, { code: 'QUEUE_CONTEXT_INTEGRITY', error: 'private text' }, null],
+  ]) {
+    const client = localQueueClient(async () => Response.json(body, { status }));
+    await assert.rejects(client.finalize('room', 'job'), error => error instanceof LocalQueueClientError && error.code === expected && !error.message.includes('private'));
+    await assert.rejects(client.create('room', 'job', 'hello'), error => error instanceof LocalQueueClientError && error.code === null);
+  }
+  const malformed = localQueueClient(async () => new Response('not json private text', { status: 409 }));
+  await assert.rejects(malformed.finalize('room', 'job'), error => error instanceof LocalQueueClientError && error.code === null && !error.message.includes('private'));
+});

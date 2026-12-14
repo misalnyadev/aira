@@ -98,7 +98,12 @@ export function LocalQueuePanel() {
     busyRef.current = true;
     setBusy(true);
     try { await fn(); }
-    catch { setNotice("Koneksi atau permintaan gagal. Periksa antrean dan riwayat sebelum mengulang; jangan kirim ulang otomatis."); setNeedsCheck(true); }
+    catch (error) {
+      setNotice(error instanceof LocalQueueClientError && error.code === "context_integrity"
+        ? "Finalisasi tertahan karena jawaban sebelumnya tidak lengkap atau tidak sesuai. Ingatan baru tidak disimpan. Periksa riwayat; jangan mengirim ulang otomatis."
+        : "Koneksi atau permintaan gagal. Periksa antrean dan riwayat sebelum mengulang; jangan kirim ulang otomatis.");
+      setNeedsCheck(true);
+    }
     finally { busyRef.current = false; setBusy(false); }
   }
   function loadRooms() {
