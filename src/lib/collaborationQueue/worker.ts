@@ -1,6 +1,6 @@
 import { ProviderPreflightError } from "../ai/providerPreflight";
 import { queuedUserPrompt } from "./userPrompt";
-import { QueueContextIntegrityError, claimNextTurn, finishTurn, healClaimedProviderModel, isClaimActive, isCharacterMemoryEnabled, markTurnUncertain, promoteClaimedProviderKey, readClaimContext, type QueueClient } from "./store";
+import { QueueContextIntegrityError, claimNextTurn, finishTurn, healClaimedProviderModel, isCharacterMemoryEnabled, markTurnUncertain, promoteClaimedProviderKey, readClaimContext, type QueueClient } from "./store";
 import { generateCollaborationTurn } from "../collaborationTurn";
 import { isAmbiguousGenerationFailure, safeFailureCategory } from "../collaborationReplySafety";
 import type { Character } from "../chatEngine";
@@ -32,6 +32,8 @@ type Dependencies = {
 };
 
 class StaleClaimError extends Error {}
+// Preserved through provider adapters, which sanitize other preflight errors.
+class ContextPreflightError extends ProviderPreflightError {}
 
 /** One explicit request processes at most one talent; never schedules a retry. */
 export async function processQueuedTurn(jobId: string, userId: string, deps: Dependencies, expected: { ordinal: number; uncertaintyVersion: number }) {
@@ -103,7 +105,13 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
     return deps.memoryRevisionGuard(userId, character.id, revision);
   };
   const preflight = async () => {
-    if (!await deps.withClient((client) => isClaimActive(client, key))) return false;
+    try {
+      const current = await deps.withClient((client) => readClaimContext(client, key));
+      if (!current || current.characterId !== claim.characterId) return false;
+    } catch (error) {
+      if (error instanceof QueueContextIntegrityError) throw new ContextPreflightError(false);
+      throw error;
+    }
     if (character.memoryEnabled && !await memoryStillEnabled()) throw new ProviderPreflightError(false);
     return true;
   };
@@ -150,6 +158,10 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
       });
   } catch (error) {
     if (error instanceof StaleClaimError || (error instanceof ProviderPreflightError && error.claimLost)) return { kind: "stale" as const, ordinal: claim.ordinal };
+    if (error instanceof ContextPreflightError) {
+      const saved = await deps.withClient((client) => markTurnUncertain(client, { ...key, reason: "context_invalid" }));
+      return { kind: saved ? "uncertain" as const : "stale" as const, ordinal: claim.ordinal };
+    }
     if (error instanceof ProviderPreflightError) {
       const saved = await deps.withClient((client) => markTurnUncertain(client, key));
       return { kind: saved ? "uncertain" as const : "stale" as const, ordinal: claim.ordinal };
