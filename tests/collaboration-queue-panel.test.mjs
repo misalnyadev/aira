@@ -144,7 +144,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.equal(stepCalls, 2);
     assert.equal(createCalls, 1);
     click('Selesaikan kesinambungan');
-    await screen.findAllByText(/Finalisasi tertahan karena jawaban sebelumnya tidak lengkap/);
+    await screen.findAllByText(/Finalisasi tertahan karena giliran atau jawaban sebelumnya tidak lengkap/);
     assert.equal(finalizeCalls, 1);
     assert.equal(stepCalls, 2);
     assert.equal(createCalls, 1);
@@ -153,7 +153,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.equal(within(chat).getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
     assert.equal(screen.queryByText(/private test error/), null);
     click('Periksa ID terakhir');
-    await screen.findAllByText(/Finalisasi tertahan: jawaban belum dapat dipastikan/);
+    await screen.findAllByText(/Finalisasi tertahan: giliran atau jawaban belum dapat dipastikan/);
     assert.equal(screen.getByRole('button', { name: 'Selesaikan kesinambungan' }).disabled, true);
     assert.equal(within(chat).getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
     assert.equal(finalizeCalls, 1);

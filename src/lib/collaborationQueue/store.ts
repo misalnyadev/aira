@@ -361,7 +361,11 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
     // finalizer independently validates again in its own transaction.
     let contextIntegrity: "consistent" | "inconsistent" | null = null;
     if (job.status === "completed" && !job.continuity_finalized_at) {
-      try { await readValidatedReplies(client, jobId, job.room_id, null); contextIntegrity = "consistent"; }
+      try {
+        if (turns.rows.some((turn) => !["succeeded", "failed", "skipped"].includes(turn.status))) throw new QueueContextIntegrityError();
+        await readValidatedReplies(client, jobId, job.room_id, null);
+        contextIntegrity = "consistent";
+      }
       catch (error) { if (error instanceof QueueContextIntegrityError) contextIntegrity = "inconsistent"; else throw error; }
     }
     return {
@@ -387,6 +391,11 @@ export async function finalizeQueueContinuity(client: QueueClient, jobId: string
     const job = await lockJob(client, jobId, userId);
     if (job.status !== "completed") return { kind: "pending" as const };
     if (job.continuity_finalized_at) return { kind: "already_finalized" as const };
+    // The job marker alone is not proof that every selected turn finished.
+    // All cooperating queue writers hold the job lock before changing turns.
+    const unfinished = await client.query(`SELECT 1 FROM collaboration_turns
+      WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1`, [jobId]);
+    if (unfinished.rows.length) throw new QueueContextIntegrityError();
     const rows = await client.query(`SELECT r.mode,r.scene_canonical,r.title,m.id,m.content,m.image_url,
       m.attachment_name,m.attachment_text,m.created_at FROM collaboration_jobs j
       JOIN brainstorm_rooms r ON r.id=j.room_id JOIN brainstorm_messages m ON m.id=j.user_message_id
