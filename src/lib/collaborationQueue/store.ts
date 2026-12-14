@@ -73,6 +73,17 @@ function historyHash(rows: QueueHistoryRow[]) {
   return hash.digest("hex");
 }
 
+// Ordered saved reply identity, text and display emotion. This is an integrity
+// fingerprint, not a signature, encryption, or a lock against other writers.
+function replyHash(rows: { id: string; content: string; emotion: string | null }[]) {
+  const hash = createHash("sha256").update("queue-replies-v1\n");
+  for (const row of rows) {
+    const data = JSON.stringify([row.id, row.content, row.emotion]);
+    hash.update(`${Buffer.byteLength(data, "utf8")}:`).update(data);
+  }
+  return hash.digest("hex");
+}
+
 async function existingQueue(client: QueueClient, input: Input, fingerprint: string) {
   const result = await client.query("SELECT id, room_id, user_message_id, payload_hash FROM collaboration_jobs WHERE id=$1", [input.id]);
   if (!result.rows.length) return null;
@@ -231,14 +242,15 @@ export async function finishTurn(client: QueueClient, input: {
     // Lock before evaluating the lease: UPDATE can otherwise wait on the row
     // after checking its predicate and complete after the lease has expired.
     await client.query('SELECT ordinal FROM collaboration_turns WHERE job_id=$1 AND ordinal=$2 FOR UPDATE', [input.jobId, input.ordinal]);
-    const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL,failure_reason=$5,bubble_count=$6
+    const bubbles = input.outcome.kind === "success" ? input.outcome.bubbles.map((bubble) => ({ ...bubble, id: randomUUID() })) : null;
+    const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL,failure_reason=$5,bubble_count=$6,bubble_hash=$7
       WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running' AND lease_until > clock_timestamp() RETURNING character_id`,
       [input.jobId, input.ordinal, input.claimId, input.outcome.kind === "success" ? "succeeded" : "failed", failureReason,
-        input.outcome.kind === "success" ? input.outcome.bubbles.length : null]);
+        bubbles?.length ?? null, bubbles ? replyHash(bubbles) : null]);
     if (!result.rows.length) return false;
-    if (input.outcome.kind === "success") {
-      for (const [bubbleIndex, bubble] of input.outcome.bubbles.entries()) {
-        const messageId = randomUUID();
+    if (bubbles) {
+      for (const [bubbleIndex, bubble] of bubbles.entries()) {
+        const messageId = bubble.id;
         await client.query(`INSERT INTO brainstorm_messages(id,room_id,role,character_id,content,emotion,created_at)
           SELECT $1,$2,'assistant',$3,$4,$5,
             GREATEST(clock_timestamp(), COALESCE(MAX(created_at), clock_timestamp()) + interval '1 millisecond')
@@ -373,7 +385,7 @@ export async function isClaimActive(client: QueueClient, input: { jobId: string;
 async function readValidatedReplies(client: QueueClient, jobId: string, roomId: string, beforeOrdinal: number | null, includeNames = false) {
   // Fetch validation inputs and replies in one statement/snapshot. An inner
   // join would silently drop a succeeded turn whose message/link was lost.
-  const replies = await client.query(`SELECT t.ordinal, t.character_id AS expected_character_id, t.bubble_count,
+  const replies = await client.query(`SELECT t.ordinal, t.character_id AS expected_character_id, t.bubble_count, t.bubble_hash,
       l.bubble_index, m.id, m.room_id, m.role, m.character_id, m.content, m.emotion, m.created_at
       ${includeNames ? ', c.name AS character_name' : ''}
     FROM collaboration_turns t
@@ -385,19 +397,27 @@ async function readValidatedReplies(client: QueueClient, jobId: string, roomId: 
   let previousOrdinal = -1;
   let expectedBubbleIndex = 0;
   let expectedCount = 0;
+  let expectedHash: string | null = null;
+  let group: { id: string; content: string; emotion: string | null }[] = [];
+  const validateGroup = () => {
+    if (previousOrdinal !== -1 && (expectedBubbleIndex !== expectedCount || replyHash(group) !== expectedHash)) throw new QueueContextIntegrityError();
+  };
   for (const reply of replies.rows) {
     if (reply.ordinal !== previousOrdinal) {
-      if (previousOrdinal !== -1 && expectedBubbleIndex !== expectedCount) throw new QueueContextIntegrityError();
+      validateGroup();
       previousOrdinal = reply.ordinal;
+      group = [];
+      expectedHash = reply.bubble_hash;
       expectedBubbleIndex = 0;
       expectedCount = reply.bubble_count;
       if (!Number.isSafeInteger(expectedCount) || expectedCount < 1) throw new QueueContextIntegrityError();
     }
-    if (reply.bubble_count !== expectedCount || reply.bubble_index !== expectedBubbleIndex++ || !reply.id || reply.room_id !== roomId ||
+    if (reply.bubble_hash !== expectedHash || reply.bubble_count !== expectedCount || reply.bubble_index !== expectedBubbleIndex++ || !reply.id || reply.room_id !== roomId ||
         reply.role !== "assistant" || reply.character_id !== reply.expected_character_id ||
         typeof reply.content !== "string" || !reply.content.trim()) throw new QueueContextIntegrityError();
+    group.push({ id: reply.id, content: reply.content, emotion: reply.emotion });
   }
-  if (previousOrdinal !== -1 && expectedBubbleIndex !== expectedCount) throw new QueueContextIntegrityError();
+  validateGroup();
   return replies.rows;
 }
 

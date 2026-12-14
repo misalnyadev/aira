@@ -45,6 +45,8 @@ test('idempotent creation, scoped access and sequential atomic turns', async () 
     assert.equal(await finishTurn(db, { ...base, outcome: { kind: 'failed' } }), false);
     assert.equal((await db.query('SELECT bubble_count FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [input.id])).rows[0].bubble_count, 2);
     await assert.rejects(db.query('UPDATE collaboration_turns SET bubble_count=NULL WHERE job_id=$1 AND ordinal=0', [input.id]));
+    await assert.rejects(db.query('UPDATE collaboration_turns SET bubble_hash=NULL WHERE job_id=$1 AND ordinal=0', [input.id]));
+    assert.match((await db.query('SELECT bubble_hash FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [input.id])).rows[0].bubble_hash, /^[0-9a-f]{64}$/);
     assert.deepEqual((await db.query("SELECT content FROM brainstorm_messages WHERE role='assistant' ORDER BY created_at,id")).rows.map((r) => r.content), ['first', 'second']);
     const next = await claimNextTurn(db, input.id, input.userId);
     assert.equal(next.characterId, input.characterIds[1]);

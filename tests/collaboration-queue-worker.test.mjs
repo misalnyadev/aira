@@ -641,7 +641,7 @@ test('preparation failure with unavailable database remains conservatively unres
 });
 
 test('inconsistent committed previous replies pause before the next provider call', async () => {
-  for (const corruption of ['missing-all', 'missing-last', 'gap', 'role', 'character', 'room', 'blank', 'extra']) {
+  for (const corruption of ['missing-all', 'missing-last', 'gap', 'role', 'character', 'room', 'blank', 'extra', 'edited', 'emotion', 'substitute']) {
     const { db, id, userId, deps, calls } = await setup();
     try {
       deps.turnDeps.generateBubbles = async args => {
@@ -669,6 +669,14 @@ test('inconsistent committed previous replies pause before the next provider cal
         await db.query('UPDATE brainstorm_messages SET room_id=$1 WHERE id=$2', [otherRoom, links[0].message_id]);
       }
       if (corruption === 'blank') await db.query("UPDATE brainstorm_messages SET content=' ' WHERE id=$1", [links[0].message_id]);
+      if (corruption === 'edited') await db.query("UPDATE brainstorm_messages SET content='different valid reply' WHERE id=$1", [links[0].message_id]);
+      if (corruption === 'emotion') await db.query("UPDATE brainstorm_messages SET emotion='happy' WHERE id=$1", [links[0].message_id]);
+      if (corruption === 'substitute') {
+        const replacement = randomUUID();
+        await db.query(`INSERT INTO brainstorm_messages(id,room_id,role,character_id,content,emotion)
+          SELECT $1,room_id,role,character_id,content,emotion FROM brainstorm_messages WHERE id=$2`, [replacement, links[0].message_id]);
+        await db.query('UPDATE collaboration_turn_messages SET message_id=$1 WHERE job_id=$2 AND ordinal=0 AND bubble_index=0', [replacement, id]);
+      }
       assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, 'inconsistent', corruption);
       assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 1 });
       assert.equal(calls.length, 1, corruption);
@@ -897,5 +905,27 @@ test('prior attachment changed after claim pauses before provider and disallows 
     assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, null);
     assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'skip', status.turns[0].uncertaintyVersion), true);
     assert.equal(calls.length, 0);
+  } finally { await db.close(); }
+});
+
+
+test('valid-looking reply edit after claim pauses before provider, recovery needs restored fixture', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+    const message = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0', [id])).rows[0].message_id;
+    const originalContent = (await db.query('SELECT content FROM brainstorm_messages WHERE id=$1', [message])).rows[0].content;
+    const original = deps.withClient; let count = 0;
+    deps.withClient = async fn => { if (++count === 2) await db.query("UPDATE brainstorm_messages SET content='changed valid text' WHERE id=$1", [message]); return original(fn); };
+    assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 1 });
+    const status = await readQueueStatus(db, id, userId);
+    assert.equal(status.contextIntegrity, 'inconsistent');
+    assert.equal(status.turns[1].uncertaintyReason, 'context_invalid');
+    for (const action of ['retry', 'skip']) await assert.rejects(resolveUncertainTurn(db, id, userId, 1, action, 1), /Queue context integrity/);
+    assert.equal(calls.length, 1);
+    await db.query('UPDATE brainstorm_messages SET content=$2 WHERE id=$1', [message, originalContent]);
+    assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, null);
+    assert.equal(await resolveUncertainTurn(db, id, userId, 1, 'skip', 1), true);
+    assert.equal(calls.length, 1);
   } finally { await db.close(); }
 });

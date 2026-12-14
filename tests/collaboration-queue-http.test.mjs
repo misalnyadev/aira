@@ -575,6 +575,12 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     // A dummy prior reply becomes inconsistent. The following talent must not
     // call the provider, and the owner-scoped status explains why it stopped.
     const priorReplyId = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0 AND bubble_index=0', [jobId])).rows[0].message_id;
+    await db.query("UPDATE brainstorm_messages SET content='edited valid reply' WHERE id=$1", [priorReplyId]);
+    const editedStatus = await http('GET', null, auth, `${base}?jobId=${jobId}`);
+    assert.equal(editedStatus.json.queue.contextIntegrity, 'inconsistent');
+    assert.doesNotMatch(JSON.stringify(editedStatus.json), /bubble_hash/);
+    assert.equal(providerCalls, 1);
+    await db.query("UPDATE brainstorm_messages SET content='Jawaban contoh nomor 1.' WHERE id=$1", [priorReplyId]);
     await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [priorReplyId]);
     assert.equal((await http('POST', { action: 'step', jobId, ordinal: 1, uncertaintyVersion: 0 })).json.result.kind, 'uncertain');
     assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.turns[1].uncertaintyReason, 'context_invalid');
@@ -620,7 +626,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     // Lose a completed turn row and its link, then restore the disposable
     // fixture so the remaining end-to-end test can continue normally.
     const completedLinks = (await db.query('SELECT bubble_index,message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=1 ORDER BY bubble_index', [jobId])).rows;
-    const completedTurn = (await db.query('DELETE FROM collaboration_turns WHERE job_id=$1 AND ordinal=1 RETURNING character_id,bubble_count', [jobId])).rows[0];
+    const completedTurn = (await db.query('DELETE FROM collaboration_turns WHERE job_id=$1 AND ordinal=1 RETURNING character_id,bubble_count,bubble_hash', [jobId])).rows[0];
     for (let i = 0; i < 2; i++) assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, 'inconsistent');
     const missingTurnFinalization = await http('POST', { action: 'finalize', jobId });
     assert.equal(missingTurnFinalization.status, 409);
@@ -628,7 +634,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [jobId])).rows[0].continuity_finalized_at, null);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);
     assert.equal(providerCalls, 2);
-    await db.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status,bubble_count) VALUES($1,1,$2,'succeeded',$3)", [jobId, completedTurn.character_id, completedTurn.bubble_count]);
+    await db.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status,bubble_count,bubble_hash) VALUES($1,1,$2,'succeeded',$3,$4)", [jobId, completedTurn.character_id, completedTurn.bubble_count, completedTurn.bubble_hash]);
     for (const link of completedLinks) await db.query('INSERT INTO collaboration_turn_messages(job_id,ordinal,bubble_index,message_id) VALUES($1,1,$2,$3)', [jobId, link.bubble_index, link.message_id]);
     assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, 'consistent');
     // Corrupt only a dummy role, check that finalization fails closed, then
