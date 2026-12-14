@@ -457,6 +457,31 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { ...create, content: '@all berubah' })).status, 409);
     assert.equal((await http('GET', null, auth, `${origin}/api/brainstorm/${otherRoomId}/queue?jobId=${jobId}`)).status, 404);
     assert.deepEqual((await http('GET')).json.queue.turns.map((t) => t.status), ['waiting', 'waiting']);
+    // Corrupt only the disposable fixture: one selected turn disappears.
+    const missingTurn = (await db.query('DELETE FROM collaboration_turns WHERE job_id=$1 AND ordinal=1 RETURNING character_id', [jobId])).rows[0];
+    for (let i = 0; i < 2; i++) {
+      const warning = await http('GET', null, auth, `${base}?jobId=${jobId}`);
+      assert.equal(warning.status, 200);
+      assert.equal(warning.json.queue.contextIntegrity, 'inconsistent');
+    }
+    assert.equal((await http('GET', null, `aisherly_session=${otherToken}`, `${base}?jobId=${jobId}`)).status, 404);
+    const blockedStep = await http('POST', { action: 'step', jobId, ordinal: 0, uncertaintyVersion: 0 });
+    assert.equal(blockedStep.status, 409);
+    assert.equal(blockedStep.json.code, 'QUEUE_CONTEXT_INTEGRITY');
+    assert.equal(providerCalls, 0);
+    assert.equal((await db.query('SELECT status FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [jobId])).rows[0].status, 'waiting');
+    // Fixture restoration is not an application repair operation.
+    await db.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status) VALUES($1,1,$2,'waiting')", [jobId, missingTurn.character_id]);
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, null);
+    // A false completed marker must not finalize unfinished turns either.
+    await db.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [jobId]);
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, 'inconsistent');
+    const unfinishedFinalization = await http('POST', { action: 'finalize', jobId });
+    assert.equal(unfinishedFinalization.status, 409);
+    assert.equal(unfinishedFinalization.json.code, 'QUEUE_CONTEXT_INTEGRITY');
+    assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [jobId])).rows[0].continuity_finalized_at, null);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);
+    await db.query("UPDATE collaboration_jobs SET status='active' WHERE id=$1", [jobId]);
     if (routeTest) {
       assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}/messages`)).status, 409);
       assert.equal((await routeDelete(`${origin}/api/brainstorm/${roomId}`)).status, 409);
@@ -535,6 +560,20 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('GET')).json.queue.continuityFinalized, false);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);
     assert.equal((await http('POST', { action: 'clear_history', confirm: true }, auth, mutationUrl)).status, 409);
+    // Lose a completed turn row and its link, then restore the disposable
+    // fixture so the remaining end-to-end test can continue normally.
+    const completedLinks = (await db.query('SELECT bubble_index,message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=1 ORDER BY bubble_index', [jobId])).rows;
+    const completedTurn = (await db.query('DELETE FROM collaboration_turns WHERE job_id=$1 AND ordinal=1 RETURNING character_id,bubble_count', [jobId])).rows[0];
+    for (let i = 0; i < 2; i++) assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, 'inconsistent');
+    const missingTurnFinalization = await http('POST', { action: 'finalize', jobId });
+    assert.equal(missingTurnFinalization.status, 409);
+    assert.equal(missingTurnFinalization.json.code, 'QUEUE_CONTEXT_INTEGRITY');
+    assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [jobId])).rows[0].continuity_finalized_at, null);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);
+    assert.equal(providerCalls, 2);
+    await db.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status,bubble_count) VALUES($1,1,$2,'succeeded',$3)", [jobId, completedTurn.character_id, completedTurn.bubble_count]);
+    for (const link of completedLinks) await db.query('INSERT INTO collaboration_turn_messages(job_id,ordinal,bubble_index,message_id) VALUES($1,1,$2,$3)', [jobId, link.bubble_index, link.message_id]);
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, 'consistent');
     // Corrupt only a dummy role, check that finalization fails closed, then
     // restore the fixture to continue the ordinary successful test.
     const replyId = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0 AND bubble_index=0', [jobId])).rows[0].message_id;
@@ -562,6 +601,17 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     const uncertain = (await http('GET')).json.queue.turns[0];
     assert.equal(uncertain.status, 'uncertain');
     assert.equal(providerCalls, 2);
+    const recoveryTurn = (await db.query('DELETE FROM collaboration_turns WHERE job_id=$1 AND ordinal=1 RETURNING character_id', [recoveryId])).rows[0];
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${recoveryId}`)).json.queue.contextIntegrity, 'inconsistent');
+    for (const choice of ['retry', 'skip']) {
+      const blocked = await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice, uncertaintyVersion: uncertain.uncertaintyVersion, ...(choice === 'retry' ? { confirmProviderMayStillRun: true } : {}) });
+      assert.equal(blocked.status, 409);
+      assert.equal(blocked.json.code, 'QUEUE_CONTEXT_INTEGRITY');
+    }
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${recoveryId}`)).json.queue.turns[0].status, 'uncertain');
+    assert.equal(providerCalls, 2);
+    await db.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status) VALUES($1,1,$2,'waiting')", [recoveryId, recoveryTurn.character_id]);
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${recoveryId}`)).json.queue.contextIntegrity, null);
     assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'skip', uncertaintyVersion: uncertain.uncertaintyVersion })).json.changed, true);
     assert.equal((await http('POST', { action: 'resolve', jobId: recoveryId, ordinal: 0, choice: 'retry', uncertaintyVersion: uncertain.uncertaintyVersion, confirmProviderMayStillRun: true })).json.changed, false);
     assert.equal((await http('POST', { action: 'step', jobId: recoveryId, ordinal: 1, uncertaintyVersion: 0 })).json.result.kind, 'succeeded');
