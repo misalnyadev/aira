@@ -59,11 +59,11 @@ test('local panel recovers after disconnected create/step without automatic prov
         assert.equal(body.uncertaintyVersion, turn.uncertaintyVersion);
         turn.status = 'succeeded';
         messages.push({ id: `reply-${stepCalls}`, role: 'assistant', characterName: turn.ordinal ? 'Arka' : 'Sherly', content: 'Jawaban uji' });
-        if (queue.turns.every((t) => t.status === 'succeeded' || t.status === 'skipped')) queue.status = 'completed';
+        if (queue.turns.every((t) => t.status === 'succeeded' || t.status === 'skipped')) { queue.status = 'completed'; queue.contextIntegrity = 'consistent'; }
         if (failStep) { failStep = false; throw new Error('lost after saving reply'); }
         return Response.json({ result: { kind: 'succeeded' } });
       }
-      if (body.action === 'finalize') { finalizeCalls++; if (integrityFailure) { integrityFailure = false; return Response.json({ code: 'QUEUE_CONTEXT_INTEGRITY', error: 'private test error' }, { status: 409 }); } queue.continuityFinalized = true; return Response.json({ result: { kind: 'finalized' } }); }
+      if (body.action === 'finalize') { finalizeCalls++; if (integrityFailure) { integrityFailure = false; queue.contextIntegrity = 'inconsistent'; return Response.json({ code: 'QUEUE_CONTEXT_INTEGRITY', error: 'private test error' }, { status: 409 }); } queue.continuityFinalized = true; return Response.json({ result: { kind: 'finalized' } }); }
       if (body.action === 'resolve') {
         resolveCalls++;
         if (body.choice === 'retry') assert.equal(body.confirmProviderMayStillRun, true);
@@ -140,6 +140,12 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.equal(screen.getByRole('button', { name: 'Selesaikan kesinambungan' }).disabled, true);
     assert.equal(within(chat).getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
     assert.equal(screen.queryByText(/private test error/), null);
+    click('Periksa ID terakhir');
+    await screen.findAllByText(/Finalisasi tertahan: jawaban belum dapat dipastikan/);
+    assert.equal(screen.getByRole('button', { name: 'Selesaikan kesinambungan' }).disabled, true);
+    assert.equal(within(chat).getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
+    assert.equal(finalizeCalls, 1);
+    queue.contextIntegrity = 'consistent'; // Simulated fixture repair, not an application repair feature.
     click('Periksa ID terakhir');
     await waitFor(() => assert.equal(screen.getByRole('button', { name: 'Selesaikan kesinambungan' }).disabled, false));
     assert.equal(finalizeCalls, 1);

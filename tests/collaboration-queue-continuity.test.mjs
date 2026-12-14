@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { createQueue, claimNextTurn, finishTurn, finalizeQueueContinuity, findActiveQueue } from '../src/lib/collaborationQueue/store.ts';
+import { createQueue, claimNextTurn, finishTurn, finalizeQueueContinuity, readQueueStatus, findActiveQueue } from '../src/lib/collaborationQueue/store.ts';
 import { buildRoomContinuitySummary } from '../src/lib/continuitySummary.ts';
 
 async function setup() {
@@ -43,6 +43,7 @@ test('finalization is atomic, idempotent, scoped to original participants and cu
     await complete(db, input);
     await db.query('INSERT INTO brainstorm_room_members VALUES($1,$2)', [input.roomId, ids[2]]);
     assert.equal(await findActiveQueue(db, input.roomId, input.userId), input.id);
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'consistent');
     await assert.rejects(createQueue(db, { ...input, id: randomUUID() }), /active queue/);
     assert.equal((await finalizeQueueContinuity(db, input.id, input.userId)).kind, 'finalized');
     const memories = (await db.query('SELECT character_id,summary,continuity_status FROM character_continuity_memories')).rows;
@@ -55,6 +56,7 @@ test('finalization is atomic, idempotent, scoped to original participants and cu
     ]));
     await db.query('UPDATE characters SET memory_enabled=true WHERE id=$1', [ids[1]]);
     assert.equal((await finalizeQueueContinuity(db, input.id, input.userId)).kind, 'already_finalized');
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, null);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 1);
     assert.equal(await findActiveQueue(db, input.roomId, input.userId), null);
   } finally { await db.close(); }
@@ -119,6 +121,9 @@ test('inconsistent successful replies block continuity and its marker even with 
           await db.query('UPDATE brainstorm_messages SET room_id=$1 WHERE id=$2', [room, links[0].message_id]);
         }
         const updatedBefore = (await db.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [input.roomId])).rows[0].updated_at;
+        assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'inconsistent');
+        assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'inconsistent');
+        await assert.rejects(readQueueStatus(db, input.id, randomUUID()), /Queue not found/);
         await assert.rejects(finalizeQueueContinuity(db, input.id, input.userId), /Queue context integrity check failed/);
         assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].continuity_finalized_at, null);
         assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
@@ -127,4 +132,19 @@ test('inconsistent successful replies block continuity and its marker even with 
       } finally { await db.close(); }
     }
   }
+});
+
+test('status reports no integrity verdict for active jobs and fails closed on DB errors', async () => {
+  const { db, input } = await setup();
+  try {
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, null);
+    await complete(db, input);
+    const failing = { query: async (text, values) => {
+      if (text.includes('t.character_id AS expected_character_id')) throw new Error('private database failure');
+      return db.query(text, values);
+    } };
+    await assert.rejects(readQueueStatus(failing, input.id, input.userId), /private database failure/);
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'consistent');
+    assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].continuity_finalized_at, null);
+  } finally { await db.close(); }
 });

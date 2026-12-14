@@ -357,9 +357,16 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
     const source = await client.query("SELECT user_message_id FROM collaboration_jobs WHERE id=$1", [jobId]);
     const turns = await client.query(`SELECT ordinal,character_id,status,failure_reason,uncertainty_reason,uncertainty_version
       FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal`, [jobId]);
+    // Advisory snapshot for the owner, not an authorization or repair. The
+    // finalizer independently validates again in its own transaction.
+    let contextIntegrity: "consistent" | "inconsistent" | null = null;
+    if (job.status === "completed" && !job.continuity_finalized_at) {
+      try { await readValidatedReplies(client, jobId, job.room_id, null); contextIntegrity = "consistent"; }
+      catch (error) { if (error instanceof QueueContextIntegrityError) contextIntegrity = "inconsistent"; else throw error; }
+    }
     return {
       jobId: job.id, roomId: job.room_id, userMessageId: source.rows[0].user_message_id as string,
-      status: job.status as "active" | "completed", continuityFinalized: Boolean(job.continuity_finalized_at),
+      status: job.status as "active" | "completed", continuityFinalized: Boolean(job.continuity_finalized_at), contextIntegrity,
       turns: turns.rows.map((row) => ({ ordinal: row.ordinal as number, characterId: row.character_id as string,
         status: row.status as string, failureReason: row.failure_reason as QueueFailureReason | null,
         uncertaintyReason: row.uncertainty_reason as "unresolved" | "context_invalid" | null, uncertaintyVersion: row.uncertainty_version as number })),
