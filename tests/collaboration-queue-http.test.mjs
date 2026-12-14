@@ -457,6 +457,17 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { ...create, content: '@all berubah' })).status, 409);
     assert.equal((await http('GET', null, auth, `${origin}/api/brainstorm/${otherRoomId}/queue?jobId=${jobId}`)).status, 404);
     assert.deepEqual((await http('GET')).json.queue.turns.map((t) => t.status), ['waiting', 'waiting']);
+    // A modified source attachment cannot silently change the queued prompt.
+    await db.query("UPDATE brainstorm_messages SET attachment_text='changed dummy text' WHERE id=$1", [created.json.created.userMessageId]);
+    const changedSource = await http('GET', null, auth, `${base}?jobId=${jobId}`);
+    assert.equal(changedSource.json.queue.contextIntegrity, 'inconsistent');
+    assert.equal('expected_source_hash' in changedSource.json.queue, false);
+    const sourceStep = await http('POST', { action: 'step', jobId, ordinal: 0, uncertaintyVersion: 0 });
+    assert.equal(sourceStep.status, 409);
+    assert.equal(sourceStep.json.code, 'QUEUE_CONTEXT_INTEGRITY');
+    assert.equal(providerCalls, 0);
+    await db.query('UPDATE brainstorm_messages SET attachment_text=$2 WHERE id=$1', [created.json.created.userMessageId, document.documentText]);
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, null);
     // Corrupt only the disposable fixture: one selected turn disappears.
     const missingTurn = (await db.query('DELETE FROM collaboration_turns WHERE job_id=$1 AND ordinal=1 RETURNING character_id', [jobId])).rows[0];
     for (let i = 0; i < 2; i++) {

@@ -222,3 +222,18 @@ test('changed identity of a failed turn blocks finalization without relying on b
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
   } finally { await db.close(); }
 });
+
+test('changed original source blocks completed continuity even when replies are intact', async () => {
+  const { db, input } = await setup();
+  try {
+    await complete(db, input);
+    await db.query("UPDATE brainstorm_messages SET content='changed test source' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [input.id]);
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'inconsistent');
+    await assert.rejects(finalizeQueueContinuity(db, input.id, input.userId), error => error instanceof QueueContextIntegrityError);
+    assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].continuity_finalized_at, null);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
+    await db.query("UPDATE brainstorm_messages SET content='@all halo' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [input.id]);
+    assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'consistent');
+    assert.equal((await finalizeQueueContinuity(db, input.id, input.userId)).kind, 'finalized');
+  } finally { await db.close(); }
+});

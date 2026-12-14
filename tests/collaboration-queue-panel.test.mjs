@@ -126,7 +126,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.ok(screen.getByRole('button', { name: 'Periksa ID terakhir' }));
     queue.contextIntegrity = 'inconsistent';
     click('Periksa ID terakhir');
-    await screen.findByText(/Antrean tertahan: jumlah, urutan, atau identitas giliran tidak sesuai/);
+    await screen.findByText(/Antrean tertahan: pesan, lampiran, atau giliran tidak sesuai/);
     assert.equal(screen.getByRole('button', { name: 'Jalankan satu giliran' }).disabled, true);
     assert.equal(screen.getByRole('button', { name: 'Jalankan hingga berhenti' }).disabled, true);
     assert.equal(screen.getByRole('textbox', { name: 'Pesan uji' }).disabled, true);
@@ -152,7 +152,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.equal(stepCalls, 2);
     assert.equal(createCalls, 1);
     click('Selesaikan kesinambungan');
-    await screen.findAllByText(/Finalisasi tertahan karena giliran atau jawaban sebelumnya tidak lengkap/);
+    await screen.findAllByText(/Finalisasi tertahan karena pesan, lampiran, giliran, atau jawaban tidak lengkap/);
     assert.equal(finalizeCalls, 1);
     assert.equal(stepCalls, 2);
     assert.equal(createCalls, 1);
@@ -161,7 +161,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.equal(within(chat).getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
     assert.equal(screen.queryByText(/private test error/), null);
     click('Periksa ID terakhir');
-    await screen.findAllByText(/Finalisasi tertahan: giliran atau jawaban belum dapat dipastikan/);
+    await screen.findAllByText(/Finalisasi tertahan: pesan, lampiran, giliran, atau jawaban belum dapat dipastikan/);
     assert.equal(screen.getByRole('button', { name: 'Selesaikan kesinambungan' }).disabled, true);
     assert.equal(within(chat).getByRole('textbox', { name: 'Tulis pesan' }).disabled, true);
     assert.equal(finalizeCalls, 1);
@@ -184,7 +184,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.ok(screen.getByText(/Melewati giliran tidak membatalkan panggilan lama/));
     queue.contextIntegrity = 'inconsistent';
     click('Periksa ID terakhir');
-    await screen.findByText(/Antrean tertahan: jumlah, urutan, atau identitas giliran tidak sesuai/);
+    await screen.findByText(/Antrean tertahan: pesan, lampiran, atau giliran tidak sesuai/);
     assert.equal(screen.getByRole('button', { name: 'Izinkan coba lagi' }).disabled, true);
     assert.equal(screen.getByRole('button', { name: 'Lewati giliran' }).disabled, true);
     assert.equal(resolveCalls, 0);

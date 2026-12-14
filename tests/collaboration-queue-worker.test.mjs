@@ -10,7 +10,7 @@ import { generateGeminiReply } from '../src/lib/ai/gemini.ts';
 import { checkProviderPreflight } from '../src/lib/ai/providerPreflight.ts';
 import { queuedUserPrompt } from '../src/lib/collaborationQueue/userPrompt.ts';
 
-async function setup() {
+async function setup({ imageUrl = null } = {}) {
   const db = new PGlite();
   await db.exec(`CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL);
     CREATE TABLE brainstorm_room_members(room_id uuid NOT NULL REFERENCES brainstorm_rooms(id), character_id uuid NOT NULL);
@@ -22,7 +22,7 @@ async function setup() {
   const members = ['Sherly', 'Arka'].map((name) => ({ id: randomUUID(), name, gender: '', personality: '', shortBio: '', providerId: null, memoryEnabled: false }));
   await db.query("INSERT INTO brainstorm_rooms VALUES($1,$2,'scene')", [roomId, userId]);
   for (const member of members) await db.query('INSERT INTO brainstorm_room_members VALUES($1,$2)', [roomId, member.id]);
-  await createQueue(db, { id, roomId, userId, characterIds: members.map((m) => m.id), content: '@all hello', imageUrl: null, attachmentName: 'ref.txt', attachmentText: 'file reference' });
+  await createQueue(db, { id, roomId, userId, characterIds: members.map((m) => m.id), content: '@all hello', imageUrl, attachmentName: 'ref.txt', attachmentText: 'file reference' });
   let active = 0;
   const calls = [];
   const deps = {
@@ -143,10 +143,9 @@ test('failed database save leaves a claim for explicit recovery, without retryin
 });
 
 test('unauthorized access or inaccessible source image never calls provider', async () => {
-  const { db, id, userId, deps, calls } = await setup();
+  const { db, id, userId, deps, calls } = await setup({ imageUrl: '/private' });
   try {
     await assert.rejects(processQueuedTurn(id, randomUUID(), deps, { ordinal: 0, uncertaintyVersion: 0 }), /Queue not found/);
-    await db.query("UPDATE brainstorm_messages SET image_url='/private' WHERE role='user'");
     deps.loadImage = async (url, user) => { assert.equal(user, userId); assert.equal(url, '/private'); return null; };
     const result = await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 });
     assert.equal(result.kind, 'failed');
@@ -579,7 +578,7 @@ test('queued turns never read Team 1 context, including identity retries and eit
 
 test('pre-provider preparation exceptions fail the current turn and permit the next without a paid call', async () => {
   for (const stage of ['context', 'room', 'image']) {
-    const { db, id, userId, deps, calls } = await setup();
+    const { db, id, userId, deps, calls } = await setup({ imageUrl: stage === 'image' ? '/dummy-image' : null });
     try {
       if (stage === 'context') {
         const original = deps.withClient; let count = 0;
@@ -590,7 +589,6 @@ test('pre-provider preparation exceptions fail the current turn and permit the n
         deps.loadRoom = async (...args) => { if (!failed) { failed = true; throw new Error('private room failure'); } return original(...args); };
       }
       if (stage === 'image') {
-        await db.query("UPDATE brainstorm_messages SET image_url='/dummy-image' WHERE role='user'");
         let failed = false;
         deps.loadImage = async () => { if (!failed) { failed = true; throw new Error('private image failure'); } return { base64: 'dGVzdA==', mimeType: 'image/png' }; };
       }
@@ -770,6 +768,42 @@ test('identity substitution after a claim pauses before loading the provider', a
     assert.equal(status.contextIntegrity, 'inconsistent');
     assert.equal(status.turns[0].uncertaintyReason, 'context_invalid');
     for (const choice of ['skip', 'retry']) await assert.rejects(resolveUncertainTurn(db, id, userId, 0, choice, status.turns[0].uncertaintyVersion), /Queue context integrity/);
+    assert.equal(calls.length, 0);
+  } finally { await db.close(); }
+});
+
+test('changed queued source or attachment blocks status and generation before claim', async () => {
+  for (const column of ['content', 'image_url', 'attachment_name', 'attachment_text', 'role']) {
+    const { db, id, userId, deps, calls } = await setup();
+    try {
+      await db.query(`UPDATE brainstorm_messages SET ${column}=$2 WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)`, [id, column === 'role' ? 'assistant' : 'changed test value']);
+      for (let i = 0; i < 2; i++) assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, 'inconsistent');
+      await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), /Queue context integrity/);
+      assert.equal(calls.length, 0);
+      assert.equal((await db.query('SELECT status FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [id])).rows[0].status, 'waiting');
+    } finally { await db.close(); }
+  }
+});
+
+test('changed source after claim pauses, and recovery choices fail until fixture is restored', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    const original = deps.withClient;
+    let callsToDb = 0;
+    deps.withClient = async fn => {
+      if (++callsToDb === 2) await db.query("UPDATE brainstorm_messages SET content='changed test source' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [id]);
+      return original(fn);
+    };
+    assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 0 });
+    const status = await readQueueStatus(db, id, userId);
+    assert.equal(status.contextIntegrity, 'inconsistent');
+    assert.equal(status.turns[0].uncertaintyReason, 'context_invalid');
+    for (const choice of ['skip', 'retry']) await assert.rejects(resolveUncertainTurn(db, id, userId, 0, choice, status.turns[0].uncertaintyVersion), /Queue context integrity/);
+    assert.equal(calls.length, 0);
+    // Only the dummy fixture is restored; the application provides no repair.
+    await db.query("UPDATE brainstorm_messages SET content='@all hello' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [id]);
+    assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, null);
+    assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'skip', status.turns[0].uncertaintyVersion), true);
     assert.equal(calls.length, 0);
   } finally { await db.close(); }
 });
