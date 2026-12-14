@@ -100,7 +100,7 @@ export function LocalQueuePanel() {
     try { await fn(); }
     catch (error) {
       setNotice(error instanceof LocalQueueClientError && error.code === "context_integrity"
-        ? "Finalisasi tertahan karena jawaban sebelumnya tidak lengkap atau tidak sesuai. Ingatan baru tidak disimpan. Periksa riwayat; jangan mengirim ulang otomatis."
+        ? "Finalisasi tertahan karena giliran atau jawaban sebelumnya tidak lengkap atau tidak sesuai. Ingatan baru tidak disimpan. Periksa riwayat; jangan mengirim ulang otomatis."
         : "Koneksi atau permintaan gagal. Periksa antrean dan riwayat sebelum mengulang; jangan kirim ulang otomatis.");
       setNeedsCheck(true);
     }
@@ -413,7 +413,7 @@ export function LocalQueuePanel() {
           {queue.turns.map((turn) => <li key={turn.ordinal}>{name(turn.characterId)}: {labels[turn.status]}{turn.failureReason ? ` (${turn.failureReason})` : ""}</li>)}
         </ol>
         {queue.status === "completed" && !queue.continuityFinalized && <>
-          {queue.contextIntegrity !== "consistent" && <p>Finalisasi tertahan: jawaban belum dapat dipastikan lengkap dan sesuai. Periksa riwayat; jangan kirim ulang otomatis.</p>}
+          {queue.contextIntegrity !== "consistent" && <p>Finalisasi tertahan: giliran atau jawaban belum dapat dipastikan lengkap dan sesuai. Periksa riwayat; jangan kirim ulang otomatis.</p>}
           <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending || queue.contextIntegrity !== "consistent"} onClick={finalize}>Selesaikan kesinambungan</button>
         </>}
         {next?.status === "waiting" && <div className="flex flex-wrap gap-2">

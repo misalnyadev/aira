@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { createQueue, claimNextTurn, finishTurn, finalizeQueueContinuity, readQueueStatus, findActiveQueue } from '../src/lib/collaborationQueue/store.ts';
+import { QueueContextIntegrityError, createQueue, claimNextTurn, finishTurn, finalizeQueueContinuity, readQueueStatus, findActiveQueue } from '../src/lib/collaborationQueue/store.ts';
 import { buildRoomContinuitySummary } from '../src/lib/continuitySummary.ts';
 
 async function setup() {
@@ -146,5 +146,45 @@ test('status reports no integrity verdict for active jobs and fails closed on DB
     await assert.rejects(readQueueStatus(failing, input.id, input.userId), /private database failure/);
     assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'consistent');
     assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].continuity_finalized_at, null);
+  } finally { await db.close(); }
+});
+
+
+test('completed marker cannot finalize with an unfinished turn', async () => {
+  for (const state of ['waiting', 'running', 'uncertain']) {
+    const { db, input } = await setup();
+    try {
+      if (state !== 'waiting') {
+        const claim = await claimNextTurn(db, input.id, input.userId);
+        assert.equal(claim.kind, 'claimed');
+        if (state === 'uncertain') {
+          await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [input.id]);
+          await readQueueStatus(db, input.id, input.userId);
+        }
+      }
+      // Simulate an inconsistent job marker, not a repair feature.
+      await db.query("UPDATE collaboration_jobs SET status='completed' WHERE id=$1", [input.id]);
+      const status = await readQueueStatus(db, input.id, input.userId);
+      assert.equal(status.turns[0].status, state);
+      assert.equal(status.contextIntegrity, 'inconsistent');
+      await assert.rejects(finalizeQueueContinuity(db, input.id, input.userId), error => error instanceof QueueContextIntegrityError);
+      assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].continuity_finalized_at, null);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
+      assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'inconsistent');
+    } finally { await db.close(); }
+  }
+});
+
+test('completed no-mention job with zero turns still finalizes without memory', async () => {
+  const { db, input } = await setup();
+  try {
+    await db.query('DELETE FROM collaboration_jobs WHERE id=$1', [input.id]);
+    const noMention = { ...input, id: randomUUID(), characterIds: [], content: 'halo' };
+    await createQueue(db, noMention);
+    const status = await readQueueStatus(db, noMention.id, noMention.userId);
+    assert.deepEqual(status.turns, []);
+    assert.equal(status.contextIntegrity, 'consistent');
+    assert.equal((await finalizeQueueContinuity(db, noMention.id, noMention.userId)).kind, 'finalized');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
   } finally { await db.close(); }
 });
