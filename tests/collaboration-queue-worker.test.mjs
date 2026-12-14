@@ -929,3 +929,59 @@ test('valid-looking reply edit after claim pauses before provider, recovery need
     assert.equal(calls.length, 1);
   } finally { await db.close(); }
 });
+
+test('context changed during provider call pauses without saving the returned reply', async () => {
+  for (const corruption of ['source', 'history', 'reply', 'sequence']) {
+    const priorId = randomUUID();
+    const { db, id, userId, deps, calls } = await setup({ seedHistory: async (db, roomId) => {
+      await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','earlier')", [priorId, roomId]);
+    } });
+    try {
+      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+      const priorReply = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0', [id])).rows[0].message_id;
+      deps.turnDeps.generateBubbles = async args => {
+        calls.push(args);
+        if (corruption === 'source') await db.query("UPDATE brainstorm_messages SET content='edited source' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [id]);
+        if (corruption === 'history') await db.query("UPDATE brainstorm_messages SET content='edited history' WHERE id=$1", [priorId]);
+        if (corruption === 'reply') await db.query("UPDATE brainstorm_messages SET content='edited reply' WHERE id=$1", [priorReply]);
+        if (corruption === 'sequence') await db.query('UPDATE collaboration_turns SET character_id=$2 WHERE job_id=$1 AND ordinal=1', [id, randomUUID()]);
+        return { bubbles: ['must not be saved'], fallbackUsed: false, keyRotated: false };
+      };
+      assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 1 }, corruption);
+      assert.equal(calls.length, 2);
+      const status = await readQueueStatus(db, id, userId);
+      assert.equal(status.contextIntegrity, 'inconsistent');
+      assert.equal(status.turns[1].status, 'uncertain');
+      assert.equal(status.turns[1].uncertaintyReason, 'context_invalid');
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=1', [id])).rows[0].n, 0);
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE content='must not be saved'")).rows[0].n, 0);
+      for (const action of ['retry', 'skip']) await assert.rejects(resolveUncertainTurn(db, id, userId, 1, action, 1), /Queue context integrity/);
+      assert.equal(calls.length, 2);
+    } finally { await db.close(); }
+  }
+});
+
+test('save-time validation failure cannot pause a claim recovered before uncertainty write', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    deps.turnDeps.generateBubbles = async args => {
+      calls.push(args);
+      await db.query("UPDATE brainstorm_messages SET content='changed' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [id]);
+      return { bubbles: ['not saved'], fallbackUsed: false, keyRotated: false };
+    };
+    const original = deps.withClient;
+    let sawIntegrityFailure = false;
+    deps.withClient = async fn => {
+      if (sawIntegrityFailure) {
+        sawIntegrityFailure = false;
+        await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+      }
+      try { return await original(fn); }
+      catch (error) { if (error.message === 'Queue context integrity check failed') sawIntegrityFailure = true; throw error; }
+    };
+    assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), { kind: 'stale', ordinal: 0 });
+    assert.equal(calls.length, 1);
+    assert.equal((await db.query('SELECT status FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [id])).rows[0].status, 'running');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [id])).rows[0].n, 0);
+  } finally { await db.close(); }
+});

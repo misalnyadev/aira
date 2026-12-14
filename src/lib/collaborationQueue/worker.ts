@@ -168,7 +168,15 @@ export async function processQueuedTurn(jobId: string, userId: string, deps: Dep
   const outcome = turn.kind === "success" ? { kind: "success" as const, bubbles: turn.bubbles } : { kind: "failed" as const, reason: turn.kind };
   // If persistence throws or the request is killed, leave the claim for lease
   // recovery. Never automatically call the provider again.
-  const saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome }));
+  let saved: boolean;
+  try { saved = await deps.withClient((client) => finishTurn(client, { ...key, outcome })); }
+  catch (error) {
+    if (!(error instanceof QueueContextIntegrityError)) throw error;
+    // The provider may already have run; never retry it automatically. The
+    // second transaction fences this transition if the lease was lost meanwhile.
+    const paused = await deps.withClient((client) => markTurnUncertain(client, { ...key, reason: "context_invalid" }));
+    return { kind: paused ? "uncertain" as const : "stale" as const, ordinal: claim.ordinal };
+  }
   if (!saved) return { kind: "stale" as const, ordinal: claim.ordinal };
   return turn.kind === "success"
     ? { kind: "succeeded" as const, ordinal: claim.ordinal }
