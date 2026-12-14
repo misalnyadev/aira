@@ -98,7 +98,7 @@ export async function createQueue(client: QueueClient, input: Input) {
     const messageId = randomUUID();
     await client.query(`INSERT INTO brainstorm_messages (id, room_id, role, content, image_url, attachment_name, attachment_text)
       VALUES ($1,$2,'user',$3,$4,$5,$6)`, [messageId, input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText]);
-    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status) VALUES($1,$2,$3,$4,$5)", [input.id, input.roomId, messageId, fingerprint, selectedIds.length ? "active" : "completed"]);
+    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status,expected_turn_count) VALUES($1,$2,$3,$4,$5,$6)", [input.id, input.roomId, messageId, fingerprint, selectedIds.length ? "active" : "completed", selectedIds.length]);
     for (const member of members.rows) {
       await client.query("INSERT INTO collaboration_job_participants(job_id,character_id) VALUES($1,$2)", [input.id, member.character_id]);
     }
@@ -110,10 +110,21 @@ export async function createQueue(client: QueueClient, input: Input) {
 }
 
 async function lockJob(client: QueueClient, jobId: string, userId: string) {
-  const job = await client.query(`SELECT j.id, j.room_id, j.status, j.continuity_finalized_at FROM collaboration_jobs j
+  const job = await client.query(`SELECT j.id, j.room_id, j.status, j.continuity_finalized_at, j.expected_turn_count FROM collaboration_jobs j
     JOIN brainstorm_rooms r ON r.id=j.room_id WHERE j.id=$1 AND r.user_id=$2 FOR UPDATE OF j`, [jobId, userId]);
   if (!job.rows.length) throw new Error("Queue not found");
-  return job.rows[0] as { id: string; room_id: string; status: string; continuity_finalized_at: Date | null };
+  return job.rows[0] as { id: string; room_id: string; status: string; continuity_finalized_at: Date | null; expected_turn_count: number };
+}
+
+// Count and contiguous ordinals only: not a checksum or proof of identities.
+// Caller holds the job lock; non-cooperating writers can still race afterward.
+function validTurnSequence(rows: { ordinal: number }[], expected: number) {
+  return Number.isSafeInteger(expected) && expected >= 0 && expected <= 5 &&
+    rows.length === expected && rows.every((row, index) => row.ordinal === index);
+}
+async function requireTurnSequence(client: QueueClient, jobId: string, expected: number) {
+  const turns = await client.query("SELECT ordinal FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal", [jobId]);
+  if (!validTurnSequence(turns.rows as { ordinal: number }[], expected)) throw new QueueContextIntegrityError();
 }
 
 /** Claims only the first unfinished turn; a timed-out claim is never automatically retried. */
@@ -122,6 +133,7 @@ export async function claimNextTurn(client: QueueClient, jobId: string, userId: 
   return inTransaction(client, async () => {
     const job = await lockJob(client, jobId, userId);
     if (job.status === "completed") return { kind: "done" as const };
+    await requireTurnSequence(client, jobId, job.expected_turn_count);
     await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL, uncertainty_reason='unresolved', uncertainty_version=uncertainty_version+1
       WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
     const turns = await client.query(`SELECT ordinal, character_id, status, uncertainty_version FROM collaboration_turns WHERE job_id=$1
@@ -333,6 +345,7 @@ export async function readClaimContext(client: QueueClient, input: {
         AND t.lease_until > clock_timestamp() AND j.status='active'`,
       [input.jobId, input.ordinal, input.claimId]);
     if (!claimed.rows.length) return null;
+    await requireTurnSequence(client, input.jobId, job.expected_turn_count);
     const source = await client.query(`SELECT id, content, image_url, attachment_name, attachment_text, created_at
       FROM brainstorm_messages WHERE id=$1 AND room_id=$2 AND role='user'`,
       [claimed.rows[0].user_message_id, job.room_id]);
@@ -362,7 +375,8 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
     let contextIntegrity: "consistent" | "inconsistent" | null = null;
     if (job.status === "completed" && !job.continuity_finalized_at) {
       try {
-        if (turns.rows.some((turn) => !["succeeded", "failed", "skipped"].includes(turn.status))) throw new QueueContextIntegrityError();
+        if (!validTurnSequence(turns.rows as { ordinal: number }[], job.expected_turn_count) ||
+            turns.rows.some((turn) => !["succeeded", "failed", "skipped"].includes(turn.status))) throw new QueueContextIntegrityError();
         await readValidatedReplies(client, jobId, job.room_id, null);
         contextIntegrity = "consistent";
       }
@@ -391,6 +405,7 @@ export async function finalizeQueueContinuity(client: QueueClient, jobId: string
     const job = await lockJob(client, jobId, userId);
     if (job.status !== "completed") return { kind: "pending" as const };
     if (job.continuity_finalized_at) return { kind: "already_finalized" as const };
+    await requireTurnSequence(client, jobId, job.expected_turn_count);
     // The job marker alone is not proof that every selected turn finished.
     // All cooperating queue writers hold the job lock before changing turns.
     const unfinished = await client.query(`SELECT 1 FROM collaboration_turns

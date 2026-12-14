@@ -154,7 +154,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       { ordinal: body.ordinal, uncertaintyVersion: body.uncertaintyVersion });
     return NextResponse.json({ result });
   } catch (error) {
-    if (error instanceof QueueContextIntegrityError) return NextResponse.json({ code: "QUEUE_CONTEXT_INTEGRITY", error: "Giliran atau jawaban antrean tidak lengkap atau tidak sesuai. Periksa riwayat sebelum finalisasi." }, { status: 409 });
+    if (error instanceof QueueContextIntegrityError) return NextResponse.json({ code: "QUEUE_CONTEXT_INTEGRITY", error: "Giliran atau jawaban antrean tidak lengkap atau tidak sesuai. Periksa status dan riwayat sebelum melanjutkan." }, { status: 409 });
     if (error instanceof Error && error.message === "Room not found") return disabled();
     if (error instanceof Error && error.message === "Invalid room members") return NextResponse.json({ error: "Anggota ruangan tidak valid." }, { status: 400 });
     if (error instanceof Error && (error.message === "Room has an active queue" || error.message === "Room has a legacy writer" || error.message === "Request ID conflict")) {

@@ -5,6 +5,7 @@ CREATE TABLE collaboration_jobs (
   user_message_id uuid NOT NULL REFERENCES brainstorm_messages(id) ON DELETE CASCADE,
   payload_hash text NOT NULL,
   status text NOT NULL CHECK (status IN ('active', 'completed')),
+  expected_turn_count integer NOT NULL CHECK (expected_turn_count BETWEEN 0 AND 5),
   continuity_finalized_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
