@@ -687,3 +687,35 @@ test('inconsistent committed previous replies pause before the next provider cal
     } finally { await db.close(); }
   }
 });
+
+test('missing or reordered selected turn rows prevent the next provider call', async () => {
+  for (const corruption of ['first', 'last', 'all', 'ordinal']) {
+    const { db, id, userId, deps, calls } = await setup();
+    try {
+      if (corruption === 'ordinal') await db.query('UPDATE collaboration_turns SET ordinal=3 WHERE job_id=$1 AND ordinal=1', [id]);
+      else await db.query(`DELETE FROM collaboration_turns WHERE job_id=$1 ${corruption === 'all' ? '' : 'AND ordinal=$2'}`,
+        corruption === 'all' ? [id] : [id, corruption === 'first' ? 0 : 1]);
+      await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), /Queue context integrity/);
+      assert.equal(calls.length, 0);
+      assert.equal((await db.query('SELECT status FROM collaboration_jobs WHERE id=$1', [id])).rows[0].status, 'active');
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM collaboration_turns WHERE job_id=$1 AND status='running'", [id])).rows[0].n, 0);
+    } finally { await db.close(); }
+  }
+});
+
+test('a turn lost after claim pauses that claim before provider preparation', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    const original = deps.withClient;
+    let invocations = 0;
+    deps.withClient = async fn => {
+      if (++invocations === 2) await db.query('DELETE FROM collaboration_turns WHERE job_id=$1 AND ordinal=1', [id]);
+      return original(fn);
+    };
+    assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 0 });
+    assert.equal(calls.length, 0);
+    const status = await readQueueStatus(db, id, userId);
+    assert.equal(status.turns[0].status, 'uncertain');
+    assert.equal(status.turns[0].uncertaintyReason, 'context_invalid');
+  } finally { await db.close(); }
+});

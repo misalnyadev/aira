@@ -188,3 +188,20 @@ test('completed no-mention job with zero turns still finalizes without memory', 
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
   } finally { await db.close(); }
 });
+
+test('missing selected turn rows block finalization, including complete loss', async () => {
+  for (const missing of ['first', 'last', 'all']) {
+    const { db, input } = await setup();
+    try {
+      await complete(db, input);
+      assert.equal((await db.query('SELECT expected_turn_count FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].expected_turn_count, 2);
+      await db.query(`DELETE FROM collaboration_turns WHERE job_id=$1 ${missing === 'all' ? '' : 'AND ordinal=$2'}`,
+        missing === 'all' ? [input.id] : [input.id, missing === 'first' ? 0 : 1]);
+      assert.equal((await readQueueStatus(db, input.id, input.userId)).contextIntegrity, 'inconsistent');
+      await assert.rejects(finalizeQueueContinuity(db, input.id, input.userId), error => error instanceof QueueContextIntegrityError);
+      assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].continuity_finalized_at, null);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
+      assert.equal(await findActiveQueue(db, input.roomId, input.userId), input.id);
+    } finally { await db.close(); }
+  }
+});
