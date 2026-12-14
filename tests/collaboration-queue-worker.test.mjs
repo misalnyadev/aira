@@ -678,21 +678,15 @@ test('inconsistent committed previous replies pause before the next provider cal
         await db.query('UPDATE collaboration_turn_messages SET message_id=$1 WHERE job_id=$2 AND ordinal=0 AND bubble_index=0', [replacement, id]);
       }
       assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, 'inconsistent', corruption);
-      assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 1 });
+      await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), /Queue context integrity check failed/);
       assert.equal(calls.length, 1, corruption);
       const status = await readQueueStatus(db, id, userId);
-      assert.equal(status.turns[1].status, 'uncertain');
-      assert.equal(status.turns[1].uncertaintyReason, 'context_invalid');
-      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 1 })).kind, 'uncertain');
-      assert.equal(calls.length, 1);
-      for (const action of ['retry', 'skip']) {
-        await assert.rejects(resolveUncertainTurn(db, id, userId, 1, action, 1), /Queue context integrity check failed/);
-      }
-      const unchanged = await readQueueStatus(db, id, userId);
-      assert.equal(unchanged.turns[1].status, 'uncertain');
-      assert.equal(unchanged.turns[1].uncertaintyVersion, 1);
-      assert.equal(unchanged.turns[1].uncertaintyReason, 'context_invalid');
-      assert.equal(calls.length, 1);
+      assert.equal(status.turns[1].status, 'waiting');
+      assert.equal(status.turns[1].uncertaintyVersion, 0);
+      assert.equal(status.turns[1].uncertaintyReason, null);
+      const row = (await db.query('SELECT claim_id,lease_until FROM collaboration_turns WHERE job_id=$1 AND ordinal=1', [id])).rows[0];
+      assert.equal(row.claim_id, null);
+      assert.equal(row.lease_until, null);
     } finally { await db.close(); }
   }
 });
@@ -703,7 +697,11 @@ test('recovery remains fenced until damaged replies are restored, for retry and 
     try {
       assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
       const message = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0', [id])).rows[0].message_id;
-      await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [message]);
+      const originalClient = deps.withClient; let invocation = 0;
+      deps.withClient = async fn => {
+        if (++invocation === 2) await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [message]);
+        return originalClient(fn);
+      };
       assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'uncertain');
       await assert.rejects(resolveUncertainTurn(db, id, userId, 1, action, 1), /Queue context integrity check failed/);
       await assert.rejects(resolveUncertainTurn(db, id, randomUUID(), 1, action, 1), /Queue not found/);
@@ -733,6 +731,8 @@ test('active status warns about a damaged reply and clears only after the fixtur
     const warning = await readQueueStatus(db, id, userId);
     assert.equal(warning.contextIntegrity, 'inconsistent');
     assert.equal(warning.turns[1].status, 'waiting');
+    await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), /Queue context integrity check failed/);
+    assert.equal((await readQueueStatus(db, id, userId)).turns[1].status, 'waiting');
     assert.equal(calls.length, 1);
     await assert.rejects(readQueueStatus(db, id, randomUUID()), /Queue not found/);
     await db.query("UPDATE brainstorm_messages SET role='assistant' WHERE id=$1", [message]);
@@ -983,5 +983,25 @@ test('save-time validation failure cannot pause a claim recovered before uncerta
     assert.equal(calls.length, 1);
     assert.equal((await db.query('SELECT status FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [id])).rows[0].status, 'running');
     assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages WHERE job_id=$1', [id])).rows[0].n, 0);
+  } finally { await db.close(); }
+});
+
+
+test('reply validation database error rolls back claim without a provider call', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+    const original = deps.withClient;
+    deps.withClient = fn => original(client => fn({ query: async (text, values) => {
+      if (text.includes('t.character_id AS expected_character_id')) throw new Error('private db failure');
+      return client.query(text, values);
+    } }));
+    await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), /private db failure/);
+    assert.equal(calls.length, 1);
+    const turn = (await db.query('SELECT status,claim_id,lease_until,uncertainty_version FROM collaboration_turns WHERE job_id=$1 AND ordinal=1', [id])).rows[0];
+    assert.equal(turn.status, 'waiting');
+    assert.equal(turn.claim_id, null);
+    assert.equal(turn.lease_until, null);
+    assert.equal(turn.uncertainty_version, 0);
   } finally { await db.close(); }
 });
