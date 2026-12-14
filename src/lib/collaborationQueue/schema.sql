@@ -65,10 +65,12 @@ CREATE TABLE collaboration_turns (
   claim_id uuid,
   lease_until timestamptz,
   uncertainty_version integer NOT NULL DEFAULT 0 CHECK (uncertainty_version >= 0),
+  bubble_count integer,
   failure_reason text CHECK (failure_reason IN ('unknown','rate_limit','timeout','authorization','payment','not_found',
     'provider_server','provider_other','safety_blocked','empty_response','network','no_provider',
     'identity_mismatch','empty_reply','member_unavailable','image_unavailable')),
   CHECK ((status = 'failed' AND failure_reason IS NOT NULL) OR (status <> 'failed' AND failure_reason IS NULL)),
+  CHECK ((status = 'succeeded' AND bubble_count IS NOT NULL AND bubble_count > 0) OR (status <> 'succeeded' AND bubble_count IS NULL)),
   PRIMARY KEY (job_id, ordinal),
   UNIQUE (job_id, character_id),
   CHECK ((status = 'running' AND claim_id IS NOT NULL AND lease_until IS NOT NULL) OR

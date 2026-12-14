@@ -642,7 +642,7 @@ test('preparation failure with unavailable database remains conservatively unres
 });
 
 test('inconsistent committed previous replies pause before the next provider call', async () => {
-  for (const corruption of ['missing-all', 'gap', 'role', 'character', 'room', 'blank']) {
+  for (const corruption of ['missing-all', 'missing-last', 'gap', 'role', 'character', 'room', 'blank', 'extra']) {
     const { db, id, userId, deps, calls } = await setup();
     try {
       deps.turnDeps.generateBubbles = async args => {
@@ -654,6 +654,13 @@ test('inconsistent committed previous replies pause before the next provider cal
       const links = (await db.query('SELECT bubble_index,message_id FROM collaboration_turn_messages WHERE job_id=$1 ORDER BY bubble_index', [id])).rows;
       assert.equal(links.length, 2);
       if (corruption === 'missing-all') await db.query('DELETE FROM brainstorm_messages WHERE id=ANY($1::uuid[])', [links.map(row => row.message_id)]);
+      if (corruption === 'missing-last') await db.query('DELETE FROM brainstorm_messages WHERE id=$1', [links[1].message_id]);
+      if (corruption === 'extra') {
+        const extra = randomUUID();
+        await db.query(`INSERT INTO brainstorm_messages(id,room_id,role,character_id,content)
+          SELECT $1,m.room_id,'assistant',m.character_id,'extra' FROM brainstorm_messages m WHERE m.id=$2`, [extra, links[0].message_id]);
+        await db.query('INSERT INTO collaboration_turn_messages(job_id,ordinal,bubble_index,message_id) VALUES($1,0,2,$2)', [id, extra]);
+      }
       if (corruption === 'gap') await db.query('DELETE FROM collaboration_turn_messages WHERE job_id=$1 AND bubble_index=0', [id]);
       if (corruption === 'role') await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [links[0].message_id]);
       if (corruption === 'character') await db.query('UPDATE brainstorm_messages SET character_id=$1 WHERE id=$2', [randomUUID(), links[0].message_id]);

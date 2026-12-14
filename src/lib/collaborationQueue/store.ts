@@ -152,9 +152,10 @@ export async function finishTurn(client: QueueClient, input: {
     // Lock before evaluating the lease: UPDATE can otherwise wait on the row
     // after checking its predicate and complete after the lease has expired.
     await client.query('SELECT ordinal FROM collaboration_turns WHERE job_id=$1 AND ordinal=$2 FOR UPDATE', [input.jobId, input.ordinal]);
-    const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL,failure_reason=$5
+    const result = await client.query(`UPDATE collaboration_turns SET status=$4,claim_id=NULL,lease_until=NULL,failure_reason=$5,bubble_count=$6
       WHERE job_id=$1 AND ordinal=$2 AND claim_id=$3 AND status='running' AND lease_until > clock_timestamp() RETURNING character_id`,
-      [input.jobId, input.ordinal, input.claimId, input.outcome.kind === "success" ? "succeeded" : "failed", failureReason]);
+      [input.jobId, input.ordinal, input.claimId, input.outcome.kind === "success" ? "succeeded" : "failed", failureReason,
+        input.outcome.kind === "success" ? input.outcome.bubbles.length : null]);
     if (!result.rows.length) return false;
     if (input.outcome.kind === "success") {
       for (const [bubbleIndex, bubble] of input.outcome.bubbles.entries()) {
@@ -308,7 +309,7 @@ export async function readClaimContext(client: QueueClient, input: {
       ORDER BY created_at DESC,id DESC LIMIT 119`, [job.room_id, claimed.rows[0].user_message_id]);
     // Fetch validation inputs and replies in one statement/snapshot. An inner
     // join would silently drop a succeeded turn whose message/link was lost.
-    const replies = await client.query(`SELECT t.ordinal, t.character_id AS expected_character_id,
+    const replies = await client.query(`SELECT t.ordinal, t.character_id AS expected_character_id, t.bubble_count,
         l.bubble_index, m.id, m.room_id, m.role, m.character_id, m.content, m.emotion, m.created_at
       FROM collaboration_turns t
       LEFT JOIN collaboration_turn_messages l ON l.job_id=t.job_id AND l.ordinal=t.ordinal
@@ -317,12 +318,20 @@ export async function readClaimContext(client: QueueClient, input: {
       ORDER BY t.ordinal,l.bubble_index`, [input.jobId, input.ordinal]);
     let previousOrdinal = -1;
     let expectedBubbleIndex = 0;
+    let expectedCount = 0;
     for (const reply of replies.rows) {
-      if (reply.ordinal !== previousOrdinal) { previousOrdinal = reply.ordinal; expectedBubbleIndex = 0; }
-      if (reply.bubble_index !== expectedBubbleIndex++ || !reply.id || reply.room_id !== job.room_id ||
+      if (reply.ordinal !== previousOrdinal) {
+        if (previousOrdinal !== -1 && expectedBubbleIndex !== expectedCount) throw new QueueContextIntegrityError();
+        previousOrdinal = reply.ordinal;
+        expectedBubbleIndex = 0;
+        expectedCount = reply.bubble_count;
+        if (!Number.isSafeInteger(expectedCount) || expectedCount < 1) throw new QueueContextIntegrityError();
+      }
+      if (reply.bubble_count !== expectedCount || reply.bubble_index !== expectedBubbleIndex++ || !reply.id || reply.room_id !== job.room_id ||
           reply.role !== "assistant" || reply.character_id !== reply.expected_character_id ||
           typeof reply.content !== "string" || !reply.content.trim()) throw new QueueContextIntegrityError();
     }
+    if (previousOrdinal !== -1 && expectedBubbleIndex !== expectedCount) throw new QueueContextIntegrityError();
     const count = await client.query("SELECT count(*)::int AS total FROM collaboration_turns WHERE job_id=$1", [input.jobId]);
     return { roomId: job.room_id, characterId: claimed.rows[0].character_id as string,
       total: count.rows[0].total as number, source: source.rows[0], prior: prior.rows.reverse(), replies: replies.rows };

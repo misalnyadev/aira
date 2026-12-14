@@ -35,12 +35,16 @@ test('idempotent creation, scoped access and sequential atomic turns', async () 
     assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'running');
     const base = { jobId: input.id, userId: input.userId, ordinal: 0, claimId: claim.claimId };
     assert.equal(await finishTurn(db, { ...base, claimId: randomUUID(), outcome: { kind: 'failed' } }), false);
+    await assert.rejects(db.query('UPDATE collaboration_turns SET bubble_count=2 WHERE job_id=$1 AND ordinal=0', [input.id]));
     await assert.rejects(finishTurn(db, { ...base, outcome: { kind: 'success', bubbles: [{ content: 'first', emotion: null }, { content: 'FAIL', emotion: null }] } }));
     assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages')).rows[0].n, 1);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_turn_messages')).rows[0].n, 0);
+    assert.equal((await db.query('SELECT bubble_count FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [input.id])).rows[0].bubble_count, null);
     assert.equal((await claimNextTurn(db, input.id, input.userId)).kind, 'running');
     assert.equal(await finishTurn(db, { ...base, outcome: { kind: 'success', bubbles: [{ content: 'first', emotion: null }, { content: 'second', emotion: null }] } }), true);
     assert.equal(await finishTurn(db, { ...base, outcome: { kind: 'failed' } }), false);
+    assert.equal((await db.query('SELECT bubble_count FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [input.id])).rows[0].bubble_count, 2);
+    await assert.rejects(db.query('UPDATE collaboration_turns SET bubble_count=NULL WHERE job_id=$1 AND ordinal=0', [input.id]));
     assert.deepEqual((await db.query("SELECT content FROM brainstorm_messages WHERE role='assistant' ORDER BY created_at,id")).rows.map((r) => r.content), ['first', 'second']);
     const next = await claimNextTurn(db, input.id, input.userId);
     assert.equal(next.characterId, input.characterIds[1]);
