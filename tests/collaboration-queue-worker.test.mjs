@@ -10,7 +10,7 @@ import { generateGeminiReply } from '../src/lib/ai/gemini.ts';
 import { checkProviderPreflight } from '../src/lib/ai/providerPreflight.ts';
 import { queuedUserPrompt } from '../src/lib/collaborationQueue/userPrompt.ts';
 
-async function setup({ imageUrl = null } = {}) {
+async function setup({ imageUrl = null, seedHistory = async () => {} } = {}) {
   const db = new PGlite();
   await db.exec(`CREATE TABLE brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL);
     CREATE TABLE brainstorm_room_members(room_id uuid NOT NULL REFERENCES brainstorm_rooms(id), character_id uuid NOT NULL);
@@ -22,6 +22,7 @@ async function setup({ imageUrl = null } = {}) {
   const members = ['Sherly', 'Arka'].map((name) => ({ id: randomUUID(), name, gender: '', personality: '', shortBio: '', providerId: null, memoryEnabled: false }));
   await db.query("INSERT INTO brainstorm_rooms VALUES($1,$2,'scene')", [roomId, userId]);
   for (const member of members) await db.query('INSERT INTO brainstorm_room_members VALUES($1,$2)', [roomId, member.id]);
+  await seedHistory(db, roomId);
   await createQueue(db, { id, roomId, userId, characterIds: members.map((m) => m.id), content: '@all hello', imageUrl, attachmentName: 'ref.txt', attachmentText: 'file reference' });
   let active = 0;
   const calls = [];
@@ -164,13 +165,13 @@ test('queued source prompt preserves legacy text, image and document formatting'
 });
 
 test('worker supplies prior attachments and committed replies with legacy newlines and speaker identities', async () => {
-  const { db, id, userId, deps, calls } = await setup();
-  try {
-    const job = (await db.query('SELECT room_id FROM collaboration_jobs WHERE id=$1', [id])).rows[0];
+  const { db, id, userId, deps, calls } = await setup({ seedHistory: async (db, roomId) => {
     await db.query(`INSERT INTO brainstorm_messages(id,room_id,role,content,attachment_name,attachment_text,created_at)
-      VALUES($1,$2,'user','catatan lama','lama.txt','bahan lama',clock_timestamp()-interval '1 minute')`, [randomUUID(), job.room_id]);
+      VALUES($1,$2,'user','catatan lama','lama.txt','bahan lama',clock_timestamp()-interval '1 minute')`, [randomUUID(), roomId]);
     await db.query(`INSERT INTO brainstorm_messages(id,room_id,role,content,image_url,created_at)
-      VALUES($1,$2,'user','','/old-image',clock_timestamp()-interval '30 seconds')`, [randomUUID(), job.room_id]);
+      VALUES($1,$2,'user','','/old-image',clock_timestamp()-interval '30 seconds')`, [randomUUID(), roomId]);
+  } });
+  try {
     assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
     assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
     const transcript = calls[1].history[0].content;
@@ -804,6 +805,24 @@ test('changed source after claim pauses, and recovery choices fail until fixture
     await db.query("UPDATE brainstorm_messages SET content='@all hello' WHERE id=(SELECT user_message_id FROM collaboration_jobs WHERE id=$1)", [id]);
     assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, null);
     assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'skip', status.turns[0].uncertaintyVersion), true);
+    assert.equal(calls.length, 0);
+  } finally { await db.close(); }
+});
+
+test('prior history lost after claim pauses before calling the provider', async () => {
+  const priorId = randomUUID();
+  const { db, id, userId, deps, calls } = await setup({ seedHistory: async (db, roomId) => {
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','prior example')", [priorId, roomId]);
+  } });
+  try {
+    const original = deps.withClient;
+    let invocations = 0;
+    deps.withClient = async fn => { if (++invocations === 2) await db.query('DELETE FROM brainstorm_messages WHERE id=$1', [priorId]); return original(fn); };
+    assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 0 });
+    const status = await readQueueStatus(db, id, userId);
+    assert.equal(status.contextIntegrity, 'inconsistent');
+    assert.equal(status.turns[0].uncertaintyReason, 'context_invalid');
+    for (const choice of ['skip', 'retry']) await assert.rejects(resolveUncertainTurn(db, id, userId, 0, choice, status.turns[0].uncertaintyVersion), /Queue context integrity/);
     assert.equal(calls.length, 0);
   } finally { await db.close(); }
 });

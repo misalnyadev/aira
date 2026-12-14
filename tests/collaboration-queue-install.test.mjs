@@ -27,7 +27,7 @@ test('isolated schema installation is atomic, repeatable and serialized across P
       await admin.query(`CREATE TABLE "${schema}".brainstorm_rooms(id uuid PRIMARY KEY, user_id uuid NOT NULL, mode text NOT NULL);
         CREATE TABLE "${schema}".brainstorm_room_members(room_id uuid NOT NULL, character_id uuid NOT NULL);
         CREATE TABLE "${schema}".brainstorm_messages(id uuid PRIMARY KEY, room_id uuid NOT NULL REFERENCES "${schema}".brainstorm_rooms(id) ON DELETE CASCADE,
-          role text NOT NULL, content text, image_url text, attachment_name text, attachment_text text)`);
+          role text NOT NULL, content text, image_url text, attachment_name text, attachment_text text, created_at timestamptz NOT NULL DEFAULT now())`);
     }
     await assert.rejects(installLocalQueueSchema(a, 'public', sql), /Invalid isolated test schema/);
     const results = await Promise.all([installLocalQueueSchema(a, target, sql), installLocalQueueSchema(b, target, sql)]);

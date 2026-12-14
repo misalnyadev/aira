@@ -109,13 +109,19 @@ export async function createQueue(client: QueueClient, input: Input) {
       const allowed = new Set(members.rows.map((row) => row.character_id));
       if (selectedIds.some((id) => !allowed.has(id))) throw new Error("Invalid selected participants");
     }
+    // Fix membership and ordering before inserting the new user message. Prior
+    // timestamps can be slightly in the future (legacy multi-bubble writes).
+    // This stores IDs only, not extra copies of private message contents.
+    const history = selectedIds.length ? await client.query(`SELECT id FROM brainstorm_messages WHERE room_id=$1
+      ORDER BY created_at DESC,id DESC LIMIT 119`, [input.roomId]) : { rows: [] };
+    const historyIds = history.rows.map((row) => row.id as string).reverse();
     const messageId = randomUUID();
     await client.query(`INSERT INTO brainstorm_messages (id, room_id, role, content, image_url, attachment_name, attachment_text)
       VALUES ($1,$2,'user',$3,$4,$5,$6)`, [messageId, input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText]);
-    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status,expected_turn_count,expected_turn_hash,expected_source_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8)", [input.id, input.roomId, messageId, fingerprint, selectedIds.length ? "active" : "completed", selectedIds.length, turnSequenceHash(selectedIds), sourceHash({
+    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status,expected_turn_count,expected_turn_hash,expected_source_hash,history_snapshot_ids) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", [input.id, input.roomId, messageId, fingerprint, selectedIds.length ? "active" : "completed", selectedIds.length, turnSequenceHash(selectedIds), sourceHash({
         id: messageId, room_id: input.roomId, content: input.content, image_url: input.imageUrl,
         attachment_name: input.attachmentName, attachment_text: input.attachmentText,
-      })]);
+      }), historyIds]);
     for (const member of members.rows) {
       await client.query("INSERT INTO collaboration_job_participants(job_id,character_id) VALUES($1,$2)", [input.id, member.character_id]);
     }
@@ -127,10 +133,10 @@ export async function createQueue(client: QueueClient, input: Input) {
 }
 
 async function lockJob(client: QueueClient, jobId: string, userId: string) {
-  const job = await client.query(`SELECT j.id, j.room_id, j.user_message_id, j.status, j.continuity_finalized_at, j.expected_turn_count, j.expected_turn_hash, j.expected_source_hash FROM collaboration_jobs j
+  const job = await client.query(`SELECT j.id, j.room_id, j.user_message_id, j.status, j.continuity_finalized_at, j.expected_turn_count, j.expected_turn_hash, j.expected_source_hash, j.history_snapshot_ids FROM collaboration_jobs j
     JOIN brainstorm_rooms r ON r.id=j.room_id WHERE j.id=$1 AND r.user_id=$2 FOR UPDATE OF j`, [jobId, userId]);
   if (!job.rows.length) throw new Error("Queue not found");
-  return job.rows[0] as { id: string; room_id: string; user_message_id: string; status: string; continuity_finalized_at: Date | null; expected_turn_count: number; expected_turn_hash: string; expected_source_hash: string };
+  return job.rows[0] as { id: string; room_id: string; user_message_id: string; status: string; continuity_finalized_at: Date | null; expected_turn_count: number; expected_turn_hash: string; expected_source_hash: string; history_snapshot_ids: string[] };
 }
 
 // A bounded snapshot of ordered IDs detects accidental substitutions, not a
@@ -154,6 +160,19 @@ async function requireQueueSource(client: QueueClient, job: { room_id: string; u
   return source;
 }
 
+// Retain the creation-time list, but read live contents (not a content
+// snapshot). Missing or moved messages must not silently disappear.
+async function readQueueHistory(client: QueueClient, job: { room_id: string; history_snapshot_ids: string[] }) {
+  const ids = job.history_snapshot_ids;
+  if (!Array.isArray(ids) || ids.length > 119 || ids.some((id) => typeof id !== "string" || !id) || new Set(ids).size !== ids.length) throw new QueueContextIntegrityError();
+  if (!ids.length) return [];
+  const result = await client.query(`SELECT m.id,m.room_id,m.role,m.character_id,m.content,m.image_url,m.attachment_name,m.attachment_text,m.created_at
+    FROM unnest($2::uuid[]) WITH ORDINALITY AS h(id,ord)
+    LEFT JOIN brainstorm_messages m ON m.id=h.id AND m.room_id=$1 ORDER BY h.ord`, [job.room_id, ids]);
+  if (result.rows.length !== ids.length || result.rows.some((row, index) => row.id !== ids[index])) throw new QueueContextIntegrityError();
+  return result.rows;
+}
+
 /** Claims only the first unfinished turn; a timed-out claim is never automatically retried. */
 export async function claimNextTurn(client: QueueClient, jobId: string, userId: string, leaseSeconds = 120, expected?: { ordinal: number; uncertaintyVersion: number }) {
   if (!Number.isInteger(leaseSeconds) || leaseSeconds < 90 || leaseSeconds > 600) throw new Error("Invalid lease");
@@ -162,6 +181,7 @@ export async function claimNextTurn(client: QueueClient, jobId: string, userId: 
     if (job.status === "completed") return { kind: "done" as const };
     await requireTurnSequence(client, jobId, job.expected_turn_count, job.expected_turn_hash);
     await requireQueueSource(client, job);
+    await readQueueHistory(client, job);
     await client.query(`UPDATE collaboration_turns SET status='uncertain', claim_id=NULL, lease_until=NULL, uncertainty_reason='unresolved', uncertainty_version=uncertainty_version+1
       WHERE job_id=$1 AND status='running' AND lease_until <= clock_timestamp()`, [jobId]);
     const turns = await client.query(`SELECT ordinal, character_id, status, uncertainty_version FROM collaboration_turns WHERE job_id=$1
@@ -238,6 +258,7 @@ export async function resolveUncertainTurn(client: QueueClient, jobId: string, u
     const job = await lockJob(client, jobId, userId);
     await requireTurnSequence(client, jobId, job.expected_turn_count, job.expected_turn_hash);
     await requireQueueSource(client, job);
+    await readQueueHistory(client, job);
     const result = await client.query("UPDATE collaboration_turns SET status=$3,uncertainty_reason=NULL WHERE job_id=$1 AND ordinal=$2 AND status='uncertain' AND uncertainty_version=$4 RETURNING ordinal", [jobId, ordinal, action === "retry" ? "waiting" : "skipped", uncertaintyVersion]);
     if (!result.rows.length) return false;
     const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [jobId]);
@@ -361,8 +382,8 @@ async function readValidatedReplies(client: QueueClient, jobId: string, roomId: 
 /**
  * Load a claimed turn's source and ordered context. This is a preparation
  * primitive, not an API: callers still validate the room, member and media.
- * Prior room history is bounded at the original user message, so messages
- * arriving later cannot silently enter a resumed turn's prompt.
+ * Prior room history IDs are captured at creation, so messages arriving later
+ * cannot silently enter a resumed turn's prompt. Contents remain live.
  */
 export async function readClaimContext(client: QueueClient, input: {
   jobId: string; userId: string; ordinal: number; claimId: string;
@@ -377,14 +398,11 @@ export async function readClaimContext(client: QueueClient, input: {
     if (!claimed.rows.length) return null;
     await requireTurnSequence(client, input.jobId, job.expected_turn_count, job.expected_turn_hash);
     const source = await requireQueueSource(client, job);
-    const prior = await client.query(`SELECT id, role, character_id, content, image_url, attachment_name, attachment_text, created_at
-      FROM brainstorm_messages WHERE room_id=$1 AND (created_at,id) <
-        (SELECT created_at,id FROM brainstorm_messages WHERE id=$2 AND room_id=$1)
-      ORDER BY created_at DESC,id DESC LIMIT 119`, [job.room_id, claimed.rows[0].user_message_id]);
+    const prior = await readQueueHistory(client, job);
     const replies = await readValidatedReplies(client, input.jobId, job.room_id, input.ordinal);
     const count = await client.query("SELECT count(*)::int AS total FROM collaboration_turns WHERE job_id=$1", [input.jobId]);
     return { roomId: job.room_id, characterId: claimed.rows[0].character_id as string,
-      total: count.rows[0].total as number, source, prior: prior.rows.reverse(), replies };
+      total: count.rows[0].total as number, source, prior, replies };
   });
 }
 
@@ -398,13 +416,14 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
       FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal`, [jobId]);
     // Advisory snapshot for the owner, not an authorization or repair. The
     // finalizer independently validates again in its own transaction.
-    // Active jobs only report a negative verdict for a changed source or turn sequence;
+    // Active jobs only report a negative verdict for a changed source, missing history, or changed turn sequence;
     // null does not assert that prior replies or future writes are valid.
     let contextIntegrity: "consistent" | "inconsistent" | null = null;
     if (job.status === "active") {
       try {
         if (!validTurnSequence(turns.rows as { ordinal: number; character_id: string }[], job.expected_turn_count, job.expected_turn_hash)) throw new QueueContextIntegrityError();
         await requireQueueSource(client, job);
+        await readQueueHistory(client, job);
       } catch (error) { if (error instanceof QueueContextIntegrityError) contextIntegrity = "inconsistent"; else throw error; }
     }
     if (job.status === "completed" && !job.continuity_finalized_at) {
@@ -412,6 +431,7 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
         if (!validTurnSequence(turns.rows as { ordinal: number; character_id: string }[], job.expected_turn_count, job.expected_turn_hash) ||
             turns.rows.some((turn) => !["succeeded", "failed", "skipped"].includes(turn.status))) throw new QueueContextIntegrityError();
         await requireQueueSource(client, job);
+        await readQueueHistory(client, job);
         await readValidatedReplies(client, jobId, job.room_id, null);
         contextIntegrity = "consistent";
       }
@@ -442,6 +462,7 @@ export async function finalizeQueueContinuity(client: QueueClient, jobId: string
     if (job.continuity_finalized_at) return { kind: "already_finalized" as const };
     await requireTurnSequence(client, jobId, job.expected_turn_count, job.expected_turn_hash);
     await requireQueueSource(client, job);
+    await readQueueHistory(client, job);
     // The job marker alone is not proof that every selected turn finished.
     // All cooperating queue writers hold the job lock before changing turns.
     const unfinished = await client.query(`SELECT 1 FROM collaboration_turns
