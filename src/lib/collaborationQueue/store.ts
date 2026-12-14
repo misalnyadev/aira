@@ -207,7 +207,8 @@ export async function resolveUncertainTurn(client: QueueClient, jobId: string, u
   if (!Number.isSafeInteger(uncertaintyVersion) || uncertaintyVersion < 1) throw new Error("Invalid recovery version");
   if (action !== "retry" && action !== "skip") throw new Error("Invalid recovery action");
   return inTransaction(client, async () => {
-    await lockJob(client, jobId, userId);
+    const job = await lockJob(client, jobId, userId);
+    await requireTurnSequence(client, jobId, job.expected_turn_count);
     const result = await client.query("UPDATE collaboration_turns SET status=$3,uncertainty_reason=NULL WHERE job_id=$1 AND ordinal=$2 AND status='uncertain' AND uncertainty_version=$4 RETURNING ordinal", [jobId, ordinal, action === "retry" ? "waiting" : "skipped", uncertaintyVersion]);
     if (!result.rows.length) return false;
     const remaining = await client.query("SELECT 1 FROM collaboration_turns WHERE job_id=$1 AND status NOT IN ('succeeded','failed','skipped') LIMIT 1", [jobId]);
@@ -372,7 +373,10 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
       FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal`, [jobId]);
     // Advisory snapshot for the owner, not an authorization or repair. The
     // finalizer independently validates again in its own transaction.
+    // Active jobs only report a negative verdict for a missing/reordered turn;
+    // null does not assert that prior replies or future writes are valid.
     let contextIntegrity: "consistent" | "inconsistent" | null = null;
+    if (job.status === "active" && !validTurnSequence(turns.rows as { ordinal: number }[], job.expected_turn_count)) contextIntegrity = "inconsistent";
     if (job.status === "completed" && !job.continuity_finalized_at) {
       try {
         if (!validTurnSequence(turns.rows as { ordinal: number }[], job.expected_turn_count) ||

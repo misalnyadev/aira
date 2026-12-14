@@ -23,7 +23,7 @@ function validStatus(value: unknown, roomId: string, jobId?: string): value is L
       (q.contextIntegrity !== null && q.contextIntegrity !== "consistent" && q.contextIntegrity !== "inconsistent") ||
       !Array.isArray(q.turns)) return false;
   if ((q.continuityFinalized && q.status !== "completed") ||
-      ((q.status === "active" || q.continuityFinalized) ? q.contextIntegrity !== null : q.contextIntegrity === null)) return false;
+      (q.continuityFinalized ? q.contextIntegrity !== null : q.status === "active" ? q.contextIntegrity === "consistent" : q.contextIntegrity === null)) return false;
   return q.turns.every((turn: unknown) => {
     if (!turn || typeof turn !== "object" || Array.isArray(turn)) return false;
     const t = turn as Record<string, unknown>;

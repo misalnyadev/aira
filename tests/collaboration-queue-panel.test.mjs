@@ -124,8 +124,16 @@ test('local panel recovers after disconnected create/step without automatic prov
     render(React.createElement(LocalQueuePanel));
     await chooseRoom();
     assert.ok(screen.getByRole('button', { name: 'Periksa ID terakhir' }));
+    queue.contextIntegrity = 'inconsistent';
     click('Periksa ID terakhir');
-    await screen.findByText(/Sherly: Menunggu/);
+    await screen.findByText(/Antrean tertahan: jumlah atau urutan giliran tidak sesuai/);
+    assert.equal(screen.getByRole('button', { name: 'Jalankan satu giliran' }).disabled, true);
+    assert.equal(screen.getByRole('button', { name: 'Jalankan hingga berhenti' }).disabled, true);
+    assert.equal(screen.getByRole('textbox', { name: 'Pesan uji' }).disabled, true);
+    assert.equal(stepCalls, 0);
+    queue.contextIntegrity = null; // Simulated restoration of fixture, not an application repair.
+    click('Periksa ID terakhir');
+    await waitFor(() => assert.equal(screen.getByRole('button', { name: 'Jalankan satu giliran' }).disabled, false));
     assert.equal(stepCalls, 0);
     click('Buka tampilan chat uji');
     const chat = screen.getByLabelText('Tampilan ruang chat uji lokal');
@@ -174,6 +182,15 @@ test('local panel recovers after disconnected create/step without automatic prov
     click('Periksa ID terakhir');
     await screen.findByText(/Panggilan lama mungkin masih berjalan atau sudah dikenakan biaya/);
     assert.ok(screen.getByText(/Melewati giliran tidak membatalkan panggilan lama/));
+    queue.contextIntegrity = 'inconsistent';
+    click('Periksa ID terakhir');
+    await screen.findByText(/Antrean tertahan: jumlah atau urutan giliran tidak sesuai/);
+    assert.equal(screen.getByRole('button', { name: 'Izinkan coba lagi' }).disabled, true);
+    assert.equal(screen.getByRole('button', { name: 'Lewati giliran' }).disabled, true);
+    assert.equal(resolveCalls, 0);
+    queue.contextIntegrity = null;
+    click('Periksa ID terakhir');
+    await waitFor(() => assert.equal(screen.getByRole('button', { name: 'Izinkan coba lagi' }).disabled, false));
     click('Buka tampilan chat uji');
     const uncertainChat = screen.getByLabelText('Tampilan ruang chat uji lokal');
     assert.ok(within(uncertainChat).getByRole('button', { name: 'Izinkan coba lagi' }));

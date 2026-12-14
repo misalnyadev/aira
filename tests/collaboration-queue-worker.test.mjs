@@ -697,6 +697,8 @@ test('missing or reordered selected turn rows prevent the next provider call', a
         corruption === 'all' ? [id] : [id, corruption === 'first' ? 0 : 1]);
       await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), /Queue context integrity/);
       assert.equal(calls.length, 0);
+      assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, 'inconsistent');
+      assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, 'inconsistent');
       assert.equal((await db.query('SELECT status FROM collaboration_jobs WHERE id=$1', [id])).rows[0].status, 'active');
       assert.equal((await db.query("SELECT count(*)::int AS n FROM collaboration_turns WHERE job_id=$1 AND status='running'", [id])).rows[0].n, 0);
     } finally { await db.close(); }
@@ -706,6 +708,7 @@ test('missing or reordered selected turn rows prevent the next provider call', a
 test('a turn lost after claim pauses that claim before provider preparation', async () => {
   const { db, id, userId, deps, calls } = await setup();
   try {
+    const second = (await db.query('SELECT character_id FROM collaboration_turns WHERE job_id=$1 AND ordinal=1', [id])).rows[0];
     const original = deps.withClient;
     let invocations = 0;
     deps.withClient = async fn => {
@@ -717,5 +720,17 @@ test('a turn lost after claim pauses that claim before provider preparation', as
     const status = await readQueueStatus(db, id, userId);
     assert.equal(status.turns[0].status, 'uncertain');
     assert.equal(status.turns[0].uncertaintyReason, 'context_invalid');
+    assert.equal(status.contextIntegrity, 'inconsistent');
+    for (const choice of ['retry', 'skip']) {
+      await assert.rejects(resolveUncertainTurn(db, id, userId, 0, choice, status.turns[0].uncertaintyVersion), /Queue context integrity/);
+    }
+    assert.equal((await readQueueStatus(db, id, userId)).turns[0].status, 'uncertain');
+    assert.equal(calls.length, 0);
+    // Restore the test fixture only; the application has no repair feature.
+    await db.query("INSERT INTO collaboration_turns(job_id,ordinal,character_id,status) VALUES($1,1,$2,'waiting')", [id, second.character_id]);
+    assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, null);
+    assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'skip', status.turns[0].uncertaintyVersion), true);
+    assert.equal((await readQueueStatus(db, id, userId)).turns[1].status, 'waiting');
+    assert.equal(calls.length, 0);
   } finally { await db.close(); }
 });
