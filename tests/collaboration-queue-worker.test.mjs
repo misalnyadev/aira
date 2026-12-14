@@ -640,3 +640,34 @@ test('preparation failure with unavailable database remains conservatively unres
     assert.equal(calls.length, 0);
   } finally { await db.close(); }
 });
+
+test('inconsistent committed previous replies pause before the next provider call', async () => {
+  for (const corruption of ['missing-all', 'gap', 'role', 'character', 'room', 'blank']) {
+    const { db, id, userId, deps, calls } = await setup();
+    try {
+      deps.turnDeps.generateBubbles = async args => {
+        calls.push(args);
+        return { bubbles: ['first bubble', 'second bubble'], fallbackUsed: false, keyRotated: false };
+      };
+      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+      assert.equal(calls.length, 1);
+      const links = (await db.query('SELECT bubble_index,message_id FROM collaboration_turn_messages WHERE job_id=$1 ORDER BY bubble_index', [id])).rows;
+      assert.equal(links.length, 2);
+      if (corruption === 'missing-all') await db.query('DELETE FROM brainstorm_messages WHERE id=ANY($1::uuid[])', [links.map(row => row.message_id)]);
+      if (corruption === 'gap') await db.query('DELETE FROM collaboration_turn_messages WHERE job_id=$1 AND bubble_index=0', [id]);
+      if (corruption === 'role') await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [links[0].message_id]);
+      if (corruption === 'character') await db.query('UPDATE brainstorm_messages SET character_id=$1 WHERE id=$2', [randomUUID(), links[0].message_id]);
+      if (corruption === 'room') {
+        const otherRoom = randomUUID();
+        await db.query("INSERT INTO brainstorm_rooms VALUES($1,$2,'scene')", [otherRoom, userId]);
+        await db.query('UPDATE brainstorm_messages SET room_id=$1 WHERE id=$2', [otherRoom, links[0].message_id]);
+      }
+      if (corruption === 'blank') await db.query("UPDATE brainstorm_messages SET content=' ' WHERE id=$1", [links[0].message_id]);
+      assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 1 });
+      assert.equal(calls.length, 1, corruption);
+      assert.equal((await db.query('SELECT status FROM collaboration_turns WHERE job_id=$1 AND ordinal=1', [id])).rows[0].status, 'uncertain');
+      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 1 })).kind, 'uncertain');
+      assert.equal(calls.length, 1);
+    } finally { await db.close(); }
+  }
+});

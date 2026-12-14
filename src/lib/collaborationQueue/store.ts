@@ -13,6 +13,11 @@ const FAILURE_REASONS = ["unknown", "rate_limit", "timeout", "authorization", "p
   "identity_mismatch", "empty_reply", "member_unavailable", "image_unavailable"] as const;
 export type QueueFailureReason = typeof FAILURE_REASONS[number];
 
+/** Incomplete or inconsistent earlier replies must never be silently omitted. */
+export class QueueContextIntegrityError extends Error {
+  constructor() { super("Queue context integrity check failed"); }
+}
+
 type Input = {
   id: string; roomId: string; userId: string; content: string;
   imageUrl: string | null; attachmentName: string | null; attachmentText: string | null;
@@ -301,11 +306,23 @@ export async function readClaimContext(client: QueueClient, input: {
       FROM brainstorm_messages WHERE room_id=$1 AND (created_at,id) <
         (SELECT created_at,id FROM brainstorm_messages WHERE id=$2 AND room_id=$1)
       ORDER BY created_at DESC,id DESC LIMIT 119`, [job.room_id, claimed.rows[0].user_message_id]);
-    const replies = await client.query(`SELECT t.ordinal, l.bubble_index, m.id, m.character_id, m.content, m.emotion, m.created_at
-      FROM collaboration_turn_messages l JOIN collaboration_turns t ON t.job_id=l.job_id AND t.ordinal=l.ordinal
-      JOIN brainstorm_messages m ON m.id=l.message_id
-      WHERE l.job_id=$1 AND l.ordinal<$2 AND t.status='succeeded' AND m.room_id=$3
-      ORDER BY l.ordinal,l.bubble_index`, [input.jobId, input.ordinal, job.room_id]);
+    // Fetch validation inputs and replies in one statement/snapshot. An inner
+    // join would silently drop a succeeded turn whose message/link was lost.
+    const replies = await client.query(`SELECT t.ordinal, t.character_id AS expected_character_id,
+        l.bubble_index, m.id, m.room_id, m.role, m.character_id, m.content, m.emotion, m.created_at
+      FROM collaboration_turns t
+      LEFT JOIN collaboration_turn_messages l ON l.job_id=t.job_id AND l.ordinal=t.ordinal
+      LEFT JOIN brainstorm_messages m ON m.id=l.message_id
+      WHERE t.job_id=$1 AND t.ordinal<$2 AND t.status='succeeded'
+      ORDER BY t.ordinal,l.bubble_index`, [input.jobId, input.ordinal]);
+    let previousOrdinal = -1;
+    let expectedBubbleIndex = 0;
+    for (const reply of replies.rows) {
+      if (reply.ordinal !== previousOrdinal) { previousOrdinal = reply.ordinal; expectedBubbleIndex = 0; }
+      if (reply.bubble_index !== expectedBubbleIndex++ || !reply.id || reply.room_id !== job.room_id ||
+          reply.role !== "assistant" || reply.character_id !== reply.expected_character_id ||
+          typeof reply.content !== "string" || !reply.content.trim()) throw new QueueContextIntegrityError();
+    }
     const count = await client.query("SELECT count(*)::int AS total FROM collaboration_turns WHERE job_id=$1", [input.jobId]);
     return { roomId: job.room_id, characterId: claimed.rows[0].character_id as string,
       total: count.rows[0].total as number, source: source.rows[0], prior: prior.rows.reverse(), replies: replies.rows };
