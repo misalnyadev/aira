@@ -576,3 +576,67 @@ test('queued turns never read Team 1 context, including identity retries and eit
     } finally { await db.close(); }
   }
 });
+
+test('pre-provider preparation exceptions fail the current turn and permit the next without a paid call', async () => {
+  for (const stage of ['context', 'room', 'image']) {
+    const { db, id, userId, deps, calls } = await setup();
+    try {
+      if (stage === 'context') {
+        const original = deps.withClient; let count = 0;
+        deps.withClient = async fn => { if (++count === 2) throw new Error('private context failure'); return original(fn); };
+      }
+      if (stage === 'room') {
+        const original = deps.loadRoom; let failed = false;
+        deps.loadRoom = async (...args) => { if (!failed) { failed = true; throw new Error('private room failure'); } return original(...args); };
+      }
+      if (stage === 'image') {
+        await db.query("UPDATE brainstorm_messages SET image_url='/dummy-image' WHERE role='user'");
+        let failed = false;
+        deps.loadImage = async () => { if (!failed) { failed = true; throw new Error('private image failure'); } return { base64: 'dGVzdA==', mimeType: 'image/png' }; };
+      }
+      const result = await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 });
+      assert.deepEqual(result, { kind: 'failed', ordinal: 0, reason: 'unknown' });
+      assert.equal(calls.length, 0);
+      assert.equal((await db.query('SELECT status FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [id])).rows[0].status, 'failed');
+      assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
+      assert.equal(calls.length, 1);
+      assert.doesNotMatch(JSON.stringify(result), /private/);
+    } finally { await db.close(); }
+  }
+});
+
+test('late preparation failure cannot overwrite a recovered claim', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  let ready, resume;
+  const started = new Promise(resolve => { ready = resolve; });
+  const held = new Promise(resolve => { resume = resolve; });
+  try {
+    const oldDeps = { ...deps, loadRoom: async () => { ready(); await held; throw new Error('private failure'); } };
+    const old = processQueuedTurn(id, userId, oldDeps, { ordinal: 0, uncertaintyVersion: 0 });
+    await started;
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
+    assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'retry', 1), true);
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'succeeded');
+    resume();
+    assert.equal((await old).kind, 'stale');
+    assert.equal(calls.length, 1);
+    assert.equal((await db.query('SELECT status FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [id])).rows[0].status, 'succeeded');
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE role='assistant'")).rows[0].n, 1);
+  } finally { resume(); await db.close(); }
+});
+
+test('preparation failure with unavailable database remains conservatively unresolved', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    deps.loadRoom = async () => { throw new Error('private preparation error'); };
+    let count = 0; const original = deps.withClient;
+    deps.withClient = async fn => { if (++count === 3) throw new Error('private save error'); return original(fn); };
+    await assert.rejects(processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), /private save error/);
+    assert.equal(calls.length, 0);
+    assert.equal((await db.query('SELECT status FROM collaboration_turns WHERE job_id=$1 AND ordinal=0', [id])).rows[0].status, 'running');
+    await db.query("UPDATE collaboration_turns SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1 AND ordinal=0", [id]);
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 1 })).kind, 'uncertain');
+    assert.equal(calls.length, 0);
+  } finally { await db.close(); }
+});
