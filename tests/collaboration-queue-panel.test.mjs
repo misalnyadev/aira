@@ -126,7 +126,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.ok(screen.getByRole('button', { name: 'Periksa ID terakhir' }));
     queue.contextIntegrity = 'inconsistent';
     click('Periksa ID terakhir');
-    await screen.findByText(/Antrean tertahan: pesan, lampiran, riwayat, atau giliran tidak sesuai/);
+    await screen.findByText(/Antrean tertahan: pesan, lampiran, riwayat, giliran, atau jawaban tidak sesuai/);
     assert.equal(screen.getByRole('button', { name: 'Jalankan satu giliran' }).disabled, true);
     assert.equal(screen.getByRole('button', { name: 'Jalankan hingga berhenti' }).disabled, true);
     assert.equal(screen.getByRole('textbox', { name: 'Pesan uji' }).disabled, true);
@@ -184,7 +184,7 @@ test('local panel recovers after disconnected create/step without automatic prov
     assert.ok(screen.getByText(/Melewati giliran tidak membatalkan panggilan lama/));
     queue.contextIntegrity = 'inconsistent';
     click('Periksa ID terakhir');
-    await screen.findByText(/Antrean tertahan: pesan, lampiran, riwayat, atau giliran tidak sesuai/);
+    await screen.findByText(/Antrean tertahan: pesan, lampiran, riwayat, giliran, atau jawaban tidak sesuai/);
     assert.equal(screen.getByRole('button', { name: 'Izinkan coba lagi' }).disabled, true);
     assert.equal(screen.getByRole('button', { name: 'Lewati giliran' }).disabled, true);
     assert.equal(resolveCalls, 0);

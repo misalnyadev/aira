@@ -435,14 +435,15 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
       FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal`, [jobId]);
     // Advisory snapshot for the owner, not an authorization or repair. The
     // finalizer independently validates again in its own transaction.
-    // Active jobs only report a negative verdict for a changed source, history, or turn sequence;
-    // null does not assert that prior replies or future writes are valid.
+    // Active jobs only report a negative verdict for known context problems;
+    // null does not guarantee content integrity or protect against future writes.
     let contextIntegrity: "consistent" | "inconsistent" | null = null;
     if (job.status === "active") {
       try {
         if (!validTurnSequence(turns.rows as { ordinal: number; character_id: string }[], job.expected_turn_count, job.expected_turn_hash)) throw new QueueContextIntegrityError();
         await requireQueueSource(client, job);
         await readQueueHistory(client, job);
+        await readValidatedReplies(client, jobId, job.room_id, null);
       } catch (error) { if (error instanceof QueueContextIntegrityError) contextIntegrity = "inconsistent"; else throw error; }
     }
     if (job.status === "completed" && !job.continuity_finalized_at) {

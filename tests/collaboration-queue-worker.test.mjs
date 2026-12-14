@@ -669,6 +669,7 @@ test('inconsistent committed previous replies pause before the next provider cal
         await db.query('UPDATE brainstorm_messages SET room_id=$1 WHERE id=$2', [otherRoom, links[0].message_id]);
       }
       if (corruption === 'blank') await db.query("UPDATE brainstorm_messages SET content=' ' WHERE id=$1", [links[0].message_id]);
+      assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, 'inconsistent', corruption);
       assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 1 });
       assert.equal(calls.length, 1, corruption);
       const status = await readQueueStatus(db, id, userId);
@@ -685,6 +686,25 @@ test('inconsistent committed previous replies pause before the next provider cal
       }
     } finally { await db.close(); }
   }
+});
+
+test('active status warns about a damaged reply and clears only after the fixture is restored', async () => {
+  const { db, id, userId, deps, calls } = await setup();
+  try {
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 })).kind, 'succeeded');
+    const message = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0', [id])).rows[0].message_id;
+    assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, null);
+    await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [message]);
+    const warning = await readQueueStatus(db, id, userId);
+    assert.equal(warning.contextIntegrity, 'inconsistent');
+    assert.equal(warning.turns[1].status, 'waiting');
+    assert.equal(calls.length, 1);
+    await assert.rejects(readQueueStatus(db, id, randomUUID()), /Queue not found/);
+    await db.query("UPDATE brainstorm_messages SET role='assistant' WHERE id=$1", [message]);
+    assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, null);
+    assert.equal((await processQueuedTurn(id, userId, deps, { ordinal: 1, uncertaintyVersion: 0 })).kind, 'succeeded');
+    assert.equal(calls.length, 2);
+  } finally { await db.close(); }
 });
 
 test('missing or reordered selected turn rows prevent the next provider call', async () => {
