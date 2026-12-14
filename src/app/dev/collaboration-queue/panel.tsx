@@ -384,7 +384,7 @@ export function LocalQueuePanel() {
     });
   }
   function finalize() {
-    if (!roomId || !queue || queue.status !== "completed" || queue.continuityFinalized || needsCheck || deletionPending) return;
+    if (!roomId || !queue || queue.status !== "completed" || queue.continuityFinalized || queue.contextIntegrity !== "consistent" || needsCheck || deletionPending) return;
     void perform(async () => {
       const result = await client.finalize(roomId, queue.jobId);
       const status = await client.status(roomId, queue.jobId);
@@ -412,7 +412,10 @@ export function LocalQueuePanel() {
         <ol className="list-inside list-decimal">
           {queue.turns.map((turn) => <li key={turn.ordinal}>{name(turn.characterId)}: {labels[turn.status]}{turn.failureReason ? ` (${turn.failureReason})` : ""}</li>)}
         </ol>
-        {queue.status === "completed" && !queue.continuityFinalized && <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={finalize}>Selesaikan kesinambungan</button>}
+        {queue.status === "completed" && !queue.continuityFinalized && <>
+          {queue.contextIntegrity !== "consistent" && <p>Finalisasi tertahan: jawaban belum dapat dipastikan lengkap dan sesuai. Periksa riwayat; jangan kirim ulang otomatis.</p>}
+          <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending || queue.contextIntegrity !== "consistent"} onClick={finalize}>Selesaikan kesinambungan</button>
+        </>}
         {next?.status === "waiting" && <div className="flex flex-wrap gap-2">
           <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={step}>Jalankan satu giliran</button>
           <button type="button" className="rounded border px-3 py-2 disabled:opacity-50" disabled={busy || needsCheck || deletionPending} onClick={runWaiting}>Jalankan hingga berhenti</button>

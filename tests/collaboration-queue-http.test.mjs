@@ -542,11 +542,14 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     const blockedFinalization = await http('POST', { action: 'finalize', jobId });
     assert.equal(blockedFinalization.status, 409);
     assert.equal(blockedFinalization.json.code, 'QUEUE_CONTEXT_INTEGRITY');
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, 'inconsistent');
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, 'inconsistent');
     assert.match(blockedFinalization.json.error, /tidak lengkap atau tidak sesuai/);
     assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [jobId])).rows[0].continuity_finalized_at, null);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows[0].n, 0);
     assert.equal(providerCalls, 2);
     await db.query("UPDATE brainstorm_messages SET role='assistant' WHERE id=$1", [replyId]);
+    assert.equal((await http('GET', null, auth, `${base}?jobId=${jobId}`)).json.queue.contextIntegrity, 'consistent');
     assert.equal((await http('POST', { action: 'finalize', jobId })).json.result.kind, 'finalized');
     assert.deepEqual((await db.query('SELECT character_id FROM character_continuity_memories WHERE source_room_id=$1', [roomId])).rows.map((r) => r.character_id), [ids[0]]);
     assert.equal((await http('POST', { action: 'finalize', jobId })).json.result.kind, 'already_finalized');
