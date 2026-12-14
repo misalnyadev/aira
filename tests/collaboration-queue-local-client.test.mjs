@@ -6,7 +6,7 @@ test('each action makes one explicit relative request, without automatic steps o
   const calls = [];
   const client = localQueueClient(async (url, init) => {
     calls.push({ url, init });
-    return new Response(JSON.stringify({ queue: { jobId: 'job', status: 'active', turns: [] }, changed: true }), { status: 200 });
+    return new Response(JSON.stringify({ queue: { jobId: 'job', roomId: 'room', userMessageId: 'message', status: 'active', continuityFinalized: false, contextIntegrity: null, turns: [] }, changed: true }), { status: 200 });
   });
   await client.status('room');
   assert.equal(calls.length, 1);
@@ -71,4 +71,24 @@ test('only fixed finalization integrity code is recognized; raw errors stay priv
   }
   const malformed = localQueueClient(async () => new Response('not json private text', { status: 409 }));
   await assert.rejects(malformed.finalize('room', 'job'), error => error instanceof LocalQueueClientError && error.code === null && !error.message.includes('private'));
+});
+
+
+test('status rejects missing, malformed or mismatched success data without retrying', async () => {
+  const valid = { jobId: 'job', roomId: 'room', userMessageId: 'msg', status: 'active', continuityFinalized: false, contextIntegrity: null, turns: [{ ordinal: 0, characterId: 'one', status: 'waiting', failureReason: null, uncertaintyReason: null, uncertaintyVersion: 0 }] };
+  const invalid = [{}, { queue: undefined }, { queue: {} }, { queue: { ...valid, continuityFinalized: 'false' } }, { queue: { ...valid, continuityFinalized: true } },
+    { queue: { ...valid, roomId: 'other' } }, { queue: { ...valid, jobId: 'other' } },
+    { queue: { ...valid, turns: [{ ...valid.turns[0], status: 'unknown' }] } },
+    { queue: { ...valid, turns: [{ ...valid.turns[0], uncertaintyVersion: -1 }] } },
+    { queue: { ...valid, contextIntegrity: undefined } }, { queue: null }];
+  for (const body of invalid) {
+    let calls = 0;
+    const client = localQueueClient(async () => { calls++; return Response.json(body); });
+    await assert.rejects(client.status('room', 'job'), error => error instanceof LocalQueueClientError && !error.message.includes('private'));
+    assert.equal(calls, 1);
+  }
+  const empty = localQueueClient(async () => Response.json({ queue: null }));
+  assert.equal(await empty.status('room'), null);
+  const present = localQueueClient(async () => Response.json({ queue: valid }));
+  assert.deepEqual(await present.status('room', 'job'), valid);
 });
