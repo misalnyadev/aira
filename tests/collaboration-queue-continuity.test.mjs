@@ -90,3 +90,41 @@ test('a completed request with no replies produces no memory', async () => {
 test('continuity summary preserves legacy newline formatting', () => {
   assert.equal(buildRoomContinuitySummary('Halo', false, [{ characterId: 'a', characterName: 'A', content: 'Hai' }]), 'Pengguna: Halo\nA: Hai');
 });
+
+test('inconsistent successful replies block continuity and its marker even with memory disabled', async () => {
+  for (const corruption of ['last-missing', 'extra', 'wrong-role', 'wrong-room', 'wrong-character', 'blank']) {
+    for (const memoryEnabled of [true, false]) {
+      const { db, input, ids } = await setup();
+      try {
+        await db.query('UPDATE characters SET memory_enabled=$1 WHERE id=ANY($2::uuid[])', [memoryEnabled, ids]);
+        const first = await claimNextTurn(db, input.id, input.userId);
+        await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 0, claimId: first.claimId,
+          outcome: { kind: 'success', bubbles: [{ content: 'Satu', emotion: null }, { content: 'Dua', emotion: null }] } });
+        const second = await claimNextTurn(db, input.id, input.userId);
+        await finishTurn(db, { jobId: input.id, userId: input.userId, ordinal: 1, claimId: second.claimId,
+          outcome: { kind: 'failed' } });
+        const links = (await db.query('SELECT message_id FROM collaboration_turn_messages WHERE job_id=$1 AND ordinal=0 ORDER BY bubble_index', [input.id])).rows;
+        if (corruption === 'last-missing') await db.query('DELETE FROM brainstorm_messages WHERE id=$1', [links[1].message_id]);
+        if (corruption === 'extra') {
+          const extra = randomUUID();
+          await db.query("INSERT INTO brainstorm_messages(id,room_id,role,character_id,content) VALUES($1,$2,'assistant',$3,'Extra')", [extra, input.roomId, ids[0]]);
+          await db.query('INSERT INTO collaboration_turn_messages VALUES($1,0,2,$2)', [input.id, extra]);
+        }
+        if (corruption === 'wrong-role') await db.query("UPDATE brainstorm_messages SET role='user' WHERE id=$1", [links[0].message_id]);
+        if (corruption === 'wrong-character') await db.query('UPDATE brainstorm_messages SET character_id=$1 WHERE id=$2', [ids[1], links[0].message_id]);
+        if (corruption === 'blank') await db.query("UPDATE brainstorm_messages SET content='' WHERE id=$1", [links[0].message_id]);
+        if (corruption === 'wrong-room') {
+          const room = randomUUID();
+          await db.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [room, input.userId]);
+          await db.query('UPDATE brainstorm_messages SET room_id=$1 WHERE id=$2', [room, links[0].message_id]);
+        }
+        const updatedBefore = (await db.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [input.roomId])).rows[0].updated_at;
+        await assert.rejects(finalizeQueueContinuity(db, input.id, input.userId), /Queue context integrity check failed/);
+        assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [input.id])).rows[0].continuity_finalized_at, null);
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
+        assert.equal((await db.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [input.roomId])).rows[0].updated_at.getTime(), updatedBefore.getTime());
+        assert.equal(await findActiveQueue(db, input.roomId, input.userId), input.id);
+      } finally { await db.close(); }
+    }
+  }
+});
