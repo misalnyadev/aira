@@ -9,6 +9,7 @@ CREATE TABLE collaboration_jobs (
   expected_turn_hash text NOT NULL CHECK (expected_turn_hash ~ '^[0-9a-f]{64}$'),
   expected_source_hash text NOT NULL CHECK (expected_source_hash ~ '^[0-9a-f]{64}$'),
   history_snapshot_ids uuid[] NOT NULL CHECK (cardinality(history_snapshot_ids) <= 119),
+  history_snapshot_hash text NOT NULL CHECK (history_snapshot_hash ~ '^[0-9a-f]{64}$'),
   continuity_finalized_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );

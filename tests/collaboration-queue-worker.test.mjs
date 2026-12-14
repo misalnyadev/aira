@@ -826,3 +826,29 @@ test('prior history lost after claim pauses before calling the provider', async 
     assert.equal(calls.length, 0);
   } finally { await db.close(); }
 });
+
+test('prior attachment changed after claim pauses before provider and disallows recovery actions', async () => {
+  const priorId = randomUUID();
+  const { db, id, userId, deps, calls } = await setup({ seedHistory: async (db, roomId) => {
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content,attachment_name,attachment_text) VALUES($1,$2,'user','prior','ref.txt','original file')", [priorId, roomId]);
+  } });
+  try {
+    const original = deps.withClient;
+    let count = 0;
+    deps.withClient = async fn => {
+      if (++count === 2) await db.query("UPDATE brainstorm_messages SET attachment_text='changed file' WHERE id=$1", [priorId]);
+      return original(fn);
+    };
+    assert.deepEqual(await processQueuedTurn(id, userId, deps, { ordinal: 0, uncertaintyVersion: 0 }), { kind: 'uncertain', ordinal: 0 });
+    const status = await readQueueStatus(db, id, userId);
+    assert.equal(status.contextIntegrity, 'inconsistent');
+    assert.equal(status.turns[0].uncertaintyReason, 'context_invalid');
+    for (const choice of ['retry', 'skip']) await assert.rejects(resolveUncertainTurn(db, id, userId, 0, choice, status.turns[0].uncertaintyVersion), /Queue context integrity/);
+    assert.equal(calls.length, 0);
+    // Restore dummy fixture; there is no application repair feature.
+    await db.query("UPDATE brainstorm_messages SET attachment_text='original file' WHERE id=$1", [priorId]);
+    assert.equal((await readQueueStatus(db, id, userId)).contextIntegrity, null);
+    assert.equal(await resolveUncertainTurn(db, id, userId, 0, 'skip', status.turns[0].uncertaintyVersion), true);
+    assert.equal(calls.length, 0);
+  } finally { await db.close(); }
+});

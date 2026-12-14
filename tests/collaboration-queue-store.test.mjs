@@ -229,3 +229,21 @@ test('deleted or moved snapshotted history blocks an active queue without alteri
     } finally { await db.close(); }
   }
 });
+
+test('prior message field changes fail closed while original history is preserved', async () => {
+  for (const column of ['content', 'role', 'character_id', 'image_url', 'attachment_name', 'attachment_text']) {
+    const { db, input } = await setup();
+    try {
+      const prior = randomUUID();
+      await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content,attachment_name,attachment_text) VALUES($1,$2,'user','prior','ref.txt','file')", [prior, input.roomId]);
+      await createQueue(db, input);
+      await db.query(`UPDATE brainstorm_messages SET ${column}=$2 WHERE id=$1`, [prior, column === 'character_id' ? randomUUID() : column === 'role' ? 'assistant' : 'changed example']);
+      const status = await readQueueStatus(db, input.id, input.userId);
+      assert.equal(status.contextIntegrity, 'inconsistent');
+      assert.equal(Object.hasOwn(status, 'history_snapshot_hash'), false);
+      await assert.rejects(claimNextTurn(db, input.id, input.userId), /Queue context integrity/);
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM collaboration_turns WHERE job_id=$1 AND status='running'", [input.id])).rows[0].n, 0);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE id=$1', [prior])).rows[0].n, 1);
+    } finally { await db.close(); }
+  }
+});
