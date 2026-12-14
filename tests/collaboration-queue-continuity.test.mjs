@@ -255,3 +255,21 @@ test('missing snapshotted prior history blocks continuity even if replies remain
     assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
   } finally { await db.close(); }
 });
+
+test('changed prior context blocks continuity without rewriting history', async () => {
+  const { db, input } = await setup();
+  try {
+    await db.query('DELETE FROM collaboration_jobs WHERE id=$1', [input.id]);
+    const prior = randomUUID();
+    await db.query("INSERT INTO brainstorm_messages(id,room_id,role,content) VALUES($1,$2,'user','earlier')", [prior, input.roomId]);
+    const next = { ...input, id: randomUUID() };
+    await createQueue(db, next);
+    await complete(db, next);
+    await db.query("UPDATE brainstorm_messages SET content='earlier edited' WHERE id=$1", [prior]);
+    assert.equal((await readQueueStatus(db, next.id, next.userId)).contextIntegrity, 'inconsistent');
+    await assert.rejects(finalizeQueueContinuity(db, next.id, next.userId), error => error instanceof QueueContextIntegrityError);
+    assert.equal((await db.query('SELECT continuity_finalized_at FROM collaboration_jobs WHERE id=$1', [next.id])).rows[0].continuity_finalized_at, null);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM character_continuity_memories')).rows[0].n, 0);
+    assert.equal((await db.query('SELECT content FROM brainstorm_messages WHERE id=$1', [prior])).rows[0].content, 'earlier edited');
+  } finally { await db.close(); }
+});

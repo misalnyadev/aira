@@ -59,6 +59,20 @@ function sourceHash(source: Pick<QueueSource, "id" | "room_id" | "content" | "im
     source.image_url, source.attachment_name, source.attachment_text])).digest("hex");
 }
 
+type QueueHistoryRow = { id: string; room_id: string; role: string; character_id: string | null;
+  content: string | null; image_url: string | null; attachment_name: string | null; attachment_text: string | null };
+// Digest only the fields used to construct prior prompt context. Not a secret,
+// signature, or a snapshot of character names, media bytes, or timestamps.
+function historyHash(rows: QueueHistoryRow[]) {
+  const hash = createHash("sha256").update("queue-history-v1\n");
+  for (const row of rows) {
+    const data = JSON.stringify([row.id, row.room_id, row.role, row.character_id, row.content,
+      row.image_url, row.attachment_name, row.attachment_text]);
+    hash.update(`${Buffer.byteLength(data, "utf8")}:`).update(data);
+  }
+  return hash.digest("hex");
+}
+
 async function existingQueue(client: QueueClient, input: Input, fingerprint: string) {
   const result = await client.query("SELECT id, room_id, user_message_id, payload_hash FROM collaboration_jobs WHERE id=$1", [input.id]);
   if (!result.rows.length) return null;
@@ -111,17 +125,18 @@ export async function createQueue(client: QueueClient, input: Input) {
     }
     // Fix membership and ordering before inserting the new user message. Prior
     // timestamps can be slightly in the future (legacy multi-bubble writes).
-    // This stores IDs only, not extra copies of private message contents.
-    const history = selectedIds.length ? await client.query(`SELECT id FROM brainstorm_messages WHERE room_id=$1
+    // This stores IDs and a digest, not extra copies of private message contents.
+    const history = selectedIds.length ? await client.query(`SELECT id,room_id,role,character_id,content,image_url,attachment_name,attachment_text FROM brainstorm_messages WHERE room_id=$1
       ORDER BY created_at DESC,id DESC LIMIT 119`, [input.roomId]) : { rows: [] };
-    const historyIds = history.rows.map((row) => row.id as string).reverse();
+    const historyRows = (history.rows as QueueHistoryRow[]).reverse();
+    const historyIds = historyRows.map((row) => row.id);
     const messageId = randomUUID();
     await client.query(`INSERT INTO brainstorm_messages (id, room_id, role, content, image_url, attachment_name, attachment_text)
       VALUES ($1,$2,'user',$3,$4,$5,$6)`, [messageId, input.roomId, input.content, input.imageUrl, input.attachmentName, input.attachmentText]);
-    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status,expected_turn_count,expected_turn_hash,expected_source_hash,history_snapshot_ids) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", [input.id, input.roomId, messageId, fingerprint, selectedIds.length ? "active" : "completed", selectedIds.length, turnSequenceHash(selectedIds), sourceHash({
+    await client.query("INSERT INTO collaboration_jobs(id,room_id,user_message_id,payload_hash,status,expected_turn_count,expected_turn_hash,expected_source_hash,history_snapshot_ids,history_snapshot_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", [input.id, input.roomId, messageId, fingerprint, selectedIds.length ? "active" : "completed", selectedIds.length, turnSequenceHash(selectedIds), sourceHash({
         id: messageId, room_id: input.roomId, content: input.content, image_url: input.imageUrl,
         attachment_name: input.attachmentName, attachment_text: input.attachmentText,
-      }), historyIds]);
+      }), historyIds, historyHash(historyRows)]);
     for (const member of members.rows) {
       await client.query("INSERT INTO collaboration_job_participants(job_id,character_id) VALUES($1,$2)", [input.id, member.character_id]);
     }
@@ -133,10 +148,10 @@ export async function createQueue(client: QueueClient, input: Input) {
 }
 
 async function lockJob(client: QueueClient, jobId: string, userId: string) {
-  const job = await client.query(`SELECT j.id, j.room_id, j.user_message_id, j.status, j.continuity_finalized_at, j.expected_turn_count, j.expected_turn_hash, j.expected_source_hash, j.history_snapshot_ids FROM collaboration_jobs j
+  const job = await client.query(`SELECT j.id, j.room_id, j.user_message_id, j.status, j.continuity_finalized_at, j.expected_turn_count, j.expected_turn_hash, j.expected_source_hash, j.history_snapshot_ids, j.history_snapshot_hash FROM collaboration_jobs j
     JOIN brainstorm_rooms r ON r.id=j.room_id WHERE j.id=$1 AND r.user_id=$2 FOR UPDATE OF j`, [jobId, userId]);
   if (!job.rows.length) throw new Error("Queue not found");
-  return job.rows[0] as { id: string; room_id: string; user_message_id: string; status: string; continuity_finalized_at: Date | null; expected_turn_count: number; expected_turn_hash: string; expected_source_hash: string; history_snapshot_ids: string[] };
+  return job.rows[0] as { id: string; room_id: string; user_message_id: string; status: string; continuity_finalized_at: Date | null; expected_turn_count: number; expected_turn_hash: string; expected_source_hash: string; history_snapshot_ids: string[]; history_snapshot_hash: string };
 }
 
 // A bounded snapshot of ordered IDs detects accidental substitutions, not a
@@ -160,16 +175,20 @@ async function requireQueueSource(client: QueueClient, job: { room_id: string; u
   return source;
 }
 
-// Retain the creation-time list, but read live contents (not a content
-// snapshot). Missing or moved messages must not silently disappear.
-async function readQueueHistory(client: QueueClient, job: { room_id: string; history_snapshot_ids: string[] }) {
+// Read current rows in creation-time order and compare the fields used by the
+// prompt. The digest is not a signature; uncooperative writers can race later.
+async function readQueueHistory(client: QueueClient, job: { room_id: string; history_snapshot_ids: string[]; history_snapshot_hash: string }) {
   const ids = job.history_snapshot_ids;
   if (!Array.isArray(ids) || ids.length > 119 || ids.some((id) => typeof id !== "string" || !id) || new Set(ids).size !== ids.length) throw new QueueContextIntegrityError();
-  if (!ids.length) return [];
+  if (!ids.length) {
+    if (historyHash([]) !== job.history_snapshot_hash) throw new QueueContextIntegrityError();
+    return [];
+  }
   const result = await client.query(`SELECT m.id,m.room_id,m.role,m.character_id,m.content,m.image_url,m.attachment_name,m.attachment_text,m.created_at
     FROM unnest($2::uuid[]) WITH ORDINALITY AS h(id,ord)
     LEFT JOIN brainstorm_messages m ON m.id=h.id AND m.room_id=$1 ORDER BY h.ord`, [job.room_id, ids]);
-  if (result.rows.length !== ids.length || result.rows.some((row, index) => row.id !== ids[index])) throw new QueueContextIntegrityError();
+  if (result.rows.length !== ids.length || result.rows.some((row, index) => row.id !== ids[index]) ||
+      historyHash(result.rows as QueueHistoryRow[]) !== job.history_snapshot_hash) throw new QueueContextIntegrityError();
   return result.rows;
 }
 
@@ -382,8 +401,8 @@ async function readValidatedReplies(client: QueueClient, jobId: string, roomId: 
 /**
  * Load a claimed turn's source and ordered context. This is a preparation
  * primitive, not an API: callers still validate the room, member and media.
- * Prior room history IDs are captured at creation, so messages arriving later
- * cannot silently enter a resumed turn's prompt. Contents remain live.
+ * Prior room history IDs and a digest are captured at creation, so messages
+ * arriving later cannot silently enter a resumed turn's prompt.
  */
 export async function readClaimContext(client: QueueClient, input: {
   jobId: string; userId: string; ordinal: number; claimId: string;
@@ -416,7 +435,7 @@ export async function readQueueStatus(client: QueueClient, jobId: string, userId
       FROM collaboration_turns WHERE job_id=$1 ORDER BY ordinal`, [jobId]);
     // Advisory snapshot for the owner, not an authorization or repair. The
     // finalizer independently validates again in its own transaction.
-    // Active jobs only report a negative verdict for a changed source, missing history, or changed turn sequence;
+    // Active jobs only report a negative verdict for a changed source, history, or turn sequence;
     // null does not assert that prior replies or future writes are valid.
     let contextIntegrity: "consistent" | "inconsistent" | null = null;
     if (job.status === "active") {

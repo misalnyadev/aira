@@ -451,6 +451,14 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     const historyStatus = await http('GET', null, auth, `${historyBase}?jobId=${historyJob}`);
     assert.equal(historyStatus.json.queue.contextIntegrity, null);
     assert.equal('history_snapshot_ids' in historyStatus.json.queue, false);
+    assert.equal('history_snapshot_hash' in historyStatus.json.queue, false);
+    const beforeHistoryEdit = providerCalls;
+    await db.query("UPDATE brainstorm_messages SET content='edited prior' WHERE id=$1", [futurePrior]);
+    assert.equal((await http('GET', null, auth, `${historyBase}?jobId=${historyJob}`)).json.queue.contextIntegrity, 'inconsistent');
+    assert.equal((await http('POST', { action: 'step', jobId: historyJob, ordinal: 0, uncertaintyVersion: 0 }, auth, historyBase)).status, 409);
+    assert.equal(providerCalls, beforeHistoryEdit);
+    await db.query("UPDATE brainstorm_messages SET content='future prior' WHERE id=$1", [futurePrior]);
+    assert.equal((await http('GET', null, auth, `${historyBase}?jobId=${historyJob}`)).json.queue.contextIntegrity, null);
     await db.query('DELETE FROM brainstorm_messages WHERE id=$1', [futurePrior]);
     assert.equal((await http('GET', null, auth, `${historyBase}?jobId=${historyJob}`)).json.queue.contextIntegrity, 'inconsistent');
     assert.equal((await http('POST', { action: 'step', jobId: historyJob, ordinal: 0, uncertaintyVersion: 0 }, auth, historyBase)).status, 409);
