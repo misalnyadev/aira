@@ -60,7 +60,7 @@ function legacyReplyHash(rows: LegacyReplyFingerprint[]) {
 }
 
 /** Snapshot validation only; non-participating writers may still race this read. */
-async function readValidatedLegacyReplies(client: PoolClient, roomId: string, userId: string, expectedHash: string) {
+export async function readValidatedLegacyReplies(client: PoolClient, roomId: string, userId: string, expectedHash: string) {
   // One snapshot includes malformed rows rather than silently dropping them.
   const bubbleRows = await client.query(`SELECT b.turn_order,b.bubble_index,b.character_id AS expected_character_id,
         m.id,m.room_id,m.role,m.character_id,m.content,m.emotion,c.name AS character_name,p.character_id AS participant_id

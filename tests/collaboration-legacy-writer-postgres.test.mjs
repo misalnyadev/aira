@@ -270,6 +270,46 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal(checkedCalls, 1);
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [checkedRoom])).rows[0].n, 0);
 
+    // Corrupt the first saved reply before the second participant starts, or
+    // between two provider attempts. A bad snapshot never authorizes another call.
+    for (const corruption of ['content', 'deleted', 'between-attempts']) {
+      const corruptRoom = randomUUID();
+      await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [corruptRoom, userId]);
+      for (const id of speakers.slice(0, 2)) await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [corruptRoom, id]);
+      let calls = 0, damaged = false;
+      const damage = async () => {
+        const row = (await queued.query('SELECT message_id FROM collaboration_legacy_bubbles WHERE room_id=$1 ORDER BY turn_order,bubble_index LIMIT 1', [corruptRoom])).rows[0];
+        assert.ok(row);
+        if (corruption === 'deleted') await queued.query('DELETE FROM collaboration_legacy_bubbles WHERE message_id=$1', [row.message_id]);
+        else await queued.query("UPDATE brainstorm_messages SET content='corrupted but nonempty' WHERE id=$1", [row.message_id]);
+        damaged = true;
+      };
+      await assert.rejects(runFencedLegacyLocal({ ...runnerInput, roomId: corruptRoom }, {
+        withClient: async fn => {
+          const result = await fn(legacy);
+          if (!damaged && corruption !== 'between-attempts' && result?.kind === 'written' && Array.isArray(result.value)) await damage();
+          return result;
+        },
+        generate: async (_id, _prior, context) => {
+          await checkProviderPreflight(context.beforeProviderRequest);
+          calls++;
+          if (corruption === 'between-attempts' && calls === 2) {
+            await damage();
+            await checkProviderPreflight(context.beforeProviderRequest);
+            calls++;
+          }
+          return { kind: 'success', bubbles: [{ content: 'original reply', emotion: null, createdAt: new Date() }] };
+        },
+      }), /Invalid legacy reply integrity/);
+      assert.equal(damaged, true);
+      assert.equal(calls, corruption === 'between-attempts' ? 2 : 1);
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [corruptRoom])).rows[0].n, 1);
+      assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [corruptRoom])).rows[0].n, 0);
+      const held = await readLegacyWriter(queued, corruptRoom, userId);
+      assert.ok(held?.gateId);
+      assert.equal(await revokeLegacyWriter(queued, corruptRoom, userId, held.gateId, true), true);
+    }
+
     // A thrown provider error is ambiguous: no automatic retry or gate release.
     const errorRoom = randomUUID();
     await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [errorRoom, userId]);
