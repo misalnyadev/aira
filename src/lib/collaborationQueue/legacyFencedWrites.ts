@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { selectMentionedTalents } from "@/lib/talentMentions";
 import { eq } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
@@ -53,16 +54,47 @@ async function saveSource(client: PoolClient, db: NodePgDatabase, roomId: string
 
 }
 
+type LegacyReplyFingerprint = { turn_order: number; bubble_index: number; expected_character_id: string; id: string; content: string; emotion: string | null };
+function legacyReplyHash(rows: LegacyReplyFingerprint[]) {
+  return createHash("sha256").update(JSON.stringify(rows.map(row => [row.turn_order, row.bubble_index, row.expected_character_id, row.id, row.content, row.emotion]))).digest("hex");
+}
+
+/** Snapshot validation only; non-participating writers may still race this read. */
+async function readValidatedLegacyReplies(client: PoolClient, roomId: string, userId: string, expectedHash: string) {
+  // One snapshot includes malformed rows rather than silently dropping them.
+  const bubbleRows = await client.query(`SELECT b.turn_order,b.bubble_index,b.character_id AS expected_character_id,
+        m.id,m.room_id,m.role,m.character_id,m.content,m.emotion,c.name AS character_name,p.character_id AS participant_id
+      FROM collaboration_legacy_bubbles b LEFT JOIN brainstorm_messages m ON m.id=b.message_id
+      LEFT JOIN collaboration_legacy_participants p ON p.room_id=b.room_id AND p.character_id=b.character_id
+      LEFT JOIN characters c ON c.id=b.character_id AND c.user_id=$2
+      WHERE b.room_id=$1 ORDER BY b.turn_order,b.bubble_index`, [roomId, userId]);
+  let turn = -1, index = 0, speaker: string | null = null;
+  const speakers = new Set<string>();
+  for (const row of bubbleRows.rows) {
+    if (row.turn_order !== turn) {
+      if (row.turn_order !== turn + 1 || speakers.has(row.expected_character_id)) throw new Error("Invalid legacy reply integrity");
+      turn = row.turn_order; index = 0; speaker = row.expected_character_id;
+      speakers.add(row.expected_character_id);
+    }
+    if (row.bubble_index !== index++ || row.expected_character_id !== speaker || !row.participant_id ||
+        !row.id || row.room_id !== roomId || row.role !== "assistant" || row.character_id !== speaker ||
+        typeof row.content !== "string" || !row.content.trim()) throw new Error("Invalid legacy reply integrity");
+  }
+  if (legacyReplyHash(bubbleRows.rows) !== expectedHash) throw new Error("Invalid legacy reply integrity");
+  return bubbleRows.rows;
+}
+
 /** Save a complete talent turn atomically; publish only after this returns written. */
 export async function saveFencedLegacyReply(client: PoolClient, roomId: string, userId: string, token: string, characterId: string, bubbles: readonly Reply[]) {
   if (!bubbles.length || bubbles.some((bubble) => !bubble.content.trim())) throw new Error("Invalid bubbles");
   return fence(client, roomId, userId, token, async (db) => {
-    const gate = await client.query("SELECT continuity_finalized_at FROM collaboration_legacy_writers WHERE room_id=$1", [roomId]);
+    const gate = await client.query("SELECT continuity_finalized_at,reply_hash FROM collaboration_legacy_writers WHERE room_id=$1", [roomId]);
     if (gate.rows[0]?.continuity_finalized_at) throw new Error("Legacy turn already finalized");
     const member = await client.query(`SELECT 1 FROM brainstorm_room_members m JOIN characters c ON c.id=m.character_id
       JOIN collaboration_legacy_participants p ON p.room_id=m.room_id AND p.character_id=c.id
       WHERE m.room_id=$1 AND c.id=$2 AND c.user_id=$3 FOR SHARE OF m,c`, [roomId, characterId, userId]);
     if (!member.rows.length) throw new Error("Invalid room member");
+    const prior = await readValidatedLegacyReplies(client, roomId, userId, gate.rows[0].reply_hash);
     const existing = await client.query("SELECT 1 FROM collaboration_legacy_bubbles WHERE room_id=$1 AND character_id=$2", [roomId, characterId]);
     if (existing.rows.length) throw new Error("Legacy turn already saved");
     const order = await client.query("SELECT COALESCE(MAX(turn_order),-1)+1 AS next FROM collaboration_legacy_bubbles WHERE room_id=$1", [roomId]);
@@ -72,6 +104,9 @@ export async function saveFencedLegacyReply(client: PoolClient, roomId: string, 
     for (const [index, message] of saved.entries()) {
       await client.query("INSERT INTO collaboration_legacy_bubbles(room_id,character_id,turn_order,bubble_index,message_id) VALUES($1,$2,$3,$4,$5)", [roomId, characterId, order.rows[0].next, index, message.id]);
     }
+    const fingerprints = [...prior, ...saved.map((message, index) => ({ turn_order: order.rows[0].next, bubble_index: index,
+      expected_character_id: characterId, id: message.id, content: message.content!, emotion: message.emotion }))];
+    await client.query("UPDATE collaboration_legacy_writers SET reply_hash=$2 WHERE room_id=$1", [roomId, legacyReplyHash(fingerprints)]);
     return saved;
   });
 }
@@ -92,7 +127,7 @@ export function finalizeAndReleaseFencedLegacy(client: PoolClient, roomId: strin
 async function finalizeLegacy(client: PoolClient, roomId: string, userId: string, token: string, input: Parameters<typeof recordRoomTurnContinuityMemories>[0], release: boolean) {
   if (input.roomId !== roomId || input.userId !== userId) throw new Error("Invalid continuity scope");
   return fence(client, roomId, userId, token, async (db) => {
-    const source = await client.query(`SELECT m.content,m.image_url,m.attachment_name,m.attachment_text,m.created_at,r.mode,r.scene_canonical,r.title,g.gate_id,g.continuity_finalized_at FROM brainstorm_messages m JOIN brainstorm_rooms r ON r.id=m.room_id
+    const source = await client.query(`SELECT m.content,m.image_url,m.attachment_name,m.attachment_text,m.created_at,r.mode,r.scene_canonical,r.title,g.gate_id,g.continuity_finalized_at,g.reply_hash FROM brainstorm_messages m JOIN brainstorm_rooms r ON r.id=m.room_id
       JOIN collaboration_legacy_writers g ON g.room_id=r.id AND g.source_message_id=m.id
       WHERE m.id=$1 AND m.room_id=$2 AND m.role='user' AND r.user_id=$3 AND r.mode=$4`,
       [input.sourceMessageId, roomId, userId, input.sourceMode]);
@@ -110,32 +145,13 @@ async function finalizeLegacy(client: PoolClient, roomId: string, userId: string
       JOIN characters c ON c.id=p.character_id WHERE p.room_id=$1 AND c.user_id=$2 ORDER BY c.id FOR SHARE OF c`, [roomId, userId]);
     const participants = current.rows.map((row) => ({ characterId: row.id as string, memoryEnabled: row.memory_enabled === true }));
     const sourceRow = source.rows[0];
-    // Do not silently omit malformed linked messages from continuity. This
-    // snapshot cannot detect a whole deleted turn or a missing trailing bubble.
-    const bubbleRows = await client.query(`SELECT b.turn_order,b.bubble_index,b.character_id AS expected_character_id,
-        m.id,m.room_id,m.role,m.character_id,m.content,c.name AS character_name,p.character_id AS participant_id
-      FROM collaboration_legacy_bubbles b LEFT JOIN brainstorm_messages m ON m.id=b.message_id
-      LEFT JOIN collaboration_legacy_participants p ON p.room_id=b.room_id AND p.character_id=b.character_id
-      LEFT JOIN characters c ON c.id=b.character_id AND c.user_id=$2
-      WHERE b.room_id=$1 ORDER BY b.turn_order,b.bubble_index`, [roomId, userId]);
-    let turn = -1, index = 0, speaker: string | null = null;
-    const speakers = new Set<string>();
-    for (const row of bubbleRows.rows) {
-      if (row.turn_order !== turn) {
-        if (row.turn_order !== turn + 1 || speakers.has(row.expected_character_id)) throw new Error("Invalid legacy reply integrity");
-        turn = row.turn_order; index = 0; speaker = row.expected_character_id;
-        speakers.add(row.expected_character_id);
-      }
-      if (row.bubble_index !== index++ || row.expected_character_id !== speaker || !row.participant_id ||
-          !row.id || row.room_id !== roomId || row.role !== "assistant" || row.character_id !== speaker ||
-          typeof row.content !== "string" || !row.content.trim()) throw new Error("Invalid legacy reply integrity");
-    }
+    const bubbleRows = await readValidatedLegacyReplies(client, roomId, userId, sourceRow.reply_hash);
     const count = await recordRoomTurnContinuityMemories({
       userId, roomId, sourceMessageId: input.sourceMessageId, sourceMode: sourceRow.mode,
       sceneCanonical: sourceRow.scene_canonical, roomTitle: sourceRow.title,
       userText: queuedUserPrompt({ content: sourceRow.content, imageUrl: sourceRow.image_url, attachmentName: sourceRow.attachment_name, attachmentText: sourceRow.attachment_text }),
       hasImage: Boolean(sourceRow.image_url), occurredAt: sourceRow.created_at, participants,
-      replies: bubbleRows.rows.map((row) => ({ characterId: row.character_id, characterName: row.character_name, content: row.content })),
+      replies: bubbleRows.map((row) => ({ characterId: row.character_id, characterName: row.character_name, content: row.content })),
     }, db);
     await db.update(brainstormRooms).set({ updatedAt: new Date() }).where(eq(brainstormRooms.id, roomId));
     await client.query("UPDATE collaboration_legacy_writers SET continuity_finalized_at=clock_timestamp() WHERE room_id=$1", [roomId]);
