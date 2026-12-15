@@ -339,6 +339,75 @@ test('prototype gate serializes legacy writers with queued creation across conne
 
     // Actual message/continuity persistence functions use one dedicated connection.
     const { saveFencedLegacyUser, saveFencedLegacyReply, finalizeFencedLegacy, finalizeAndReleaseFencedLegacy } = await import('../src/lib/collaborationQueue/legacyFencedWrites.ts');
+    // The membership and ownership check must remain true until the reply
+    // transaction commits, even when a writer outside the gate races it.
+    await admin.query(`CREATE FUNCTION wait_legacy_reply() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW.role='assistant' THEN PERFORM pg_advisory_xact_lock(81235, 56789); END IF; RETURN NEW; END $$`);
+    await admin.query('CREATE TRIGGER wait_legacy_reply BEFORE INSERT ON brainstorm_messages FOR EACH ROW EXECUTE FUNCTION wait_legacy_reply()');
+    const legacySavePid = (await legacy.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    const editPid = (await queued.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    const waitOnLock = async pid => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if ((await admin.query('SELECT cardinality(pg_blocking_pids($1)) AS n', [pid])).rows[0].n > 0) return true;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      return false;
+    };
+    for (const change of ['membership', 'owner']) {
+      const room = randomUUID(), character = randomUUID(), newOwner = randomUUID();
+      await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [room, userId]);
+      await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'racer',false)", [character, userId]);
+      await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [room, character]);
+      const raceGate = await acquireLegacyWriter(legacy, room, userId);
+      await saveFencedLegacyUser(legacy, room, userId, raceGate.token, { content: 'race source', imageUrl: null, attachmentName: null, attachmentText: null });
+      await admin.query('SELECT pg_advisory_lock(81235, 56789)');
+      let save, edit;
+      try {
+        save = saveFencedLegacyReply(legacy, room, userId, raceGate.token, character, [{ content: 'race reply', emotion: null, createdAt: new Date() }]);
+        assert.equal(await waitOnLock(legacySavePid), true, `${change}: save reached insert`);
+        edit = change === 'membership'
+          ? queued.query('DELETE FROM brainstorm_room_members WHERE room_id=$1 AND character_id=$2', [room, character])
+          : queued.query('UPDATE characters SET user_id=$2 WHERE id=$1', [character, newOwner]);
+        assert.equal(await waitOnLock(editPid), true, `${change}: edit must wait for save`);
+      } finally {
+        await admin.query('SELECT pg_advisory_unlock(81235, 56789)');
+        await Promise.allSettled([...(save ? [save] : []), ...(edit ? [edit] : [])]);
+      }
+      assert.equal((await save).kind, 'written');
+      await edit;
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [room])).rows[0].n, 1);
+      await assert.rejects(saveFencedLegacyReply(legacy, room, userId, raceGate.token, character, [{ content: 'after edit', emotion: null, createdAt: new Date() }]), /Invalid room member/);
+      assert.equal(await revokeLegacyWriter(queued, room, userId, raceGate.gateId, true), true);
+
+      // Opposite ordering: an uncommitted edit wins first. Once committed,
+      // the save must re-evaluate membership/ownership and write no bubble.
+      const reverseRoom = randomUUID(), reverseCharacter = randomUUID();
+      await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [reverseRoom, userId]);
+      await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'reverse',false)", [reverseCharacter, userId]);
+      await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [reverseRoom, reverseCharacter]);
+      const reverseGate = await acquireLegacyWriter(legacy, reverseRoom, userId);
+      await saveFencedLegacyUser(legacy, reverseRoom, userId, reverseGate.token, { content: 'reverse source', imageUrl: null, attachmentName: null, attachmentText: null });
+      let reverseSave;
+      try {
+        await queued.query('BEGIN');
+        if (change === 'membership') await queued.query('DELETE FROM brainstorm_room_members WHERE room_id=$1 AND character_id=$2', [reverseRoom, reverseCharacter]);
+        else await queued.query('UPDATE characters SET user_id=$2 WHERE id=$1', [reverseCharacter, newOwner]);
+        reverseSave = saveFencedLegacyReply(legacy, reverseRoom, userId, reverseGate.token, reverseCharacter, [{ content: 'must not save', emotion: null, createdAt: new Date() }]);
+        // Attach immediately so an unexpected early rejection is not unhandled.
+        const settled = reverseSave.then(value => ({ value }), error => ({ error }));
+        assert.equal(await waitOnLock(legacySavePid), true, `${change}: save must wait for edit`);
+        await queued.query('COMMIT');
+        assert.match((await settled).error?.message ?? '', /Invalid room member/);
+      } finally {
+        await queued.query('ROLLBACK');
+        if (reverseSave) await Promise.allSettled([reverseSave]);
+      }
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [reverseRoom])).rows[0].n, 0);
+      assert.equal(await revokeLegacyWriter(queued, reverseRoom, userId, reverseGate.gateId, true), true);
+    }
+    await admin.query('DROP TRIGGER wait_legacy_reply ON brainstorm_messages');
+    await admin.query('DROP FUNCTION wait_legacy_reply()');
+
     const writeRoom = randomUUID(), speaker = randomUUID(), foreignCharacter = randomUUID(), addedCharacter = randomUUID(), stranger = randomUUID();
     await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode,title) VALUES($1,$2,'scene','write test')", [writeRoom, userId]);
     await admin.query("INSERT INTO characters(id,user_id,name,memory_enabled) VALUES($1,$2,'speaker',true),($3,$2,'disabled',false),($4,$5,'foreign',true),($6,$2,'added',true)", [speaker, userId, disabledChar, foreignCharacter, stranger, addedCharacter]);
