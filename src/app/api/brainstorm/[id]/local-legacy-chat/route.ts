@@ -53,7 +53,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         const { profile, autoFallback } = await loadUserChatSettings(user.id);
         const turn = await generateCollaborationTurn({ userId: user.id, roomId, character, members, mode,
           sceneCanonical: room.sceneCanonical, index: context.index, total: context.total,
-          promptText: context.promptText, image, history: [...context.history], profile, autoFallback, setStage: () => {} },
+          // The local fenced experiment must not rotate keys/providers after
+          // an ambiguous paid result; leave its gate for explicit inspection.
+          promptText: context.promptText, image, history: [...context.history], profile, autoFallback, stopOnAmbiguousError: true, setStage: () => {} },
         { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext, generateBubbles });
         if (turn.kind !== "success") return { kind: "failed" as const };
         return { kind: "success" as const, bubbles: turn.bubbles.map((bubble, index) => ({ ...bubble, createdAt: new Date(Date.now() + context.index * 100 + index + 1) })) };

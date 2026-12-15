@@ -1397,6 +1397,36 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { content: 'catatan tanpa mention' }, auth, legacyChatUrl)).json.result.kind, 'completed');
     assert.equal(providerCalls, beforeNoMentionLegacy);
 
+    // The local legacy gate remains held for ambiguous outcomes, including
+    // cases where the shared generator would otherwise try a backup key.
+    await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
+    for (const failure of [503, 409, 'disconnect', 'empty-json']) {
+      const beforeAmbiguousLegacy = providerCalls;
+      failProviderStatus = failure; failProviderCall = beforeAmbiguousLegacy + 1;
+      const response = await http('POST', { content: '@all ambigu dummy' }, auth, legacyChatUrl);
+      assert.equal(response.status, 500, String(failure));
+      assert.equal(providerCalls, beforeAmbiguousLegacy + 1, String(failure));
+      const gate = (await http('GET', null, auth, legacyGateUrl)).json.gate;
+      assert.ok(gate?.gateId);
+      assert.equal('token' in gate, false);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_legacy_bubbles WHERE room_id=$1', [otherRoomId])).rows[0].n, 0);
+      assert.equal((await http('POST', { action: 'create', jobId: randomUUID(), content: '@all tidak boleh' }, auth, fiveBase)).status, 409);
+      const keys = (await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0];
+      assert.equal(keys.api_key, 'dummy-primary');
+      assert.deepEqual(JSON.parse(keys.backup_keys), ['dummy-backup']);
+      assert.equal((await http('POST', { gateId: gate.gateId, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
+      failProviderCall = null;
+    }
+    // Definite quota rejection can still use the established backup policy.
+    const beforeLegacyQuota = providerCalls;
+    failProviderStatus = 429; failProviderCall = beforeLegacyQuota + 1;
+    const legacyQuota = await http('POST', { content: '@Sherly kuota dummy' }, auth, legacyChatUrl);
+    assert.equal(legacyQuota.status, 200);
+    assert.equal(legacyQuota.json.result.kind, 'completed');
+    assert.equal(providerCalls, beforeLegacyQuota + 2);
+    failProviderCall = null; failProviderStatus = 400;
+    await db.query("UPDATE api_providers SET api_key='',backup_keys='[]' WHERE id=$1", [providerId]);
+
     // The provider may still run after explicit revocation; its late result is
     // fenced and no further talent is called. Queue cannot start while gated.
     holdNext = true;
