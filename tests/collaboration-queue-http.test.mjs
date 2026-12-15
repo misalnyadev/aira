@@ -1452,6 +1452,27 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('GET', null, auth, `${legacyGateUrl}?gateId=${activeLegacy.gateId}`)).json.resolution, 'revoked');
     const lateReply = await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND content=$2', [otherRoomId, `Jawaban contoh nomor ${beforeLateLegacy + 1}.`]);
     assert.equal(lateReply.rows[0].n, 0);
+    // An ambiguous error arriving after revocation is stale, not an active-gate
+    // provider error. It must not trigger backup or the next participant.
+    const beforeLateError = providerCalls;
+    const beforeLateErrorBubbles = (await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [otherRoomId])).rows[0].n;
+    failProviderCall = beforeLateError + 1; failProviderStatus = 503; holdNext = true;
+    const lateErrorStarted = new Promise(resolve => { markCalled = resolve; });
+    const lateErrorPending = http('POST', { content: '@all kesalahan terlambat' }, auth, legacyChatUrl);
+    try { await Promise.race([lateErrorStarted, new Promise((_, reject) => { legacyTimer = setTimeout(() => reject(new Error('legacy failed provider not reached')), 20000); })]); }
+    finally { clearTimeout(legacyTimer); }
+    const lateErrorGate = (await http('GET', null, auth, legacyGateUrl)).json.gate;
+    assert.ok(lateErrorGate?.gateId);
+    assert.equal((await http('POST', { gateId: lateErrorGate.gateId, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
+    heldResponse(); heldResponse = null;
+    const lateErrorResult = await lateErrorPending;
+    assert.equal(lateErrorResult.status, 409);
+    assert.match(lateErrorResult.json.error, /Gate berubah/);
+    assert.equal(providerCalls, beforeLateError + 1);
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [otherRoomId])).rows[0].n, beforeLateErrorBubbles);
+    assert.equal((await http('GET', null, auth, `${legacyGateUrl}?gateId=${lateErrorGate.gateId}`)).json.resolution, 'revoked');
+    failProviderCall = null; failProviderStatus = 400;
+
     // A definite 429 could use another key, but not after the gate was revoked.
     await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
     const beforeRevokedQuota = providerCalls;
@@ -1493,6 +1514,7 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     await db.query("UPDATE api_providers SET model='old-mock-model' WHERE id=$1", [providerId]);
     await db.query("UPDATE characters SET model='old-mock-model' WHERE id=$1", [ids[0]]);
     const beforeLegacyHeal = providerCalls, beforeLegacyModels = modelListCalls;
+    const beforeLegacyHealBubbles = (await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [otherRoomId])).rows[0].n;
     failProviderCall = beforeLegacyHeal + 1; failProviderStatus = 404; holdModelList = true;
     const legacyListStarted = new Promise(resolve => { modelListStarted = resolve; });
     const healPending = http('POST', { content: '@Sherly model terlambat' }, auth, legacyChatUrl);
@@ -1502,7 +1524,10 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.ok(healGate?.gateId);
     assert.equal((await http('POST', { gateId: healGate.gateId, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
     releaseModelList(); releaseModelList = undefined;
-    assert.equal((await healPending).status, 500);
+    const healResult = await healPending;
+    assert.equal(healResult.status, 409);
+    assert.match(healResult.json.error, /Gate berubah/);
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [otherRoomId])).rows[0].n, beforeLegacyHealBubbles);
     assert.equal(providerCalls, beforeLegacyHeal + 1);
     assert.equal(modelListCalls, beforeLegacyModels + 1);
     providerState = (await db.query('SELECT api_key,backup_keys,model FROM api_providers WHERE id=$1', [providerId])).rows[0];
