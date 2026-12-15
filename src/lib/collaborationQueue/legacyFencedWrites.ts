@@ -110,11 +110,26 @@ async function finalizeLegacy(client: PoolClient, roomId: string, userId: string
       JOIN characters c ON c.id=p.character_id WHERE p.room_id=$1 AND c.user_id=$2 ORDER BY c.id FOR SHARE OF c`, [roomId, userId]);
     const participants = current.rows.map((row) => ({ characterId: row.id as string, memoryEnabled: row.memory_enabled === true }));
     const sourceRow = source.rows[0];
-    const bubbleRows = await client.query(`SELECT m.character_id,c.name AS character_name,m.content
-      FROM collaboration_legacy_bubbles b JOIN brainstorm_messages m ON m.id=b.message_id
+    // Do not silently omit malformed linked messages from continuity. This
+    // snapshot cannot detect a whole deleted turn or a missing trailing bubble.
+    const bubbleRows = await client.query(`SELECT b.turn_order,b.bubble_index,b.character_id AS expected_character_id,
+        m.id,m.room_id,m.role,m.character_id,m.content,c.name AS character_name,p.character_id AS participant_id
+      FROM collaboration_legacy_bubbles b LEFT JOIN brainstorm_messages m ON m.id=b.message_id
+      LEFT JOIN collaboration_legacy_participants p ON p.room_id=b.room_id AND p.character_id=b.character_id
       LEFT JOIN characters c ON c.id=b.character_id AND c.user_id=$2
-      WHERE b.room_id=$1 AND m.room_id=b.room_id AND m.role='assistant' AND m.character_id=b.character_id
-      ORDER BY b.turn_order,b.bubble_index`, [roomId, userId]);
+      WHERE b.room_id=$1 ORDER BY b.turn_order,b.bubble_index`, [roomId, userId]);
+    let turn = -1, index = 0, speaker: string | null = null;
+    const speakers = new Set<string>();
+    for (const row of bubbleRows.rows) {
+      if (row.turn_order !== turn) {
+        if (row.turn_order !== turn + 1 || speakers.has(row.expected_character_id)) throw new Error("Invalid legacy reply integrity");
+        turn = row.turn_order; index = 0; speaker = row.expected_character_id;
+        speakers.add(row.expected_character_id);
+      }
+      if (row.bubble_index !== index++ || row.expected_character_id !== speaker || !row.participant_id ||
+          !row.id || row.room_id !== roomId || row.role !== "assistant" || row.character_id !== speaker ||
+          typeof row.content !== "string" || !row.content.trim()) throw new Error("Invalid legacy reply integrity");
+    }
     const count = await recordRoomTurnContinuityMemories({
       userId, roomId, sourceMessageId: input.sourceMessageId, sourceMode: sourceRow.mode,
       sceneCanonical: sourceRow.scene_canonical, roomTitle: sourceRow.title,

@@ -441,6 +441,24 @@ test('prototype gate serializes legacy writers with queued creation across conne
     const writeMemory = { ...memoryInput, roomId: writeRoom, sourceMessageId: source.value.id, userText: 'forged prompt', participants: [{ characterId: foreignCharacter, memoryEnabled: true }, { characterId: addedCharacter, memoryEnabled: true }], replies: [{ characterId: speaker, characterName: 'Fake', content: 'forged reply' }] };
     await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, roomId: randomUUID() }), /scope/);
     await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, { ...writeMemory, sourceMessageId: sourceId }), /source/);
+    // Finalization must not silently omit a corrupted linked reply. All
+    // mutations are restored, and failed finalization retains the gate.
+    const firstId = savedReply.value[0].id, secondId = savedReply.value[1].id;
+    const corruptions = [
+      ["UPDATE brainstorm_messages SET role='user' WHERE id=$1", "UPDATE brainstorm_messages SET role='assistant' WHERE id=$1", firstId],
+      ["UPDATE brainstorm_messages SET content='  ' WHERE id=$1", "UPDATE brainstorm_messages SET content='first bubble' WHERE id=$1", firstId],
+      ["UPDATE brainstorm_messages SET character_id=$2 WHERE id=$1", "UPDATE brainstorm_messages SET character_id=$2 WHERE id=$1", firstId, disabledChar, speaker],
+      ["UPDATE collaboration_legacy_bubbles SET bubble_index=3 WHERE message_id=$1", "UPDATE collaboration_legacy_bubbles SET bubble_index=1 WHERE message_id=$1", secondId],
+      ["UPDATE collaboration_legacy_bubbles SET turn_order=4 WHERE message_id=$1", "UPDATE collaboration_legacy_bubbles SET turn_order=0 WHERE message_id=$1", firstId],
+    ];
+    for (const [corrupt, restore, id, ...args] of corruptions) {
+      await admin.query(corrupt, [id, ...args].slice(0, corrupt.includes('$2') ? 2 : 1));
+      await assert.rejects(finalizeAndReleaseFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory), /Invalid legacy reply integrity/);
+      assert.equal((await readLegacyWriter(observer, writeRoom, userId)).gateId, writeGate.gateId);
+      assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [writeRoom])).rows[0].n, 0);
+      assert.equal((await admin.query('SELECT continuity_finalized_at FROM collaboration_legacy_writers WHERE room_id=$1', [writeRoom])).rows[0].continuity_finalized_at, null);
+      await admin.query(restore, restore.includes('$2') ? [id, args[1]] : [id]);
+    }
     const updatedBefore = (await admin.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [writeRoom])).rows[0].updated_at;
     await admin.query("ALTER TABLE character_continuity_memories ADD CONSTRAINT force_write_failure CHECK (title <> 'write test') NOT VALID");
     await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory));
