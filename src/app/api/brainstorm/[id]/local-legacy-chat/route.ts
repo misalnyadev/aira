@@ -62,7 +62,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             // Every identity attempt and each adapter request checks the gate;
             // the check cannot cancel a request already sent.
             await checkProviderPreflight(context.beforeProviderRequest);
-            return generateBubbles({ ...args, beforeProviderRequest: context.beforeProviderRequest });
+            return generateBubbles({ ...args, beforeProviderRequest: context.beforeProviderRequest,
+              promoteProviderKey: context.promoteProviderKey,
+              healProviderModel: ({ candidate, character, deadModel, replacement }) => context.healProviderModel({
+                providerId: candidate.id, providerType: candidate.type, providerBaseUrl: candidate.baseUrl,
+                providerKey: candidate.apiKey, providerBackups: candidate.backupKeys, providerModel: candidate.model,
+                characterProviderId: character.providerId, characterModel: character.model, deadModel, replacement,
+              }),
+            });
           },
         });
         if (turn.kind !== "success") return { kind: "failed" as const };

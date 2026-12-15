@@ -1470,7 +1470,56 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal(unchangedKeys.api_key, 'dummy-primary');
     assert.deepEqual(JSON.parse(unchangedKeys.backup_keys), ['dummy-backup']);
     failProviderCall = null; failProviderStatus = 400;
-    await db.query("UPDATE api_providers SET api_key='',backup_keys='[]' WHERE id=$1", [providerId]);
+
+    // A backup response arriving after gate revocation cannot promote its key.
+    const beforeLegacyPromotion = providerCalls;
+    failProviderStatus = 429; failProviderCall = beforeLegacyPromotion + 1; holdCall = beforeLegacyPromotion + 2;
+    const promotionStarted = new Promise(resolve => { markCalled = resolve; });
+    const promotionPending = http('POST', { content: '@Sherly promosi terlambat' }, auth, legacyChatUrl);
+    try { await Promise.race([promotionStarted, new Promise((_, reject) => { legacyTimer = setTimeout(() => reject(new Error('legacy backup not reached')), 20000); })]); }
+    finally { clearTimeout(legacyTimer); }
+    const promotionGate = (await http('GET', null, auth, legacyGateUrl)).json.gate;
+    assert.ok(promotionGate?.gateId);
+    assert.equal((await http('POST', { gateId: promotionGate.gateId, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
+    heldResponse(); heldResponse = null;
+    assert.equal((await promotionPending).status, 409);
+    assert.equal(providerCalls, beforeLegacyPromotion + 2);
+    let providerState = (await db.query('SELECT api_key,backup_keys,model FROM api_providers WHERE id=$1', [providerId])).rows[0];
+    assert.equal(providerState.api_key, 'dummy-primary');
+    assert.deepEqual(JSON.parse(providerState.backup_keys), ['dummy-backup']);
+    failProviderCall = null; failProviderStatus = 400;
+
+    // A model list arriving after revocation cannot heal provider or character.
+    await db.query("UPDATE api_providers SET model='old-mock-model' WHERE id=$1", [providerId]);
+    await db.query("UPDATE characters SET model='old-mock-model' WHERE id=$1", [ids[0]]);
+    const beforeLegacyHeal = providerCalls, beforeLegacyModels = modelListCalls;
+    failProviderCall = beforeLegacyHeal + 1; failProviderStatus = 404; holdModelList = true;
+    const legacyListStarted = new Promise(resolve => { modelListStarted = resolve; });
+    const healPending = http('POST', { content: '@Sherly model terlambat' }, auth, legacyChatUrl);
+    try { await Promise.race([legacyListStarted, new Promise((_, reject) => { legacyTimer = setTimeout(() => reject(new Error('legacy model list not reached')), 20000); })]); }
+    finally { clearTimeout(legacyTimer); }
+    const healGate = (await http('GET', null, auth, legacyGateUrl)).json.gate;
+    assert.ok(healGate?.gateId);
+    assert.equal((await http('POST', { gateId: healGate.gateId, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
+    releaseModelList(); releaseModelList = undefined;
+    assert.equal((await healPending).status, 500);
+    assert.equal(providerCalls, beforeLegacyHeal + 1);
+    assert.equal(modelListCalls, beforeLegacyModels + 1);
+    providerState = (await db.query('SELECT api_key,backup_keys,model FROM api_providers WHERE id=$1', [providerId])).rows[0];
+    assert.equal(providerState.model, 'old-mock-model');
+    assert.equal((await db.query('SELECT model FROM characters WHERE id=$1', [ids[0]])).rows[0].model, 'old-mock-model');
+    // With an active gate and unchanged settings, model healing still works.
+    const beforeActiveHeal = providerCalls;
+    failProviderStatus = 404; failProviderCall = beforeActiveHeal + 1;
+    const activeHeal = await http('POST', { content: '@Sherly model aktif' }, auth, legacyChatUrl);
+    assert.equal(activeHeal.status, 200);
+    assert.equal(activeHeal.json.result.kind, 'completed');
+    assert.equal(providerCalls, beforeActiveHeal + 2);
+    assert.equal((await db.query('SELECT model FROM api_providers WHERE id=$1', [providerId])).rows[0].model, 'new-mock-model');
+    assert.equal((await db.query('SELECT model FROM characters WHERE id=$1', [ids[0]])).rows[0].model, null);
+    failProviderCall = null; failProviderStatus = 400;
+    await db.query("UPDATE api_providers SET api_key='',backup_keys='[]',model='mock-model' WHERE id=$1", [providerId]);
+    await db.query('UPDATE characters SET model=NULL WHERE id=$1', [ids[0]]);
     assert.equal((await http('POST', { content: '@all', expectedUserId: otherUserId }, auth, legacyChatUrl)).status, 409);
     // Exercise the mode selector through jsdom, real Next and local PostgreSQL.
     const modesDom = new JSDOM('<!doctype html><html><body></body></html>', { url: origin });
