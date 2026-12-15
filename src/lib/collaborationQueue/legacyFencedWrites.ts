@@ -61,7 +61,7 @@ export async function saveFencedLegacyReply(client: PoolClient, roomId: string, 
     if (gate.rows[0]?.continuity_finalized_at) throw new Error("Legacy turn already finalized");
     const member = await client.query(`SELECT 1 FROM brainstorm_room_members m JOIN characters c ON c.id=m.character_id
       JOIN collaboration_legacy_participants p ON p.room_id=m.room_id AND p.character_id=c.id
-      WHERE m.room_id=$1 AND c.id=$2 AND c.user_id=$3`, [roomId, characterId, userId]);
+      WHERE m.room_id=$1 AND c.id=$2 AND c.user_id=$3 FOR SHARE OF m,c`, [roomId, characterId, userId]);
     if (!member.rows.length) throw new Error("Invalid room member");
     const existing = await client.query("SELECT 1 FROM collaboration_legacy_bubbles WHERE room_id=$1 AND character_id=$2", [roomId, characterId]);
     if (existing.rows.length) throw new Error("Legacy turn already saved");
