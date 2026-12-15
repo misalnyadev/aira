@@ -3,6 +3,7 @@ import type { ChatTurn } from "@/lib/ai/types";
 import { ProviderPreflightError } from "@/lib/ai/providerPreflight";
 import { queuedUserPrompt } from "./userPrompt";
 import { acquireLegacyWriter, withLegacyWriter } from "./legacyWriterGate";
+import { promoteLegacyProviderKey, healLegacyProviderModel } from "./legacyProviderWrites";
 import { saveFencedLegacyUserWithMentions, saveFencedLegacyReply, finalizeAndReleaseFencedLegacy } from "./legacyFencedWrites";
 
 /** Local-only orchestration experiment, not the live chat route. The caller
@@ -14,7 +15,7 @@ type Message = Parameters<typeof saveFencedLegacyUserWithMentions>[4];
 type Bubble = Parameters<typeof saveFencedLegacyReply>[5][number];
 type Dependencies = {
   withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T>;
-  generate(characterId: string, prior: readonly { characterId: string; bubbles: readonly Bubble[] }[], context: { promptText: string; history: readonly ChatTurn[]; index: number; total: number; beforeProviderRequest: () => Promise<boolean> }): Promise<
+  generate(characterId: string, prior: readonly { characterId: string; bubbles: readonly Bubble[] }[], context: { promptText: string; history: readonly ChatTurn[]; index: number; total: number; beforeProviderRequest: () => Promise<boolean>; promoteProviderKey: (input: Parameters<typeof promoteLegacyProviderKey>[2]) => Promise<boolean>; healProviderModel: (input: Parameters<typeof healLegacyProviderModel>[2]) => Promise<boolean> }): Promise<
     { kind: "success"; bubbles: readonly Bubble[] } | { kind: "failed" }
   >;
 };
@@ -52,10 +53,13 @@ export async function runFencedLegacyLocal(input: {
       return checked.kind === "written";
     };
     if (!await beforeProviderRequest()) return { kind: "stale" as const };
+    const scope = { roomId, userId, token: gate.token, characterId };
+    const promoteProviderKey = (promotion: Parameters<typeof promoteLegacyProviderKey>[2]) => deps.withClient(client => promoteLegacyProviderKey(client, scope, promotion));
+    const healProviderModel = (healing: Parameters<typeof healLegacyProviderModel>[2]) => deps.withClient(client => healLegacyProviderModel(client, scope, healing));
     // No lock is held during a provider call; revocation after preflight can race.
     let generated: Awaited<ReturnType<Dependencies["generate"]>>;
     try {
-      generated = await deps.generate(characterId, replies.map((reply) => ({ characterId: reply.characterId, bubbles: reply.bubbles.map((bubble) => ({ ...bubble, createdAt: new Date(bubble.createdAt) })) })), { promptText, history: history.map((item) => ({ ...item })), index, total: user.value.selected.length, beforeProviderRequest });
+      generated = await deps.generate(characterId, replies.map((reply) => ({ characterId: reply.characterId, bubbles: reply.bubbles.map((bubble) => ({ ...bubble, createdAt: new Date(bubble.createdAt) })) })), { promptText, history: history.map((item) => ({ ...item })), index, total: user.value.selected.length, beforeProviderRequest, promoteProviderKey, healProviderModel });
     } catch (error) {
       if (error instanceof ProviderPreflightError && error.claimLost) return { kind: "stale" as const };
       throw error;
