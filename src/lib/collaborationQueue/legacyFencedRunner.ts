@@ -62,6 +62,10 @@ export async function runFencedLegacyLocal(input: {
       generated = await deps.generate(characterId, replies.map((reply) => ({ characterId: reply.characterId, bubbles: reply.bubbles.map((bubble) => ({ ...bubble, createdAt: new Date(bubble.createdAt) })) })), { promptText, history: history.map((item) => ({ ...item })), index, total: user.value.selected.length, beforeProviderRequest, promoteProviderKey, healProviderModel });
     } catch (error) {
       if (error instanceof ProviderPreflightError && error.claimLost) return { kind: "stale" as const };
+      // A request (including model discovery) can fail after revocation without
+      // another provider preflight. Report a lost gate rather than a misleading
+      // provider failure, but never mask the original error while the gate lives.
+      if (!await beforeProviderRequest()) return { kind: "stale" as const };
       throw error;
     }
     if (generated.kind === "failed") { failed.push(characterId); continue; }
