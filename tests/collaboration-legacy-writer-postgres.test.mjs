@@ -246,6 +246,30 @@ test('prototype gate serializes legacy writers with queued creation across conne
     assert.equal(lateCalls, 1);
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [lateRoom])).rows[0].n, 0);
 
+    // The callback rechecks the live gate between individual provider requests.
+    const checkedRoom = randomUUID();
+    await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [checkedRoom, userId]);
+    await admin.query('INSERT INTO brainstorm_room_members(room_id,character_id) VALUES($1,$2)', [checkedRoom, speakers[0]]);
+    const { checkProviderPreflight } = await import('../src/lib/ai/providerPreflight.ts');
+    let startChecked, resumeChecked, checkedCalls = 0;
+    const checkedStarted = new Promise(resolve => { startChecked = resolve; });
+    const checkedContinue = new Promise(resolve => { resumeChecked = resolve; });
+    const checkedRun = runFencedLegacyLocal({ ...runnerInput, roomId: checkedRoom }, { withClient: fn => fn(legacy), generate: async (_id, _prior, context) => {
+      await checkProviderPreflight(context.beforeProviderRequest);
+      checkedCalls++; startChecked(); await checkedContinue;
+      await checkProviderPreflight(context.beforeProviderRequest);
+      checkedCalls++;
+      return { kind: 'success', bubbles: [{ content: 'unreachable', emotion: null, createdAt: new Date() }] };
+    } });
+    try {
+      await checkedStarted;
+      const active = await readLegacyWriter(queued, checkedRoom, userId);
+      assert.equal(await revokeLegacyWriter(queued, checkedRoom, userId, active.gateId, true), true);
+    } finally { resumeChecked(); }
+    assert.equal((await checkedRun).kind, 'stale');
+    assert.equal(checkedCalls, 1);
+    assert.equal((await admin.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [checkedRoom])).rows[0].n, 0);
+
     // A thrown provider error is ambiguous: no automatic retry or gate release.
     const errorRoom = randomUUID();
     await admin.query("INSERT INTO brainstorm_rooms(id,user_id,mode) VALUES($1,$2,'scene')", [errorRoom, userId]);
