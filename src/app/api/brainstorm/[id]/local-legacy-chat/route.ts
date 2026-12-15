@@ -6,6 +6,7 @@ import { requireUser } from "@/lib/auth";
 import { getSupportedDocumentMimeType, MAX_DOCUMENT_TEXT_CHARS, sanitizeAttachmentFileName } from "@/lib/chatAttachmentTypes";
 import { buildMemoryExtrasForTurn, generateBubbles, loadUserChatSettings, pickProviderCandidates } from "@/lib/chatEngine";
 import { generateCollaborationTurn } from "@/lib/collaborationTurn";
+import { checkProviderPreflight } from "@/lib/ai/providerPreflight";
 import { buildTeamMemoryContext } from "@/lib/teamMemory";
 import { readImageAsBase64 } from "@/lib/uploads";
 import { localQueueApiEnabled, localQueueSameOrigin } from "@/lib/collaborationQueue/localGate";
@@ -56,7 +57,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           // The local fenced experiment must not rotate keys/providers after
           // an ambiguous paid result; leave its gate for explicit inspection.
           promptText: context.promptText, image, history: [...context.history], profile, autoFallback, stopOnAmbiguousError: true, setStage: () => {} },
-        { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext, generateBubbles });
+        { pickProviderCandidates, buildMemoryExtrasForTurn, buildTeamMemoryContext,
+          generateBubbles: async (args) => {
+            // Every identity attempt and each adapter request checks the gate;
+            // the check cannot cancel a request already sent.
+            await checkProviderPreflight(context.beforeProviderRequest);
+            return generateBubbles({ ...args, beforeProviderRequest: context.beforeProviderRequest });
+          },
+        });
         if (turn.kind !== "success") return { kind: "failed" as const };
         return { kind: "success" as const, bubbles: turn.bubbles.map((bubble, index) => ({ ...bubble, createdAt: new Date(Date.now() + context.index * 100 + index + 1) })) };
       },

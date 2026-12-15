@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import type { ChatTurn } from "@/lib/ai/types";
+import { ProviderPreflightError } from "@/lib/ai/providerPreflight";
 import { queuedUserPrompt } from "./userPrompt";
 import { acquireLegacyWriter, withLegacyWriter } from "./legacyWriterGate";
 import { saveFencedLegacyUserWithMentions, saveFencedLegacyReply, finalizeAndReleaseFencedLegacy } from "./legacyFencedWrites";
@@ -13,7 +14,7 @@ type Message = Parameters<typeof saveFencedLegacyUserWithMentions>[4];
 type Bubble = Parameters<typeof saveFencedLegacyReply>[5][number];
 type Dependencies = {
   withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T>;
-  generate(characterId: string, prior: readonly { characterId: string; bubbles: readonly Bubble[] }[], context: { promptText: string; history: readonly ChatTurn[]; index: number; total: number }): Promise<
+  generate(characterId: string, prior: readonly { characterId: string; bubbles: readonly Bubble[] }[], context: { promptText: string; history: readonly ChatTurn[]; index: number; total: number; beforeProviderRequest: () => Promise<boolean> }): Promise<
     { kind: "success"; bubbles: readonly Bubble[] } | { kind: "failed" }
   >;
 };
@@ -40,16 +41,25 @@ export async function runFencedLegacyLocal(input: {
   const replies: { characterId: string; bubbles: readonly Bubble[] }[] = [];
   const failed: string[] = [];
   for (const [index, characterId] of user.value.selected.entries()) {
-    const checked = await deps.withClient((client) => withLegacyWriter(client, roomId, userId, gate.token, async () => {
-      const result = await client.query(`SELECT 1 FROM collaboration_legacy_participants p
-        JOIN brainstorm_room_members m ON m.room_id=p.room_id AND m.character_id=p.character_id
-        JOIN characters c ON c.id=p.character_id
-        WHERE p.room_id=$1 AND p.character_id=$2 AND c.user_id=$3`, [roomId, characterId, userId]);
-      if (!result.rows.length) throw new Error("Invalid selected participant");
-    }));
-    if (checked.kind === "stale") return { kind: "stale" as const };
-    // Revocation can race after this check; it does not cancel a provider call.
-    const generated = await deps.generate(characterId, replies.map((reply) => ({ characterId: reply.characterId, bubbles: reply.bubbles.map((bubble) => ({ ...bubble, createdAt: new Date(bubble.createdAt) })) })), { promptText, history: history.map((item) => ({ ...item })), index, total: user.value.selected.length });
+    const beforeProviderRequest = async () => {
+      const checked = await deps.withClient((client) => withLegacyWriter(client, roomId, userId, gate.token, async () => {
+        const result = await client.query(`SELECT 1 FROM collaboration_legacy_participants p
+          JOIN brainstorm_room_members m ON m.room_id=p.room_id AND m.character_id=p.character_id
+          JOIN characters c ON c.id=p.character_id
+          WHERE p.room_id=$1 AND p.character_id=$2 AND c.user_id=$3`, [roomId, characterId, userId]);
+        if (!result.rows.length) throw new Error("Invalid selected participant");
+      }));
+      return checked.kind === "written";
+    };
+    if (!await beforeProviderRequest()) return { kind: "stale" as const };
+    // No lock is held during a provider call; revocation after preflight can race.
+    let generated: Awaited<ReturnType<Dependencies["generate"]>>;
+    try {
+      generated = await deps.generate(characterId, replies.map((reply) => ({ characterId: reply.characterId, bubbles: reply.bubbles.map((bubble) => ({ ...bubble, createdAt: new Date(bubble.createdAt) })) })), { promptText, history: history.map((item) => ({ ...item })), index, total: user.value.selected.length, beforeProviderRequest });
+    } catch (error) {
+      if (error instanceof ProviderPreflightError && error.claimLost) return { kind: "stale" as const };
+      throw error;
+    }
     if (generated.kind === "failed") { failed.push(characterId); continue; }
     const saved = await deps.withClient((client) => saveFencedLegacyReply(client, roomId, userId, gate.token, characterId, generated.bubbles));
     if (saved.kind === "stale") return { kind: "stale" as const };

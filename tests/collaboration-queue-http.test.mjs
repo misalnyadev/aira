@@ -1434,6 +1434,8 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     const startedLegacy = new Promise(resolve => { startLegacy = resolve; });
     markCalled = startLegacy;
     const beforeLateLegacy = providerCalls;
+    const beforeLateBubbles = (await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [otherRoomId])).rows[0].n;
+    replyOverrideCall = beforeLateLegacy + 1; replyOverrideText = '[Arka]: identitas salah';
     const pendingLegacy = http('POST', { content: '@all terlambat' }, auth, legacyChatUrl);
     let legacyTimer;
     try { await Promise.race([startedLegacy, new Promise((_, reject) => { legacyTimer = setTimeout(() => reject(new Error('legacy mock provider not reached')), 20000); })]); }
@@ -1444,10 +1446,31 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { gateId: activeLegacy.gateId, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
     heldResponse(); heldResponse = null;
     assert.equal((await pendingLegacy).status, 409);
+    replyOverrideCall = null;
     assert.equal(providerCalls, beforeLateLegacy + 1);
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND role='assistant'", [otherRoomId])).rows[0].n, beforeLateBubbles);
     assert.equal((await http('GET', null, auth, `${legacyGateUrl}?gateId=${activeLegacy.gateId}`)).json.resolution, 'revoked');
     const lateReply = await db.query('SELECT count(*)::int AS n FROM brainstorm_messages WHERE room_id=$1 AND content=$2', [otherRoomId, `Jawaban contoh nomor ${beforeLateLegacy + 1}.`]);
     assert.equal(lateReply.rows[0].n, 0);
+    // A definite 429 could use another key, but not after the gate was revoked.
+    await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
+    const beforeRevokedQuota = providerCalls;
+    failProviderCall = beforeRevokedQuota + 1; failProviderStatus = 429; holdNext = true;
+    const quotaStarted = new Promise(resolve => { markCalled = resolve; });
+    const quotaPending = http('POST', { content: '@Sherly kuota terlambat' }, auth, legacyChatUrl);
+    try { await Promise.race([quotaStarted, new Promise((_, reject) => { legacyTimer = setTimeout(() => reject(new Error('legacy quota provider not reached')), 20000); })]); }
+    finally { clearTimeout(legacyTimer); }
+    const quotaGate = (await http('GET', null, auth, legacyGateUrl)).json.gate;
+    assert.ok(quotaGate?.gateId);
+    assert.equal((await http('POST', { gateId: quotaGate.gateId, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
+    heldResponse(); heldResponse = null;
+    assert.equal((await quotaPending).status, 409);
+    assert.equal(providerCalls, beforeRevokedQuota + 1);
+    const unchangedKeys = (await db.query('SELECT api_key,backup_keys FROM api_providers WHERE id=$1', [providerId])).rows[0];
+    assert.equal(unchangedKeys.api_key, 'dummy-primary');
+    assert.deepEqual(JSON.parse(unchangedKeys.backup_keys), ['dummy-backup']);
+    failProviderCall = null; failProviderStatus = 400;
+    await db.query("UPDATE api_providers SET api_key='',backup_keys='[]' WHERE id=$1", [providerId]);
     assert.equal((await http('POST', { content: '@all', expectedUserId: otherUserId }, auth, legacyChatUrl)).status, 409);
     // Exercise the mode selector through jsdom, real Next and local PostgreSQL.
     const modesDom = new JSDOM('<!doctype html><html><body></body></html>', { url: origin });
