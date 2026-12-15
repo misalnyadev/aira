@@ -30,6 +30,8 @@ CREATE TABLE collaboration_legacy_writers (
   token uuid NOT NULL UNIQUE,
   source_message_id uuid UNIQUE REFERENCES brainstorm_messages(id) ON DELETE SET NULL,
   continuity_finalized_at timestamptz,
+  -- SHA-256 of JSON []: initially no saved reply bubbles. Local fixture only.
+  reply_hash text NOT NULL DEFAULT '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
   created_at timestamptz NOT NULL DEFAULT now()
 );
 -- Local-only resolution receipt. It records how a gate was closed, not

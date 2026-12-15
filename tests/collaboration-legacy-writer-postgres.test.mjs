@@ -459,6 +459,24 @@ test('prototype gate serializes legacy writers with queued creation across conne
       assert.equal((await admin.query('SELECT continuity_finalized_at FROM collaboration_legacy_writers WHERE room_id=$1', [writeRoom])).rows[0].continuity_finalized_at, null);
       await admin.query(restore, restore.includes('$2') ? [id, args[1]] : [id]);
     }
+    // A valid-looking edit and a removed trailing link preserve apparent
+    // structure, but must not be blessed by a later save or finalization.
+    const originalHash = (await admin.query('SELECT reply_hash FROM collaboration_legacy_writers WHERE room_id=$1', [writeRoom])).rows[0].reply_hash;
+    for (const mode of ['content', 'emotion', 'last-link', 'all-links']) {
+      if (mode === 'content') await admin.query("UPDATE brainstorm_messages SET content='altered text' WHERE id=$1", [firstId]);
+      if (mode === 'emotion') await admin.query("UPDATE brainstorm_messages SET emotion='sad' WHERE id=$1", [firstId]);
+      if (mode === 'last-link') await admin.query('DELETE FROM collaboration_legacy_bubbles WHERE message_id=$1', [secondId]);
+      if (mode === 'all-links') await admin.query('DELETE FROM collaboration_legacy_bubbles WHERE room_id=$1', [writeRoom]);
+      await assert.rejects(saveFencedLegacyReply(legacy, writeRoom, userId, writeGate.token, disabledChar, [{ content: 'not saved', emotion: null, createdAt: time }]), /Invalid legacy reply integrity/);
+      await assert.rejects(finalizeAndReleaseFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory), /Invalid legacy reply integrity/);
+      assert.equal((await admin.query('SELECT reply_hash FROM collaboration_legacy_writers WHERE room_id=$1', [writeRoom])).rows[0].reply_hash, originalHash);
+      assert.equal((await admin.query('SELECT count(*)::int AS n FROM character_continuity_memories WHERE source_room_id=$1', [writeRoom])).rows[0].n, 0);
+      assert.equal((await readLegacyWriter(observer, writeRoom, userId)).gateId, writeGate.gateId);
+      if (mode === 'content') await admin.query("UPDATE brainstorm_messages SET content='first bubble' WHERE id=$1", [firstId]);
+      if (mode === 'emotion') await admin.query('UPDATE brainstorm_messages SET emotion=NULL WHERE id=$1', [firstId]);
+      if (mode === 'all-links') await admin.query('INSERT INTO collaboration_legacy_bubbles(room_id,character_id,turn_order,bubble_index,message_id) VALUES($1,$2,0,0,$3)', [writeRoom, speaker, firstId]);
+      if (mode === 'last-link' || mode === 'all-links') await admin.query('INSERT INTO collaboration_legacy_bubbles(room_id,character_id,turn_order,bubble_index,message_id) VALUES($1,$2,0,1,$3)', [writeRoom, speaker, secondId]);
+    }
     const updatedBefore = (await admin.query('SELECT updated_at FROM brainstorm_rooms WHERE id=$1', [writeRoom])).rows[0].updated_at;
     await admin.query("ALTER TABLE character_continuity_memories ADD CONSTRAINT force_write_failure CHECK (title <> 'write test') NOT VALID");
     await assert.rejects(finalizeFencedLegacy(legacy, writeRoom, userId, writeGate.token, writeMemory));
