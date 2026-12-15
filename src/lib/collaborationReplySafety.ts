@@ -64,10 +64,10 @@ export function safeFailureCategory(error: unknown): SafeAiFailureCategory {
   return "unknown";
 }
 
-/** Conservative local queue policy: these errors do not prove a paid call failed. */
+/** Conservative opt-in policy for local queue/fenced experiments: a paid call may have run. */
 export function isAmbiguousGenerationFailure(error: unknown): boolean {
   // 409/425 are retried by the shared provider pool but are not proof that
-  // a generation was never processed. This policy is local-queue only.
+  // a generation was never processed. This policy is opt-in for local experiments.
   if (error instanceof AiProviderError && (error.status === 409 || error.status === 425)) return true;
   return ["timeout", "network", "provider_server", "empty_response", "unknown"].includes(safeFailureCategory(error));
 }
