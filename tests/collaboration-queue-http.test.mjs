@@ -1397,6 +1397,31 @@ test('experimental HTTP API exercises authentication, idempotency, serial turns 
     assert.equal((await http('POST', { content: 'catatan tanpa mention' }, auth, legacyChatUrl)).json.result.kind, 'completed');
     assert.equal(providerCalls, beforeNoMentionLegacy);
 
+    // Corrupt an already saved reply while the second provider call is held.
+    // Its 429 must not trigger a backup after the integrity preflight fails.
+    await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);
+    const beforeCorruptLegacy = providerCalls;
+    failProviderStatus = 429; failProviderCall = beforeCorruptLegacy + 2; holdCall = beforeCorruptLegacy + 2;
+    const corruptStarted = new Promise(resolve => { markCalled = resolve; });
+    const corruptPending = http('POST', { content: '@all balasan berubah' }, auth, legacyChatUrl);
+    let corruptTimer;
+    try { await Promise.race([corruptStarted, new Promise((_, reject) => { corruptTimer = setTimeout(() => reject(new Error('legacy second provider not reached')), 20000); })]); }
+    finally { clearTimeout(corruptTimer); }
+    const corruptGate = (await http('GET', null, auth, legacyGateUrl)).json.gate;
+    assert.ok(corruptGate?.gateId);
+    const linked = (await db.query(`SELECT m.id,m.content FROM collaboration_legacy_bubbles b
+      JOIN brainstorm_messages m ON m.id=b.message_id WHERE b.room_id=$1`, [otherRoomId])).rows;
+    assert.equal(linked.length, 1);
+    await db.query("UPDATE brainstorm_messages SET content='dummy altered' WHERE id=$1", [linked[0].id]);
+    heldResponse(); heldResponse = null;
+    assert.equal((await corruptPending).status, 500);
+    assert.equal(providerCalls, beforeCorruptLegacy + 2);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM collaboration_legacy_bubbles WHERE room_id=$1', [otherRoomId])).rows[0].n, 1);
+    assert.equal((await http('GET', null, auth, `${legacyGateUrl}?gateId=${corruptGate.gateId}`)).json.resolution, 'active');
+    await db.query('UPDATE brainstorm_messages SET content=$2 WHERE id=$1', [linked[0].id, linked[0].content]);
+    assert.equal((await http('POST', { gateId: corruptGate.gateId, confirmProviderMayStillRun: true }, auth, legacyGateUrl)).json.revoked, true);
+    failProviderCall = null; failProviderStatus = 400;
+
     // The local legacy gate remains held for ambiguous outcomes, including
     // cases where the shared generator would otherwise try a backup key.
     await db.query("UPDATE api_providers SET api_key='dummy-primary',backup_keys=$2 WHERE id=$1", [providerId, JSON.stringify(['dummy-backup'])]);

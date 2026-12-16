@@ -4,7 +4,7 @@ import { ProviderPreflightError } from "@/lib/ai/providerPreflight";
 import { queuedUserPrompt } from "./userPrompt";
 import { acquireLegacyWriter, withLegacyWriter } from "./legacyWriterGate";
 import { promoteLegacyProviderKey, healLegacyProviderModel } from "./legacyProviderWrites";
-import { saveFencedLegacyUserWithMentions, saveFencedLegacyReply, finalizeAndReleaseFencedLegacy } from "./legacyFencedWrites";
+import { saveFencedLegacyUserWithMentions, saveFencedLegacyReply, finalizeAndReleaseFencedLegacy, readValidatedLegacyReplies } from "./legacyFencedWrites";
 
 /** Local-only orchestration experiment, not the live chat route. The caller
  * validates the message and media first.
@@ -49,6 +49,11 @@ export async function runFencedLegacyLocal(input: {
           JOIN characters c ON c.id=p.character_id
           WHERE p.room_id=$1 AND p.character_id=$2 AND c.user_id=$3`, [roomId, characterId, userId]);
         if (!result.rows.length) throw new Error("Invalid selected participant");
+        // Recheck previously saved replies before each identity/provider attempt.
+        // The transaction ends before network I/O, so this is not a lock on it.
+        const state = await client.query("SELECT reply_hash FROM collaboration_legacy_writers WHERE room_id=$1 AND token=$2", [roomId, gate.token]);
+        if (!state.rows.length) throw new Error("Legacy gate changed");
+        await readValidatedLegacyReplies(client, roomId, userId, state.rows[0].reply_hash);
       }));
       return checked.kind === "written";
     };
